@@ -1,0 +1,111 @@
+00:08:41 <rusty> bitconner: apparently he was using 10G a day on 4G!
+00:08:48 <roasbeef> :o 
+00:09:03 <roasbeef> there goes their music streaming 
+00:11:11 <rusty> I suspect I'm being nerd sniped into over-optimizing this, but it's *fun* dammit...
+00:13:05 <roasbeef> hehe yeh we had a bit of a saga ourselves in that area in our past release, things are much better there, and we also now have some monitoring in place to watch bandwidth levels etc 
+00:13:35 <roasbeef> so we can even see when we connect to an older node that asks for a large backlog (massive spike in outbound bandwidth) or even when we restart our nodes 
+00:17:49 <rusty> roasbeef: yeah, our next release will only ask for all gossip if it's just starting.  Otherwise, it'll ask for scids, and work back if more things seem missing.  One problem is that it's hard to know if you're missing node_announcements.
+00:18:21 <roasbeef> yeh node anns are harder, since we can't selectively query for them atm 
+00:18:25 <roasbeef> i think the latest inv stuff patches that up 
+00:18:34 <roasbeef> they'll become more important as we start to roll out the onion tlv stuff to 
+00:18:37 <roasbeef> too*
+00:23:21 <rusty> I'm hoping to leapfrog invs with minisketch, but we'll see how it works out.  I'm going to try to bandaid something together for testing.
+00:24:12 <roasbeef> well it'll need invs anyway as a fall back 
+00:24:23 <roasbeef> and it would be a pretty big leapfrog lol (code wise) 
+00:27:58 <rusty> roasbeef: naah, we have the selecting query flags now, we don't need invs?
+00:28:58 <roasbeef> there's an inv PR that builds upon it, invs are still hellpful for filtering out updates at tip (and also minisketch falls back to some sort of advertise/query functionality anyway) 
+00:29:21 <roasbeef> that query stuff lets you know at broad strokes if you're missing an odler channel update 
+00:29:42 <roasbeef> invs solve the issue of everything still blasting you with the same update/ann once you're fully synced to the graph state each time a channel is mined or updated 
+00:30:18 <roasbeef> 1k connections, each of them send you the same 5 messges (chan ann, chan upd x2, node ann x2) each time a block is mined atm 
+00:33:14 <gleb> If estimation was wrong, you can still use minisketch and save bandwidth by using bisection. This applies recursively. In Erlay we choose to fall back to  flooding if initial reconcil fails and FIRST bisection fails. You can also do up to log(differences) bisections if you want to avoid falling back to flooding  :)
+00:36:03 <gleb> Also because we can't assume low response latency in Bitcoin, but want fast tx relay, we ended up having INVs even after reconciliation anyways (but only 1 inv per node per tx, not 8 as in gossip) to dedup if 2 reconcils happen at the same time with different salt. This might be not necessary for you, because no latency requirement.
+00:38:27 <gleb> rusty: do you want access to bip-erlay? I can add you, also if roasbeef is interested. It's almost finale, but I  keep saying "next week" for several months now.
+00:38:44 <gleb> It's really very low-level peer to peer messages described for the most part.
+00:42:06 <rusty> roasbeef: minisketch solves that problem much more nicely.  We count how much has changed since last time, and send a sketch of that capacity (with min 128 == 1kb, because why not).  If we hit capacity before 60 seconds, send early.  Gotta run some real tests to get numbers, however.
+00:42:35 <rusty> gleb: minisketch kind of speaks for itself I think, but I might get some inspiration from bip-erlay, thanks!
+00:43:55 <roasbeef> invs are a shovel, minisketch is an excavator (think of the code diff assuming you need to re-impl from scratch and also the added complexity to the protocol, not sayin git isn't worth it, but we'll need to weigh the tradeoffs) 
+00:44:12 <roasbeef> also we'll need to factor in how mobile cleitns fit in as well 
+00:44:28 <roasbeef> since they may not be online enough to catch an epoch, but still may want to be able to quickly get a snapshot of what's changing at tip 
+00:45:36 <gleb> I think mobile clients might have something very different from regular nodes.
+00:49:41 <roasbeef> gleb: yeh, compred to bitcoin mobile clients which only care about blocks and not the mempool 
+01:08:44 <rusty> roasbeef: if you're only talking to one node, you want neither invs nor minisketch.  You want a stream, like we have now.  And if you're trying to catch up you also need something else to query.  But minisketch is pretty optimal for steady state
+01:09:51 <roasbeef> what would you put in teh sketch, all chanenls you know of, or only things that you've seen updated since the last eophc (i guess chanID || timeStamp ?) 
+01:11:15 <rusty> roasbeef: everything.
+01:11:24 <rusty> Let me pastebin my current drafty...
+01:11:46 <roasbeef> could be pretty big then? if it's (numChans*2 + 1) 
+01:12:04 <roasbeef> err numChans*2 + numChans
+01:12:38 <roasbeef> so that's like 1.4 MB
+01:12:44 <rusty> https://0bin.net/paste/n6cuK0VO1ax36pj7#2UMVYkBmvViTeoMV0bOfZ+v1QjMShPL3YKF1TbiaKL+
+01:12:47 <roasbeef> with the current number of chans, leaving out node anns
+01:13:03 <roasbeef> (60k*16 + 60k*8) bytes
+01:13:13 <rusty> roasbeef: naah, it's about 64k in my current thinking, but you'd usually send less.
+01:13:19 <roasbeef> or that lst one is 30k, but then still 1.2mb
+01:13:22 <rusty> I mean, 8k sorry
+01:13:35 <roasbeef> 8kb? how 8 bytes for a chan id, 8 bytes for a time stamp  
+01:14:10 <rusty> No, we squeeze chanids + four timestamps into 64 bits.  There's a bit of air in there.
+01:15:00 <rusty> Helps to require implementations to alternate the bottom bit of timestamp on updates.
+01:15:51 <roasbeef> this is also ever growing, compared to the scenario of syncing the diff in our two mempools 
+01:16:07 <rusty> roasbeef: ? no, it's an accumulator of fixed size.
+01:16:22 <roasbeef> how can it be fixed sized, yet include everything? 
+01:16:33 <rusty> roasbeef: *magic*
+01:16:36 <roasbeef> everything being all channels and updates 
+01:16:37 <roasbeef> kek
+01:16:55 <rusty> No, it tells you that you need to fetch one.
+01:17:06 <rusty> Oh, there's a new update for that scid...
+01:17:25 <rusty> (But it's all deeply handwavy until I've implemented and benched IRL)
+01:17:50 <roasbeef> heh, but I think we should center in on the exact problme you're trying to solve here, and for which class of node
+01:18:03 <roasbeef> seems you're targetting the routing node who has either been online for a while, or just restarted?
+01:18:27 <rusty> It's for steady state, when you've got more than one peer.
+01:18:49 <rusty> So you've already synced, you're just trying to stay in sync.
+01:18:58 <roasbeef> (as fwiw routing nodes today can opt out of the flooding all together and still be able to their job) 
+01:19:05 <roasbeef> same goes for if you're mostly receiving 
+01:20:11 <rusty> For sure.  This is basically an optimized INV; tells you scid and (lower-bits-of) timestamps only.
+01:23:54 <rusty> In the short term, reducing spam on the network is more important and easier.  I have a three step plan.  1. Stop spamming network. 2. Get upset at other nodes which spam.  3. Profit!
+01:30:58 <gleb> rusty: why the same message contains both sketch and channel updates(raw)?
+01:31:11 <gleb> or rather update INVs I guess.
+01:31:55 <rusty> gleb: two possibilities.  One is we risk oversaturating the sketch, so we send raw.  Other is that we have channels we literally can't back in either encoding.
+01:32:04 <rusty> gleb: it's a batch of INVs really.
+01:33:15 <rusty> (It can also be used if something has changed but the timestamp, while different, shares enough lower bits that it looks the same).
+01:33:29 <gleb> Interesting. So you're making a fundamental choice of saturation-based reconciliation schedule rather than timing-based schedule?
+01:33:40 <rusty> gleb: that's the proposal, pending testing.
+01:33:53 <rusty> gleb: well, we'll also ahve a 60 second timer like now.
+01:33:57 <gleb> Is this influenced by aj? He was suggesting doing the same for bitcoin about a year ago :)
+01:35:12 <rusty> gleb: I guess it seemed obvious?   But if you hit the 60 second timer with only 5 updates, you can truncate the sketch down to capacity 10, which is kinda nice (each change == add and delete).
+01:35:53 <gleb> Timing-based works better in Bitcoin because tx rate is sort of stable. And I choose to do it this way because simultaneous reconciliations over several links at once is pain
+01:35:54 <rusty> gleb: but bitcoin needs a steady stream of transactions.  We don't really need a steady stream of gossip, so we do need a timer to bound the propagation delay.
+01:36:11 <gleb> In lightning it's very random anyway, so timing won't help I guess.
+01:36:54 <rusty> gleb: one advantage we have is that we don't need a seed value, if we can actually pack IDs into 64 bits.  So everyone just maintains the same sketch (though capacities are impl dependent)
+01:39:13 * gleb thinking of censoring channel updates 
+01:40:02 <gleb> Not having salt makes protocol easier, that's good.
+01:40:10 <rusty> gleb: yeah, much easier!
+01:40:32 <gleb> Okay, so, according to your idea. Imagine A connected to B. Then A have 10 updates and sends a sketch to B. Of what capacity?
+01:41:34 <rusty> Well, probably 128, since sending less than 1k is a bit of a waste.  But ignoring  a minimum, 10 works, 20 probably better.
+01:42:06 <rusty> (The assumption is that B has probably seen a significant subset, or at least they have more common updates than separate ones)
+01:44:08 <rusty> gleb: I haven't decided on pull vs push.  I mean, B could simply sent all updates to A which A doesn't have, or B could request from A things B doesn't have.
+01:51:56 <gleb> Well, let  me ask another thing. Let's say the threshold until sending is N. And A hits N diffs and sends a sketch to B. What would be the capacity?
+01:53:45 <rusty> gleb: that's a bit backwards.  A node will maintain a sketch of capacity C; it might change C, but generally I'm assuming it would pick something at startup.  It would therefore set N to C * 0.8.
+01:54:34 <rusty> gleb: if it hits timeout (60 seconds) and it only has D diffs, it would only send a sketch of capacity max(C, D * 2) say.
+01:55:38 <rusty> gleb: Hmm, but if the peer chooses a smaller C, it risks desynchronization.  So they probably need to know each other's max capacity?
+01:57:38 <gleb> This might help. Also worth communicating it in advance, because if C_a > C_b, there's no point in sending extra syndromes (high order part of the sketch), 
+01:58:35 <rusty> gleb: more importantly, it's useful to set N for each peer so you can flush before *they* reach saturation.
+02:01:34 <gleb> So imagine connected pairs A-B, A-C, B-C. Say A-B just reconciled and in sync. Now both of them send sketch to C, but C needs only one sketch!
+02:01:52 <gleb> Because those sketches are almost identical.
+02:07:01 <rusty> gleb: yes, but I'm not sure what to do about that, or whether it's even worthwhile trying?
+02:08:02 <rusty> In general, a node will send you more data than you need.  I'm not sure if further optimization is required?
+02:10:05 <gleb> But in this case, it's (2x + C) as much as you need. It approaches the INV gossiping bandwidth, if connectivity of 4 is assumed :) It's alright if this is rare, but if this happens in 50% that's no good
+02:11:29 <gleb> Instead of sending sketch right away, A, B could send a notification "I've collected N diffs for ya please reconcile", and then C does something smart.
+02:12:22 <gleb> Like, reconciles with A, and then sends sketch with capacity 5 just to sync with B, if what learned from A is equal to diff announced by B.
+02:12:52 <gleb> It would be cool to try out this different ways, ideally simulate at large scale
+02:13:14 <rusty> gleb: Yeah.  I suspect you could get a similar effect by simply trying to stagger peers.
+02:15:50 <rusty> Sending a sketch is effectively sending a "I have N diffs".  In this case, C would be saying "I have ~0 diffs".
+02:17:53 <gleb> Right. And hopefully in a random world of lightning network, it is actually ~0 and not some spike
+02:22:23 <rusty> I've been thinking previously that gossip flush wants to move towards alternation, ie. 30 seconds A->B, 30 seconds later B->A.  This can be done by playing with +/- 1 seconds (and randomness) on timeouts to make it happen.  But in addition, A wants to spread out the timeouts for flushes across peers.  These goals kind of conflict, since two peers might fight, but perhaps some heuristic is possible.  It also implies that if you hav
+02:22:24 <rusty> e many peers, you want to stretch out the flush timeout to > 60 seconds.
+02:33:37 <gleb> Alterations seem random to me, I don't see how they directly help efficiency
+02:34:01 <gleb> Maybe attempt to make everything so random that it's evenly distributed? hah
+05:18:55 <rusty> gleb: sorry, got distracted.  In your A & B vs C example, it's worst case if A and B try to sync with C (or vice versa) at the same time.  
+11:07:58 <vincenzopalazzo> Hello Guys, I'm new in the c-lightning world and I have two different question, the first is, How can create an channel on my personal node?
+11:08:10 <vincenzopalazzo> The second question, I can developer a wrapper for lighitingd with java? if yes the url definition for connect is "http://user:pass@127.0.0.1:9735"?
+11:11:20 <lndbot> <moli> you can ask in channel #c-lightning
+11:15:57 <vincenzopalazzo> Oh sorry, thanks
+15:41:25 <gleb> rusty: Yeah, I am not sure that altering the direction reduces the chance of simultaneous reconciliations. Maybe I'm missing something.

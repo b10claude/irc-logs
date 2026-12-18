@@ -1,0 +1,68 @@
+15:50 <BlueMatt[m]> hmm, why did we bump the MSRV of rust-bitcoin in a patch release? this broke bitcoin-payment-instructions as well as LDK's prior releases and upcoming 0.3 release.
+15:51 <BlueMatt[m]> @libera_irc_andytoshi:bitcoin.ninja @libera_irc_tcharding:bitcoin.ninja
+15:51 <BlueMatt[m]> andytoshi tcharding
+17:13 <andytoshi> lemme get off the phone and i will answer BlueMatt[m] 
+17:13 <andytoshi> or you can read the 500 github comments about it
+17:14 <andytoshi> you can pin your version to <0.32.100 (or use a lockfile)
+17:14 <andytoshi> BlueMatt[m]: https://github.com/rust-bitcoin/rust-bitcoin/pull/6126#issuecomment-4422413747
+17:16 <andytoshi> i could probably write a book-length story about this starting with rust stdlib bugs and ending in cargo semver bugs but basically we have no other choice
+17:26 <BlueMatt[m]> I mean the other choice is to not try to export 1.0 stuff as 0.32.100?
+17:26 <BlueMatt[m]> That honestly doesn’t seem like a huge unlock worth breaking MSRV in a patch release.
+17:29 <BlueMatt[m]> Like, yes, updating to 1.0 can be an update, bending over backwards just to avoid people having to actually update seems clever, but too clever by half isn’t clever in the end.
+17:37 <BlueMatt[m]> Yea after reading it I really really do not understand this decision. I left this comment on GitHub:
+17:37 <BlueMatt[m]> Breaking MSRV in a patch release just to do some kind of bridge update seems totally bonkers to me. If people have to actually do an update to update rust-bitcoin that seems totally reasonable! If you want to provide a way for people to easily update, do it as 0.33 or whatever. Breaking downstream code just to say "you get updated for free from 0.32" seems totally untethered from the requirements of downstream applications of rust-bitcoin.
+17:56 <andytoshi> BlueMatt[m]: if you don't want to update rust-bitcoin just don't. we left like 70 versions in between to give us room to backport stuff
+17:56 <andytoshi> and yes, exporting 1.0 stuff in 0.32.x is critical. updating will be basically impossible without it
+17:57 <andytoshi> without the 1.0 encoding stuff, to update from 0.32.x to 1.x you will need, in one commit, to replace all of your consensus encoding logic (including undoing a bunch of bitcoin-io cruft), and update every one of your types
+17:58 <andytoshi> BlueMatt[m]: i'm curious why rust-bitcoin updating MSRV in a patch release is causing you problems, while it's not a problem (or less of a problem?) when rust-bitcoin's dependencies do this. surely you have to manage "people doing msrv bumps in patch releases" somehow
+17:58 <andytoshi> sure i'll move to github to argue more
+18:00 <BlueMatt[m]> andytoshi: there's no way to easily do that for all our downstream dependencies without just pinning in cargo, which doesn't allow for updates.
+18:00 <andytoshi> so it *is* a problem for all of rust-bitcoin's dependencies that have done this?
+18:00 <BlueMatt[m]> andytoshi: why is that? its not like the ecosystem hasn't updated before? just call it 0.33 and let people migrate to it like we have many times before. yes, its painful, but people can do it in one go on new versions that can use the new MSRV.
+18:01 <BlueMatt[m]> instead of 0.32.100 just call it 0.33, that is
+18:01 <BlueMatt[m]> andytoshi: basically when a dependency does this we remove the dependency :)
+18:01 <andytoshi> rust treats 0.32.100 and 0.33.x very differently
+18:01 <BlueMatt[m]> yes, to our advantage here :)
+18:02 <BlueMatt[m]> rust-bitcoin doesn't really have dependencies that do this, so its been fine? we dont enable optional dependencies :)
+18:02 <andytoshi> lemme see if we can just feature-gate the msrv bump
+18:02 <andytoshi> then the situation would be equivalent to wvith serde
+18:02 <andytoshi> (which has broken msrv, but it's optional so i guess it's okay for you)
+18:02 <BlueMatt[m]> cant in the cargo.toml i think but you could in practice in the code
+18:02 <andytoshi> right yeah
+18:02 <BlueMatt[m]> indeed, we dont use rust-bitcoin-serde
+18:03 <andytoshi> we do have some issues with CI infrastructure and needing to have different MSRVs with different feature gates enabled
+18:04 <andytoshi> but we may be able to just special-case the encoding stuff
+18:04 <andytoshi> err the 1.0 stuff
+18:04 <andytoshi> it's not just encoding
+18:04 <BlueMatt[m]> right, just have one more ci job that `cargo test`s without the feature flag
+18:05 <andytoshi> well we'd have to update our CI to not attempt to test every feature flag
+18:05 <andytoshi> but sure
+18:06 <andytoshi> or we'd have to update our CI to read the MSRV from some location other than Cargo.toml
+18:09 <andytoshi> anyway this is all doable for us. we just didn't think we would need to, given that the vast majority (we thought all) rust-bitcoin users were using it through bdk or ldk, which have higher MSRVs than even teh new MSRV
+18:11 <yonson> BlueMatt: have you tried using cargo's v3 resolve to generate a lockfile? Would that be a way to iron this out?
+18:13 <BlueMatt[m]> i mean rust-bitcoin has a lot more users than just ldk and bdk, but, yea, ldk's msrv is 1.63 across all current versions and the soon-to-be-release 0.3
+18:13 <BlueMatt[m]> yonson: ldk is a library, not a binary, so lockfiles don't do anything
+18:17 <yonson> v3 resolver isn't a perfect solution, but it handles the msrv pinning for ldk testing, and consumers which opt-in as well. A bit pie-in-the-sky, but if everyone is using v3 the current 0.32.100 doesn't cause pain
+18:21 <BlueMatt[m]> right but the msrv in question doesnt have v3 resolver
+18:26 <yonson> I don't know how big of an ask this is for consuming crates, but could lockfiles be generated with rust 1.84.0+ even if that is above thier msrv? Or are there some projects that operate entirely with an MSRV toolchain?
+18:28 <BlueMatt[m]> eg we build release binaries for bindings with 1.63 because we use cross-language LTO. those builds do have one or two packages pinned, but my point is its not some kind of trivial thing, there's lots of downstream stuff
+18:30 <trev> yonson: even if you did that, wouldn't it be an unknown version (ex. 3) once cargo goes to use the lockfile to compile?
+18:33 <yonson> trev: I don't think using the v3 resolver requires bumping the lockfile version. It just resolves versions while taking into account rust-version fields of the crates
+18:34 <trev> oh interesting
+18:36 <yonson> BlueMatt[m]: yea, I can't say i have a full grasp of all the tradeoffs, just throwing it out there if having a few projects opt-in to the v3 resolver allows us to sidestep a bunch of work...that would be pretty sweet.
+18:37 <BlueMatt[m]> there was a lockfile version bump at some point around v3 resolver, I'm not sure if its the same or not
+18:44 <yonson> Looks like v4 of the lockfile version became the default in 1.83. But I still don't believe it is required to use the v3 resolver. I can dig into that.
+18:52 <yancy> I don't think you need 2024 edition to use v3 resolver, it can be added to Cargo.toml using the toml header [package.resolver]
+18:56 <yancy> in other words, should work even if using 1.63 and 2021 version.
+19:06 <andytoshi> why do we need a new resolver
+19:06 <andytoshi> shouldn't the `rust-version` field (since 1.56.1) just deal with this?
+19:07 <andytoshi> i don't think it's reasonable at all to ask matt (or his users) to use a new version of cargo just to generate lockfiles
+19:16 <yonson> As far as dependency resolution goes, you need the v3 resolver (default in 2024 edition) for it to take into account rust-version of dependency crates. Yea, I wasn't sure how big of an ask it was to use the new resolver, but seems nicer than having to manually manage pinned versions.
+19:18 <yonson> Did some local tests, and it appears that cargo respects the rust-version of a package when it decides what lockfile version to use. So MSRV of 1.74.0 or 1.63.0 will use v3 format.
+19:22 <andytoshi> above BlueMatt[m] says that it "broke his build"
+19:22 <andytoshi> i would've hoped that, since we set rust-version to 1.74, he wouldn't have even noticed that the new release was there
+20:08 <yonson> I think this change shows the shift in responsibilites: https://github.com/rust-bitcoin/bitcoin-payment-instructions/pull/26
+21:17 <yancy> he said it broke his build, but also that he couldn't use v3 resolver.  Although, I don't think that's correct since it can be used with his MSRV.
+21:25 <yancy> fwiw when I add rust-bitcoin to v0.7.0 of coin-selection, cargo resolve 0.32.10 since I have a rust-version set of 1.63, and I haven't even specified a specific resolver.
+22:01 <yancy> actually, after looking at the lockfile, it does require the resolver to be set to v3, so maybe that is what Matt didn't do?
+22:02 <yancy> This PR is a project that uses rust-version 1.63 and using v3 resolver doesn't break: https://github.com/p2pderivatives/rust-bitcoin-coin-selection/pull/219

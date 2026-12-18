@@ -1,0 +1,110 @@
+01:47:49 <gmaxwell> [ot followup] ossifrage: Their blinking patent filings more or less confirm it was an intentional backdoor: http://i.blackhat.com/us-18/Thu-August-9/us-18-Domas-God-Mode-Unlocked-Hardware-Backdoors-In-x86-CPUs.pdf
+19:15:26 <jonasschnelli> I think the BIP151 proposed handshake requires some overhaul
+19:16:26 <jonasschnelli> Non ideal is two simultaneous message push during encack
+19:16:40 <jonasschnelli> The current flow is...
+19:17:03 <jonasschnelli> 1. requesting peer asks for encryption sends "encint"
+19:17:30 <sipa> before or after version/verack?
+19:17:39 <jonasschnelli> 2. remote peer give its "encack",.. but then require to ask also for an "encinit" for the other-way communication (sends two messages the same time)
+19:17:45 <jonasschnelli> sipa: thats another topic
+19:18:15 <jonasschnelli> 3. requesting peeer sends its "encack" and a "version" message (one unencrypted, one encrypted)
+19:18:46 <jonasschnelli> sipa: right now, my implementation sends it before the version... which is also not ideal.. means not really backward compatible
+19:19:04 <sipa> my preference would to throw it all away, and just start with a completely new protocol, not embedded in the old one; if you get disconnected when trying the encrypted proto, mark the peer as not supporting encryption, and retry another peer
+19:19:17 <sipa> and have a service flag for encryption
+19:19:49 <jonasschnelli> sipa: I came to the same conclusion... 
+19:20:17 <jonasschnelli> But in oder to "see" the service flag, you need to talk with the legacy protocol... or do you mean more for addman/dns seeds, etc.?
+19:20:39 <sipa> well you learn the IP of a peer whomewhere
+19:20:46 <sipa> generally that somewhere has service flags
+19:20:48 <jonasschnelli> Yes. Right...
+19:21:01 <sipa> if the service flag says encryption supported, you try an encrypted connection
+19:21:20 <jonasschnelli> The handshake could just be a pubkey from both sides (eventually a checksum)
+19:23:23 <jonasschnelli> Maybe the handshake could be: (peer A) -> <pubkey|cipher|4byte_hash_checksum>, (peer B) <- <pubkey|4byte_hash_checksum>
+19:24:33 <jonasschnelli> sipa: for encryption both (incoming / outgoing) channel, would it make sense to do... (peer A) -> <pubkey|cipher|4byte_hash_checksum> (peer B) <- <pubkey|pubkey|4byte_hash_checksum> (peer A) -> <pubkey|cipher|4byte_hash_checksum>?
+19:25:04 <sipa> encryption setup can by symmetric, i think
+19:25:31 <jonasschnelli> sipa: you mean only one negotiation?
+19:25:38 <sipa> yes
+19:25:52 <jonasschnelli> I asked myself what the reason was for both direction encryption... 
+19:25:59 <jonasschnelli> (two secrets)
+19:26:07 <sipa> for authentication it makes sense to split it up
+19:26:29 <jonasschnelli> yes. that is another thing..
+19:26:46 <sipa> also for embedding it in the old protocol, perhaps splitting up made sense
+19:27:01 <sipa> because you have an asynchronous thing to embed it into
+19:27:11 <sipa> but if there is an entirely new protocol, not so much
+19:27:36 <jonasschnelli> What do you mean with "asynchronous thing". The uncontrollable timing of messages?
+19:27:59 <sipa> yes, you need a well-identifiable point when encryption starts for both directions
+19:28:17 <sipa> gmaxwell: opinions?
+19:28:25 <jonasschnelli> Yes. That is currently a problem in the implementation
+19:28:58 <jonasschnelli> Currently, the second encack will enable the encryption,... since it's before the version, no other messages should interfere
+19:29:34 <gmaxwell> I like handshakes that just send pubkeys because they're harder to DPI match.
+19:29:48 <jonasschnelli> but sending the encack along with the version message (two PushMessage in the same codeblock, one plan, the other encrypted) result in things not working as it should
+19:30:20 <jonasschnelli> gmaxwell: but do we need two ECDH handshakes for both com directions?
+19:31:25 <jonasschnelli> IMHO: (peer A) -> <pubkey|cipher|4byte_hash_checksum>, (peer B) <- <pubkey|4byte_hash_checksum> should be enough and no communication should happend before this handshake is complete in the new p2p protocol
+19:31:32 <gmaxwell> You need one ECDH, but that requires two messages.
+19:31:54 <gmaxwell> why even send cipher and checksum?
+19:32:09 <jonasschnelli> gmaxwell: BIP151 currently require that both peers initiate a ECDH handshake. There are two secrets (one for incomming one for outgoind encryption)
+19:32:28 <gmaxwell> Well there is no reason to do that.
+19:32:45 <jonasschnelli> Okay... :/
+19:33:13 <sipa> in the old embedded protocol it was necessaey because it would be hard to coordinate the encryption switchover point otherwise
+19:33:41 <sipa> if you start with a completely new protocol i don't think there is any reason to not just do a single negotiation
+19:33:55 <jonasschnelli> Yes. But the question then would be, is the second encryption handshake partially encrypted since one channel is "ready"?
+19:34:02 <gmaxwell> You can have simply: Client connects, sends a 32 byte pubkey. Server responds with its 32 byte pubkey, and an encrypted stream.
+19:34:40 <jonasschnelli> gmaxwell: agree. What do you think by adding one byte for a possible cipherscheme upgrade (first message only)?
+19:35:00 <jonasschnelli> (peer A) -> <pubkey|cipher_1BYTE|4byte_hash_checksum>, (peer B) <- <pubkey|4byte_hash_checksum>
+19:35:32 <jonasschnelli> 4byte checksum required? or a crc? or nothing and detect it via wrong shared secret?
+19:35:39 <gmaxwell> well that cipher can't be encrypted or authenticated.
+19:35:59 <gmaxwell> If the shared secret is wrong auth will fail on the first message. So I don't see any reason for a checksum.
+19:36:20 <gmaxwell> Also just sending as little as possible makes it maximally hard to DPI match the traffic.
+19:36:22 <jonasschnelli> Yes. Agree, a week cipher attack would be possible,.. better drop that
+19:36:42 <gmaxwell> Which shouldn't be a primary goal, but it's nice if we can have it for nearly free.
+19:37:15 <jonasschnelli> I guess DPI could identify two 33byte packages (you wrote 32byte pubkey above, incorrect?) followed by a package of "versionmessage"-length?
+19:37:21 <gmaxwell> jonasschnelli: we could signal ciphers, but in the server to client direction, where it could be encrypted and authenticated with the shared secret.
+19:37:46 <gmaxwell> it would be best to use 32 byte pubkeys, which are close to uniform. The 33 byte encoding is really identifyable.
+19:37:47 <sipa> jonasschnelli: just drop the 02/03 first byte of the pubkey
+19:37:56 <sipa> and assume it's always 02
+19:38:01 <gmaxwell> whats sipa says.
+19:38:05 <jonasschnelli> ack
+19:38:25 <sipa> i have a writeup on how to do ECDH over secp256k1 in a completely unidentifiable way
+19:38:35 <sipa> but it's pretty complicated and not worth it imho
+19:38:36 <gmaxwell> There are techniques to encode keys which are closer to uniform, but it's unclear if its worth the complexity.
+19:38:41 <jonasschnelli> derive emphemeral keys until pubkey start with 02?
+19:38:48 <gmaxwell> Esp since the send 32 bytes each way pattern is pretty identiable.
+19:38:55 <sipa> jonasschnelli: just negate your key if it has a 03 pubkey
+19:39:03 <jonasschnelli> ack
+19:39:07 <sipa> the negation will be a 02 pubkey
+19:39:09 <gmaxwell> jonasschnelli: if K starts with 03 then -K is the 02 version.
+19:39:42 <jonasschnelli> I guess that code change would belong into the secp256k1 sources?
+19:40:01 <gmaxwell> at least with this there are no fixed bytes to match on, which at least kills the dumbest DPI.
+19:41:08 <gmaxwell> in any case, once you have a shared session key you can use hashing to get keys for encrypt and auth in each direction.
+19:41:32 <gmaxwell> (and for a session identifier that can get shown in RPC and which the later auth stuff will act on)
+19:42:15 <jonasschnelli> Yes. I already added the HKDF derived session ID via RPC to allow detecting an MITM
+19:42:46 <jonasschnelli> gmaxwell: but would two encryption key for each direction be required?
+19:43:06 <gmaxwell> Yes. there are attacks otherwise.
+19:43:28 <jonasschnelli> Do you mind give me a hint where I can read that up?
+19:44:19 <gmaxwell> just generate them like H(shared_secret||direction||enc_or_auth)  e.g. H(secret||0||0) or similar.
+19:44:39 <jonasschnelli> Yup. Will do...
+19:44:44 <sipa> where 0 is the side that connected, and 1 is the side that accepted the connection, e.g.
+19:44:46 <gmaxwell> jonasschnelli: we use a stream cipher _ANY_ reuse of the secret is fatal because an attacker can xor the two ciphertexts and learn the xor of the messages.
+19:45:50 <jonasschnelli> I guess this is the never reuse nonce&key? Right? And we can't control the sequence number (==nonce) in a bidirectional/async protocol?
+19:46:06 <gmaxwell> we should get this done before I start proposing we use https://gitweb.torproject.org/user/isis/torspec.git/plain/proposals/XXX-newhope-hybrid-handshake.txt?h=draft/newhope (but with secp256k1 instead of ed25519 for code reuse reasons)
+19:47:22 <gmaxwell> jonasschnelli: well I assume our sequence number is just starting at zero in each direction. You could hard partition the sequence space for each direction and be okay, but that seems about as complex as just derriving different values for each direction entirely, and more failure prone.
+19:47:40 <jonasschnelli> I see. Yes. Makes sense.
+19:48:55 <jonasschnelli> I'm going to write an overhaul of BIP151 (I hope nobody complain since it initial draft has been published via the BIPS long long ago). I know Armory has a complete implementation and they may not like the fact that they need to rewrite some parts
+19:49:12 <jonasschnelli> But I guess the changes are not too significant
+19:49:55 <gmaxwell> if someone complaints, you can just make a new BIP number... and they can stay using the old one: after all, they weren't talking to us with it anyways.
+19:50:26 <jonasschnelli> Right,...
+19:52:23 <jonasschnelli> gmaxwell: if the ciphertype (which we just dropped) in the handshake request would be part of the encryption and authentication key, wouldn't this mean its not attackable?
+19:52:50 <jonasschnelli> Like H(shared_secret||direction||enc_or_auth||ciphertype)
+19:55:05 <gmaxwell> depends on how you handle failure...
+19:55:23 <gmaxwell> I mean if we only implement 1 on day one, then anyone trying to use 2 will expect it to fail and then need to retry.
+19:55:40 <gmaxwell> so by just blocking 2 you can force the use of 1.
+19:56:21 <jonasschnelli> good point
+19:57:14 <gmaxwell> I assume if we change ciphers it would just be to something totally different, probably also at that point adding post-quantum key argreement like the hybrid above.
+19:57:39 <jonasschnelli> Yes. I see that and I agree adding the 1byte ciphertype seems a bit pointless
+19:58:37 <gmaxwell> it's just kind of unfortunate that AES uses less power on hardware that has it, but is otherwise really slow.
+20:53:40 <jonasschnelli> sipa, gmaxwell: if we negate K in case of an ODD pubkey (0x03), don't we reduce the possible keyspace and therefore the bits of security?
+21:02:19 <sipa> jonasschnelli: at worst, it's a 1 bit security loss
+21:02:53 <sipa> jonasschnelli: ECDSA does the same internally, btw
+21:03:06 <sipa> the public nonce is encoded in the signature with only its x coordinate
+21:30:00 <gmaxwell> jonasschnelli: there is no reduction in any case, because 0x02 vs 0x02 would be visible in public in any case.
+21:31:37 <gmaxwell> sipa: maybe we should consider merging in RLWE, there is a small, tidy, BSD licensed C implementation.  The motivation is that for encrypted communication there is an incentive for an attacker to log all the traffic and then years later, when ECDH in secp256k1 is weakened, go and crack past logged connections.
+21:32:13 <gmaxwell> the hybrid proposal I linked to just runs RLWE and ECDH in parallel and hashes them both into the shared secret.
+21:33:13 <gmaxwell> jonasschnelli: I forget now, how does your proposal handle rotating the symmetric keys? are they updated with hashing after some fixed interval?

@@ -1,0 +1,89 @@
+03:15 <maaku> sipa: I have confirmed experimentally (by implementing both) that the cute 3-bit-per-inner-node serialization and the verifier's perspective relative-offset-of-each-hash result in exactly the same proof lengths, down to the bit
+03:19 <maaku> both are subject to some optimizations if you drop requirements such the proof being self-segmenting
+03:20 <sipa> maaku: hmm, the same number of bits?
+03:20 <sipa> my belief was that the 3-bit-per-inner-node approach is 2 bits less
+03:24 <maaku> it is precisely 2 bits less. but I need those two bits to encode the 0-element tree, and the two versions of the 1-element tree (skip hash or include)
+03:24 <sipa> right
+03:25 <sipa> but under the assumption that any explored tree has at least 1 relevant element, that is not needed :)
+03:25 <sipa> (because the only case with no inner nodes corresponds to the situation where the root is an element)
+03:25 <sipa> would you like me to do a write-up on the 3-bit inner node idea, or are you working on one?
+03:30 <maaku> I've eeked out a bit more compression from the verifier's perspective by dropping the self-segminting requirement, prefixing the max height, etc. But it's really just a few bits less (~height of tree). i imagine analogous optimizations exist for the 3-bit encoding
+03:33 <maaku> sipa: I have ideas for one (beyond the naive one I already implemented). I conceptually like the verifier's perspective on the principle that proofs should be optimally simple to verify.
+03:34 <sipa> i can write a logspace verifier for the 3-bit structure
+03:34 <maaku> But the fixed width of the 3-bit code lends itself to a fast table implementation with no bit fidling, and merging or splitting proofs is as simple as splicing in the right locations.
+03:35 <maaku> So I think I'm going to stop micro-optimizing and just go with that, 3-bit code with no extra optimizations.
+03:50 <maaku> Storing the max height lets you drop to half the bits on the bottom nodes of the tree, great for balanced trees. But this mucks with fast table decodes, and considering we're only saving <<1.5 bits per 512 bits of hashes ... kinda not worth it
+03:52 <maaku> sipa: I'll take a stab at it. A log-space, single pass implementation seems pretty straight forward
+03:54 <sipa> cool
+03:55 <maaku> Actually something I could use advice with, if you have any is which codepoints to assign to which node configurations. If chosen wisely, string sorting by binary representation could accomplish something useful
+03:56 <maaku> I don't know what 'useful' is. What does it mean to relationally compare two Merkle inclusion proofs?
+03:57 <sipa> i would say, innernode=0, relevant element=1, hash=2
+03:57 <sipa> and then encode left_style*3 + right_style
+03:57 <sipa> very easy to decode
+04:00 <sipa> (and as left_style and right_style can't be both 'hash', 8 is impossible)
+04:21 <maaku> For sure. That's what I did in may naive implementation. I guess I'm wondering if there are algorithmic reasons you might sort a container of trees, where the ordering is meaningful.
+04:21 <maaku> And if so, what those requirements are. (why should a inner node sort before a hash, and why the inclusion before the skipped hash?)
+04:23 <maaku> Other than that making decoding simple since code=8 is impossible
+04:25 <sipa> well is there.even a meaningful ordering for proofs with a real-world use?
+04:25 <maaku> Well I think that's my question :P
+04:27 <sipa> okay, right
+04:27 <sipa> i guess my answer is no, then
+04:30 <maaku> An ordering, any ordering is useful, just to support std::set, obviously.
+04:32 <maaku> And if you further require the items to be ordered left-to-right in the fully expanded tree, then switching to (DESCEND, SKIP, INCLUDE) would mean that lexigraphical comparison of proof strings would be equivalent to lexigraphical comparison of the list of elements extracted against those of other subtrees
+04:32 <maaku> That's the best I've come up with
+04:33 <maaku> That would make SKIP,SKIP = 5 though, but that can be worked around
+04:42 <sipa> still easy to decode
+04:42 <sipa> left = (code - (code > 4)) / 3
+04:42 <sipa> right = (code - (code > 4)) % 3
+04:43 <sipa> or a table
+05:02 <sipa> or some branches: if (code < 5) { if (code < 3) left=DESCEND; else left=SKIP; } else { left=INCLUDE; }
+06:54 <maaku> sipa: Oh I'm going to try to do the whole thing as a table, reading a byte at a time
+06:55 <maaku> Three tables actually, since alignment with the start of a byte repeats every 24 bits
+06:55 <sipa> maaku: that seems orthogonal
+06:56 <sipa> you can read a byte at a time, but still interpret the values using arithmetic
+06:57 <sipa> maaku: https://github.com/bitcoin/bitcoin/blob/master/src/utilstrencodings.h#L152L174 <- generic power-of-2 base converter
+06:58 <sipa> https://github.com/sipa/bech32/blob/master/ref/python/segwit_addr.py#L80L100 <- python version
+09:02 <maaku> sipa: well I mean with a lookup table it will all be pre-decoded
+09:03 <maaku> Eight nodes straddled across three bytes as follows [000 111 22] [2 333 444 5] [55 666 777]
+09:07 <maaku> Three different 256 element lookup tables, where the LUT provides the pre-decoded information for the two nodes and the 1 or 2 residuals for the split nodes. A further 3, 8-element LUTs provide the residual->node mappings
+09:08 <maaku> fully and wastefully expanded with the styles, residuals, etc. occupying one byte each, that totals about 4k, which fits in L1 cache
+09:27 <maaku> And by rough estimation of probabilities you'd have hit half the cache lines in proofs larger than 16 inner nodes
+09:29 <maaku> Which is a little large actually, so I may be prematurely optimizing or want to consider a smaller LUT
+14:51 <waxwing> anyone know where i can see the latest proposed version of schnorr sig. agg. (with the delinearization bit)? thanks
+14:57 <kanzure> waxwing: http://diyhpl.us/wiki/transcripts/bitcoin-core-dev-tech/2017-09-06-signature-aggregation/
+14:58 <waxwing> ah i hadn't seen that one kanzure , thanks
+14:58 <waxwing> oh, no i had, just forgot
+14:58 <kanzure> keep in mind that this is not the schnorr version
+14:59 <kanzure> for schnorr signature aggregation in particular, maybe https://diyhpl.us/wiki/transcripts/scalingbitcoin/milan/schnorr-signatures/
+14:59 <kanzure> oh i am wrong, "Bellare-Neven Multisignatures, which is a variant of Schnorr signatures"
+15:01 <andytoshi> waxwing: so there's nothing _proposed_ in the sense of having a BIP or having the bitcoin-integration stuff nailed down, but the code in https://github.com/bitcoin-core/secp256k1/pull/461 is bassed on Bellare-Neven http://portal.acm.org/citation.cfm?id=1180453
+15:03 <waxwing> andytoshi, thanks. it's probably only tangential, but i suddenly realised that if i wanted to write out your atomic swap scriptless script setup i have to consider how the schnorr 2 of 2 is written out.
+15:03 <waxwing> i guess for the purposes of just rough outline, the "basic" setup where you just pass over nonce points and pubkeys is OK.
+15:04 <andytoshi> yeah. can you add signatures with those points of themselves to the protocol?
+15:04 <andytoshi> like when you pass R also pass a signature with R of R
+15:04 <andytoshi> this will prevent related-key attacks without requiring delinearization (for _that_ we have a paper that was just submitted, so hopefully we'll have a solution to point to in coming months)
+15:57 <waxwing> andytoshi, ok thanks, will come back to that, something else: do i take it that it's a given that you have a timeout branch in the outpoint Alice/Bob pay in to (a la the basic atomic swap)? so like one branch is CHECKSCHNORRSIG (w/e) for the 2/2 pubkey and one branch for a CLTV + Alice, type of thing.
+15:59 <andytoshi> waxwing: yeah
+16:00 <andytoshi> for swaps you can just use normal locktime transactions though rather than CLTV
+16:00 <andytoshi> which saves a little space and privacy
+16:00 <waxwing> oh that's a point .. we want privacy here so .. we don't even want locktimes come to that, don't you think?
+16:01 <waxwing> well that's another point, of course the huge win is no publishing a secret that connects, so even if there's a locktime it's still worth it
+16:02 <andytoshi> well the locktimed transactions ideally never get published
+16:02 <andytoshi> oh, derp
+16:03 <andytoshi> no ... counterderp. the locktimed transactions ideally never get published
+16:03 <waxwing> yes i think you can do the "CoinSwap" style that doesn't publish the backouts
+16:03 <andytoshi> you don't even need to do the coinswap thing, which avoids publishing the hash-preimage challenges
+16:03 <andytoshi> because there are no hash challenges to begin with
+16:04 <waxwing> right .. but if there's a second timelock branch? or if there's just a locktime on the transaction?
+16:04 <waxwing> ok i can see your argument, if it's just, the fact that it has a locktime isn't nearly that bad.
+16:04 <waxwing> no hang on i haven't got this right at all lol
+16:05 <andytoshi> there's no second timelock branch. the timelocks are only for refunds in case somebody backs out
+16:06 <waxwing> right. exchange backouts in advance. got it.
+16:06 <andytoshi> yep
+20:19 <waxwing> andytoshi, arubi this is what i've got so far: https://gist.github.com/AdamISZ/d8ed3df3f540d06980e3d65b4aef70bc
+20:19 <arubi> thanks waxwing
+20:22 <waxwing> i'll probably make a diagram, but, tomorrow
+20:23 <arubi> will probably try to run this in bc, but also tomorrow :)
+21:28 <waxwing> arubi, updated it a fair bit after andytoshi helped me understand the right way to handle the 'related key' thing. same basic proto. but different way of constructing the keys for multisig.
+21:29 * waxwing has no problem taking arubi seriously anymore when he says i'll just go ahead and write that in bc ...
+21:29 <andytoshi> lol, ditto

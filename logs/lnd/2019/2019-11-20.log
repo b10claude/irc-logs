@@ -1,0 +1,106 @@
+00:52 <roasbeef> GB's def sounds super off eugene 
+00:52 <roasbeef> i run it np on my phone 
+00:52 <roasbeef> you're measure resident memory usage? 
+00:52 <roasbeef> iirc we also sort first in a few areas 
+00:53 <roasbeef> or you mean raw I/O? 
+00:53 <lndbot> <bvu> is the bridge doing any better now?
+00:53 <lndbot> <roasbeef> you should get a proper IRC client @eugene;)
+00:53 <lndbot> <roasbeef> ok back
+00:53 <lndbot> <eugene> my problem with IRC is that it never keeps logs
+00:53 <roasbeef> you keep your own logs ;) 
+00:53 <lndbot> <eugene> ah
+00:53 <roasbeef> and scrollback 
+00:54 <roasbeef> i have a VM that only does IRC lol 
+00:54 <roasbeef> then mosh -> tmux -> irssi 
+00:54 <lndbot> <eugene> oh i see, i might get that setup then
+00:54 <roasbeef> and I use juice ssh on my phone, it supports mosh 
+00:54 <lndbot> <eugene> do u have a rooted droid
+00:54 <roasbeef> nope 
+00:54 <roasbeef> stock
+00:55 <lndbot> <eugene> Ah gotcha
+00:56 <lndbot> <eugene> This only happens on startup for me the very first time. The linked issue in bbolt describes it sort of accurately. Basically new buckets with a lot of `Put` calls with seemingly "random" writes (whatever that means?) cause pages to split and huge copying of what bbolt calls "inodes"
+00:56 <roasbeef> like you actually see GBs of resident memory being allocated? have you profiled this? 
+00:57 <lndbot> <eugene> It's with pprof
+00:57 <roasbeef> i don't think that's the case, otherwise android would kill it pretty quickly 
+00:57 <roasbeef> in terms of actual resident memory that's paged in 
+00:57 <lndbot> <eugene> The log I posted was with pprof
+00:57 <lndbot> <eugene> I didnt bother to check the output of `ps` or `top`
+00:58 <bitconner> eugene: which log? can you link again?
+00:59 <lndbot> <eugene> here i'll put it in a gist
+01:01 <lndbot> <eugene> https://gist.github.com/Crypt-iQ/634faf8857f31453c0c37f6309f2474a
+01:03 <lndbot> <eugene> output from ps aux  | grep lnd: nsa              96218  17.4 11.6  7134868 1953492 s006  U+    7:58PM   1:11.83 lnd --rpclisten=localhost:10002
+01:03 <lndbot> <eugene> RSS is 1953492 KiB
+01:08 <lndbot> <eugene> This is what the creator of bbolt had to say: https://github.com/boltdb/bolt/issues/456#issuecomment-155986389
+01:09 <bitconner> so atm there's about 75 MB of block and header filters that need to be written. write amplification due to b+ would explain some of that, but 216x seems rather high. have we confrimed that we're not overwriting existing data/
+01:09 <bitconner> ?     
+01:10 <lndbot> <eugene> That's one of the first things I checked
+01:10 <lndbot> <eugene> Not overwriting filters from what I can tell
+01:11 <bitconner> how big is the resulting db/
+01:12 <bitconner> also freelist sync or no freelist sync?
+01:12 <lndbot> <eugene> I think it's always 128mb or so?
+01:12 <lndbot> <eugene> I just deleted it
+01:12 <lndbot> <eugene> freelist sync, but most of the calls aren't from the freelist calls
+01:15 <lndbot> <eugene> Here one sec
+01:15 <lnd-bot> [lnd] Roasbeef merged pull request #3740: lnd: increase max message receive size for REST proxy (master...rest-client-receive-size) https://github.com/lightningnetwork/lnd/pull/3740
+01:15 <lnd-bot> [lnd] Roasbeef pushed 2 commits to master: https://github.com/lightningnetwork/lnd/compare/79051ac63f1a...84c73f302500
+01:15 <lnd-bot> lnd/master 4cd0646 Oliver Gugger: lnd: increase max message receive size for REST proxy
+01:15 <lnd-bot> lnd/master 84c73f3 Olaoluwa Osuntokun: Merge pull request #3740 from guggero/rest-client-receive-size
+01:15 <bitconner> final size sounds about right. hmm i wonder what the difference would be with no freelist sync, hard to tell from the prior pprof. we could just be looking at write amplification, in case we'd want to reduce the number of overall keys used
+01:16 <lndbot> <eugene> https://gist.github.com/Crypt-iQ/8150bc21ebe98cd65a9e986ccff18bd2
+01:16 <lndbot> <eugene> I think it's write amplification
+01:17 <lndbot> <eugene> I mean there's about 2gigs of "allocate" calls which could probably be reduced with no freelist sync
+01:17 <lndbot> <eugene> But that gist I just posted shows what happens with a Put call
+01:20 <bitconner> the bigger issue looks to be that bbolt only extends the inodes list by one inode at a time, instead of using double and copy
+01:21 <bitconner> if thats the case it would result in a quadratic amount of memory, which would make sense in this case...
+01:50 <lndbot> <eugene> I wonder why the append call is taking so much memory?
+01:53 <bitconner> my guess is probably bc the list is full, so it allocates a completely new one with size n+1, then copies everything over
+01:54 <bitconner> j     
+01:54 <lndbot> <eugene> Ahh right
+01:58 <bitconner> did hacky fix and benchmark to compare https://paste.ubuntu.com/p/V2XWfzGvc3/
+02:01 <bitconner> test inserts 600k entries just like the header entry per iteration, though into the root bucket instead of one level deep
+02:06 <lndbot> <eugene> nice
+02:06 <lnd-bot> [lnd] Roasbeef merged pull request #1703: Replace maintainer by label in Dockerfiles (master...master) https://github.com/lightningnetwork/lnd/pull/1703
+02:06 <lnd-bot> [lnd] Roasbeef pushed 1 commit to master: https://github.com/lightningnetwork/lnd/compare/84c73f302500...b03d8edcd9ad
+02:06 <lnd-bot> lnd/master b03d8ed Philipp Gillé: docker: replace maintainer by label in Dockerfiles
+02:07 <lndbot> <eugene> Why are there only 2 allocs in the new case?
+02:08 <lndbot> <eugene> I left a comment here where `childAt` calls `read` eventually
+02:08 <lndbot> <eugene> https://gist.github.com/Crypt-iQ/8150bc21ebe98cd65a9e986ccff18bd2#gistcomment-3087894
+02:09 <lndbot> <eugene> Wait but your 600k entries only used 22MB???
+02:10 <bitconner> yes hash + height is 36 bytes in total
+02:11 <lndbot> <eugene> Is that stat the number of allocated bytes?
+02:11 <lndbot> <eugene> What if you run the test with -memprofile?
+02:16 <bitconner> about the same https://paste.ubuntu.com/p/tB8j9DDH8T/
+02:16 <bitconner> note that those numbers aren't per iteration, they're totals
+02:17 <bitconner> there could be other things that aren't captured by the benchmark, separating calls into separate txns, different level in the tree, etc
+02:18 <bitconner> seems promising tho, can def see how that would be a hot spot
+02:19 <lndbot> <eugene> Oh I see... hmm so that's for the total number of calls in the benchmark
+02:19 <lndbot> <eugene> Are you making a new bucket each time?
+02:21 <bitconner> no that's only adding to the root bucket, neutrino actually inserts them one level lower
+02:21 <lndbot> <eugene> Hm yeah
+02:22 <bitconner> my guess is that inserting lower would make the disparity greater, but haven't tried
+02:22 <lndbot> <eugene> hmm
+02:23 <lndbot> <eugene> Do you know what N is?
+02:23 <bitconner> N in what?
+02:23 <lndbot> <eugene> the benchmar
+02:23 <lndbot> <eugene> benchmark
+02:24 <bitconner> the final pass did 9 iterations, that's the first number in the benchmark output
+02:25 <bitconner> oh nvm, i used benchcmp so that doesn't show up
+02:26 <lndbot> <eugene> Hm I wonder why you don't get my crazy numbers
+02:26 <lndbot> <eugene> I don't think all the insertions are on the same node
+02:27 <lndbot> <eugene> There's a call to c.node().put(...) in Bucket.Put() and so it seems to me that put(...) would be called on different nodes
+02:27 <bitconner> yeah that's what i mean by this benchmark probably doesn't replicate the exact mechanics of how its used in neutrino. when the tx commits it probably does some splitting and other things, which would be different from the contrived example here
+02:28 <lndbot> <eugene> ok cool well still a great example
+02:28 <lndbot> <eugene> your fix did allocate less bytes :P
+02:33 <lndbot> <eugene> I do think neutrino could benefit from no freelist sync
+02:33 <lndbot> <eugene> Might be worth a PR
+02:35 <bitconner> at one point we added it, and then i think we disabled it bc startup was pretty slow on some devices
+02:36 <lndbot> <eugene> Ohhh that makes sense 
+02:36 <lndbot> <eugene> Since neutrino is exclusively mobile 
+03:50 <lnd-bot> [lnd] cfromknecht opened pull request #3743: lnwire: assert sorted short channel ids (master...in-order-sids) https://github.com/lightningnetwork/lnd/pull/3743
+11:08 <lnd-bot> [lnd] joostjager opened pull request #3744: lnrpc: re-enable custom records (master...enable-custom-records) https://github.com/lightningnetwork/lnd/pull/3744
+14:57 <lnd-bot> [lnd] halseth merged pull request #3667: fundingmanager+routing log touch ups (master...log-fixes) https://github.com/lightningnetwork/lnd/pull/3667
+14:57 <lnd-bot> [lnd] halseth pushed 5 commits to master: https://github.com/lightningnetwork/lnd/compare/b03d8edcd9ad...8755a35860fa
+14:57 <lnd-bot> lnd/master 0035e8b Conner Fromknecht: routing/router: fix double hex encoding of target pubkey
+14:57 <lnd-bot> lnd/master 52b3d5b Conner Fromknecht: fundingmanager: print hex of pending chan id, use snake case
+14:57 <lnd-bot> lnd/master 51627ff Conner Fromknecht: server: fix double hex encoded peer string
+15:38 <lnd-bot> [lnd] akovalenko opened pull request #3745: lncli addholdinvoice: allow specifying msat with --amt_msat (master...master) https://github.com/lightningnetwork/lnd/pull/3745

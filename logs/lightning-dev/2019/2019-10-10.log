@@ -1,0 +1,71 @@
+00:01:35 <roasbeef> eh we're still dealing with baggage left over from bech32 (and the way it's used): 5 bit feature bit values
+00:01:42 <roasbeef> vs just taking the raw bytes, and encoding that
+00:01:50 <roasbeef> we don't even get any thing out of bech32's checksum
+00:02:21 <bitconner> tlv invoices fwiw
+00:03:02 <ghost43> zbase32 was created by the CEO of zcash? I'm sold
+00:05:57 <bitconner> it's the most private base32 encoding around
+00:06:45 <rusty> roasbeef: we do get some gross bitflip protection, but it's marginal: I wouldn't have added it if it wasn't already included.  For "offers" I'm tempted to go all TLV and just bech32 encode that (lno...)
+00:07:35 <rusty> Nobody else reads raw invoices anyway :(
+00:09:40 <roasbeef> if bits are flipped, the sig would be invalid
+00:11:19 <rusty> roasbeef: not at all!  sig recovery FTL.
+00:13:41 <bitconner> if that were true, i could flip a bit and create a valid signature for another pubkey...
+00:15:46 <aj> bitconner: as long as you don't care what the pubkey is, sure?
+00:18:32 <rusty> bitconner: 50% chance.
+00:20:16 <ghost43> how common are invoices that do/don't populate the pubkey 'n' field?
+00:24:21 <rusty> ghost43: nobody does.
+00:24:35 <ghost43> https://github.com/ElementsProject/lightning/blob/d59015d4caf2d6e547641a8159195340b1f230e4/lightningd/invoice.c#L486
+00:24:37 <ghost43> yeah ok just found it
+00:24:47 <ghost43> for CL at least :)
+00:28:00 <rusty> OK, looks like btcec encodes the recovery byte at the front, whereas libsecp encodes it at the tail.  Looks like an offset of 31 on the value (ie. 31 to 34 instead of 0-3?).  I'll have to run some real examples to validate, however.
+00:36:21 <rusty> If someone has an idle moment and an lnd node, can you give me a msg and valid signmessage?  I have a CASA node but don't think I can easily get a sig from it...  No hurry!
+00:36:28 <bitconner> aj: rusty: doh of course, was recalling it modified the digest but that is what constrains the recovery
+00:36:33 <bitconner> rusty: sure one sec
+00:38:06 <bitconner> i'll take it out of zbase32 for you..
+00:40:30 <rusty> bitconner: no, I want end-to-end anyway...
+00:41:17 <bitconner> rusty: sent both
+00:42:13 <rusty> bitconner: thanks!
+00:44:24 <rusty> bitconner:  but I do need the msg you actually signed :)
+00:45:19 <bitconner> rusty: "is this compatible?" :)
+00:45:31 <rusty> bitconner: nice!
+00:46:24 <rusty> Nobody tell niftynei that I'm hacking on this instead of reviewing her PRs...
+00:46:40 <bitconner> 🤐
+01:47:55 <rusty> bitconner: hmm, I'm having lnd nodes hang up on me for sending query_short_channel_ids?  eg. 01056fe28c0ab6f1b372c1a6a246ae63f74f931e8365e15a089c68d619000000000000e801789c158e214b04511485bf37336feedbd1b216710d8bc964510cca165d11d92246b1a8c92288618a411083580db65530282b224c599b5ab46e764116365984c11fa0c7f4f1dd73e09ef0d1269ac355c6b61899c585f316ae293e7ce16b109e1ad8b27c7c94f4567ef448bc2fefece007f2ce90f4553cad92ee416562175b553ef9467c2c16c
+01:47:55 <rusty> fc46db0e1053690f7574832f5f38268419ecfe3dee5f7dfd899b87e49742d2e55097de59f3dc289f6d517f153ba37eaf81bddcb0c2b70562684c3ff1dda53ea7f6d8da42b3fe8611be2d52f7e5bfdee0cf623bf6b914dcb5f364973f8030d5630d2011a01789c13e0e0101010e080200e200271811c0e2809001a380199 (on mainnet)
+01:48:59 <rusty> It has a TLV, but they shouldn't care AFAICT?
+01:49:17 <rusty> (Since it's an odd tlv, I just added it unconditionally, maybe that was a mistake?)
+01:58:14 <rusty> yeah, your node also hangs up on this query?
+01:58:31 <rusty> bitconner: wonder if you're seeing errors at your end...
+02:00:18 <niftynei> o.O
+02:01:52 <rusty> hmm... trying without zlib...
+02:07:57 <rusty> OK, it's not the TLVs, it's not the zlib.
+02:12:40 <rusty> Hmm, sending gossip_timestamp_filter first didn't help.  Maybe setting more realistic feature bits...
+02:13:52 <rusty> OK, now you're talking to me.
+02:22:25 <rusty> Yuck.  OK, seems like we have an incompatibility around zlib encoding :(
+02:23:31 <rusty> Will file an LND bug.
+02:47:19 <rusty> https://github.com/lightningnetwork/lnd/issues/3589 roasbeef bitconner.  I'm going to have to turn off zlib encoding for this release I think :(
+03:06:45 <lndbot> <alexbosworth> what code should a node return if the cltv is too high for them to forward?
+03:13:38 <rusty> alexbosworth: expiry_too_far?
+03:17:51 <lndbot> <alexbosworth> Hmm I see some error on a very long route and I thought it was due to too-high CLTV but in theory it should return expiry_too_far
+03:24:04 <roasbeef> rusty: looks like the encoding is invalid
+03:24:07 <roasbeef> panic: current sid of 559690:323:1 isn't greater than last sid of 594523:2866:1
+03:24:26 <roasbeef> they aren't in sorted order
+03:24:36 <rusty> roasbeef: ah, out of order!  Right, that makes sense.  We don't check that on recv.
+03:24:54 <roasbeef> afaik eclair uses zlib by default and we can talk to them, we don't send but are able to decode/recv
+03:24:54 <rusty> roasbeef: phew, will close PR.
+03:27:54 <rusty> roasbeef: yeah, thought it was weird.  Great, I'll throw a sort() in there.  This is our random probe function for missing node_announcements...
+11:50:55 <sword_smith> Hi! I am looking for some resources that explain how lightning and payment channels work. I have a pretty good understanding of onchain transactions to the point that I have transaction serializer/deserializer for legacy and segwit transactions. Everything from YouTube videos to whitepapers and programming tutorials would be appreciated :)
+11:51:14 <sword_smith> s/have/have written/
+12:01:09 <darosior> sword_smith: Have you read the whitepaper ? I think it's a good starting point
+12:01:21 <darosior> https://lightning.network/lightning-network-paper.pdf
+12:02:30 <darosior> If you prefer videos, this one is a good introduction (more abstract) https://www.youtube.com/watch?v=8zVzw912wPo
+12:06:01 <darosior> And (even if I think I already gave these to you in #c-lightning) https://rusty.ozlabs.org/?p=450 is more precise and well explained
+12:20:23 <sword_smith> darosior: Watching the YT video now :)
+16:25:43 <sword_smith> darosior: I saw the video now. But I didn't get two of my questions answered: Is `preimage` the value that J. Poon calls `R`, and what is payment_hash?
+16:43:04 <lndbot> <eugene> H(R)
+16:43:17 <lndbot> <eugene> Hash of preimage (r)
+16:58:38 <sword_smith> Alright so sha256(payment_preimage) == payment_hash
+16:59:06 <sword_smith> And payment_preimage is generated by a cryptographically secure RNG.
+17:00:12 <sword_smith> payment_hash is safe to share but payment_preimage is not.
+17:02:25 <lndbot> <alexbosworth> After settlement it won’t matter much to you if you share it but before it can cause a loss of incoming funds
+17:19:30 <sword_smith> alexbosworth: Because the node automatically replaces the HTLCs with "regular" LN channel transactions?
+17:21:31 <lndbot> <alexbosworth> Even if you don’t replace it, you have this output that gives you the money if you use the preimage

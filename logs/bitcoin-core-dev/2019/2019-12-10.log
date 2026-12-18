@@ -1,0 +1,139 @@
+02:47:39 <wumpus> the path length is not actually an issue, it's just a general warning that it always throws
+02:49:05 <wumpus> it's kind of annoying but only in the way that it's overly apparent in the log so it's always a false lead when something goes wrong in appveyor
+02:49:34 <fanquake> wumpus ah ok. Having trouble keeping up with Appveyor changes.
+02:55:46 <wumpus> the build is based on some package system (vcproj) which has its own breaking changes all the time, I don't know if it offers something like version pinning (it would avoid things randomly breaking on one hand, on the other it'd be one more set of dependency versions to keep up to date...)
+02:57:09 <luke-jr> why can't Appveyor just use autotools?
+02:57:26 <wumpus> anyhow I don't know if the new error is caused by that or some change of our own this time: "C:\projects\bitcoin\src\sync.h(139,23): error C2220: the following warning is treated as an error [C:\projects\bitcoin\build_msvc\libbitcoin_util\libbitcoin_util.vcxproj]"
+02:57:42 <wumpus> because eeeeveryone likes to do things their own way
+03:00:19 <wumpus> the last change in sync.h was in september
+03:02:12 <wumpus> "Tries to lock the mutex. Returns immediately. On successful lock acquisition returns true, otherwise returns false. "
+03:03:04 <wumpus> I wonder why we're ignoring that return value and using Base::owns_lock instead
+03:15:47 <bitcoin-git> [bitcoin] laanwj opened pull request #17707: util: Use try_lock return value in UniqueLock::TryEnter (master...2019_12_try_lock_returnval) https://github.com/bitcoin/bitcoin/pull/17707
+03:31:38 <wumpus> ^^ the other option would be to disable the warning, but I think avoiding unnecessary calls to owns_lock is better
+03:33:30 <wumpus> cfields_: BlueMatt: we should make sure https://bitcoincore.org/depends-sources is up to date
+03:49:09 <wumpus> looks like more things broke in appveyor, fixed one warning and a new batch appears
+04:07:15 <wumpus> is #17530 serious UB or should I just close it?
+04:07:17 <gribble> https://github.com/bitcoin/bitcoin/issues/17530 | Use natural alignment for prevector by laanwj · Pull Request #17530 · bitcoin/bitcoin · GitHub
+04:09:02 <wumpus> I have very little interest in language lawyering but AFAIK misaligned integers/pointers can sometimes lead to real issues
+04:22:41 <sipa> wumpus: i suspect little impact right now in production
+04:23:29 <sipa> becaus epretty much all modern platforms don't care about alignment (at worst it's a performance issue), and for cases where alignment is actually necessary, it'd be an immediate trap rather than misbehavior
+04:23:53 <sipa> but i think there is a concern that compilers may misoptimize in the futurr
+04:25:14 <sipa> and of course it interferes with sanitizers that correctly detect misaligned access...
+04:28:17 <wumpus> ok but an immediate trap is also bad
+04:28:25 <wumpus> we don't want the software to crash right?
+04:30:55 <wumpus> do we, in general, try to avoid unalgned accesses in the code?
+04:32:59 <wumpus> (this is the only use of pragma(pack) FWIW)
+04:35:40 <wumpus> I think it's safer to remove it
+04:39:11 <sipa> i'm very surprised that pragma pack actually makes the compiler generate code it considers itself incorrect
+04:39:34 <wumpus> FWIW it's the same in rust, pragma(pack) is a cesspool of UB
+04:40:43 <sipa> looking at the actual chabge
+04:40:44 <sipa> change
+04:41:13 <wumpus> it's for when a data structure needs to be tightly packed in memory, but those are really exceptional, generally mis-informed protocol parsing and such
+04:42:28 <wumpus> I don't think that's the case here, none of that code relies on the struct's binary layout
+04:43:36 <sipa> yeah, my only question is if this significantly changes the size of CScript
+04:43:46 <sipa> as doing so may affect the performance of CCoinsCache
+04:44:04 <sipa> if it doesn't affect it significantly we should just remove the pragma
+04:44:29 <wumpus> but using UB to get a speedup is a bit questionable
+04:44:47 <sipa> oh absolutely!
+04:44:50 <wumpus> I think that's over the line that is reasonable for a probject like this
+04:44:59 <sipa> we need to get rid of the pack regardless, if it causes invalid code
+04:45:42 <sipa> but if just removing it causes a cache impact, we should perhaps look for another solution to get better memory usage
+04:46:42 <wumpus> sure, that's always a good thing
+05:08:53 <aj> CScriptBase goes from 32 to 40 bytes for me on clang, after dropping the pragma :(
+05:11:47 <wumpus> same in gcc
+05:12:36 <wumpus> I do not really understand why, though
+05:18:28 <wumpus> let's try shuffling the fields inside prevector
+05:19:22 <aj> i think having the pointer in the union is forcing it to be aligned and/or padded, but shuffling isn't fixing it for me (yet at least)
+05:21:13 <wumpus> I've moved the char* pointer first, then the capacity, then the size
+05:21:23 <wumpus> (but it has to recompile almost everything...)
+05:22:00 <aj> wumpus: yeah, me too. i'm getting the union as 32 bytes despite the array being 28 bytes and the struct having 8+4 bytes
+05:22:42 <wumpus> oh
+05:22:46 <aj> or is sizeof automatically a multiple of alignof? yeah that's it isn't it?
+05:24:24 <wumpus> yes, I think so
+05:26:19 <wumpus> I wonder if there's a way to express not wanting to waste unnecessary bytes in/after the union but still putting everything at the required alignment
+05:29:24 <wumpus> the final word only needs 4-byte alignment not 8-byte
+05:32:28 <wumpus> (... putting the size *inside* the union might solve it, but would be even scarier because it'd rely on the two union members overlapping in a certain way)
+05:34:36 <aj> wumpus: could move the pragma to only be around the union declaration, i think that works and would fix the observed bugs, but wouldn't quite guarantee that it was aligned at 8 bytes
+05:35:57 <wumpus> it wouldn't fully solve the problem either
+05:36:36 <wumpus> exactly, the outer structure would then get an alignment of 4 instead of 8, I suppose
+05:39:54 <aj> putting size inside the union looks like it'd just invoke other sets of undefined behaviour
+05:40:13 <wumpus> yes
+05:40:27 <wumpus> it's aliasing
+05:40:29 <sipa> hmm, maybe the better question is the sizeof of CCoin
+05:40:47 <sipa> there is a lot more in there than just a CScript
+05:45:29 <sipa> #17060 contains a commit that changes the prevector layout as well, and iirc also removes the pragma pack
+05:45:32 <gribble> https://github.com/bitcoin/bitcoin/issues/17060 | Cache 26% more coins: Reduce CCoinsMap::value_type from 96 to 76 bytes by martinus · Pull Request #17060 · bitcoin/bitcoin · GitHub
+05:46:41 <wumpus> it doesn't seem to remove the pragma pack
+05:47:05 <sipa> oh, then i misremember
+05:47:19 <wumpus> it does put a size inside the union, in addition to the size outside it (which is a smaller type)
+05:48:13 <wumpus> it was worth checking :)
+05:53:20 <aj> oh, there's an alignos specifier in c++11? maybe combine that with pragma pack on just the union? https://en.cppreference.com/w/cpp/language/alignas
+05:54:17 <aj> #pragma pack union d_o_i { }; #pragma pack(pop) alignas(alignof(char*)) d_o_i _union = {}; size_type _size = 0;   with char*indirect before size_type capacity; seems to work
+05:55:17 <sipa> will that not generate unaligned access toi?
+05:55:19 <sipa> too?
+05:56:14 <wumpus> if you can reliably control the alignment of the outer structure, you can pack the fields so that no unaligned access happens
+05:56:42 <wumpus> (I think that's already OK with current prevector, if it happens to end up on a 8-aligned address)
+05:57:19 <aj> sipa: if you used direct_or_indirect elsewhere you could, but alignas() forces _union to be aligned right, and that forces CScritBase to also require 8 byte alignment everywhere it's used, which should fix things i think
+05:57:56 <wumpus> yes, forcing prevctor at align(sizeof(char*)) should do it
+05:58:21 <sipa> ah
+05:59:16 <wumpus> e.g. the current inside of a prevector is, in the indirect case: uint32_t uint32_t char*   ... which is ok, at least for architetectures with 32 and 64 bit pointers, to be even more sure move the char* to the beginning and the size to the end
+06:04:39 <aj> wumpus: posted a diff in the PR that seems like it works right for me
+06:06:39 <wumpus> that's quite a bigger change than I expected
+06:07:08 <aj> it's mostly comments and static_asserts
+06:07:15 <wumpus> shouldn't you alignas the *outer* structure?
+06:08:33 <wumpus> I'm giving up here, I admit I don't know enough about C++ compilers to do this safely
+06:08:35 <aj> i think you could `class alignas(alignof(char*)) prevector { .. }`
+06:09:43 <aj> could probably *just* do that and not change the pack pragma or reorder anything even
+06:11:23 <sipa> aj: but what is the resulting impact on CCoinCacheEntry or whatever it is called?
+06:11:39 <sipa> maybe that still grows?
+06:15:44 <wumpus> I doubt it
+06:16:59 <bitcoin-git> [bitcoin] laanwj closed pull request #17530: Use natural alignment for prevector (master...2019_11_prevector) https://github.com/bitcoin/bitcoin/pull/17530
+06:24:02 <wumpus> aj: ok, looking at your diff more I think putting the #pragma pack(push,1)  inside the structure is a good idea, it makes sure that the size_type size is still aligned correctly no matter what sizeof(T)*N is
+06:25:56 <wumpus> aj: can't find anything wrong with it, I think it would even work out for 128 bit pointers
+06:27:04 <wumpus> e.g. the beginning of _union is aligned to alignas(alignof(char*)), which is where the pointer is
+06:27:34 <wumpus> alignas(char*) seems to work too 
+06:28:45 <aj> so it does!
+06:30:57 <aj> before:  Coin: 48,8 CCoinsCacheEntry: 56,8, CScript: 32,1    after:  48,8 56,8 32,8
+06:31:43 <wumpus> that's sizeof(X),alignof(X)?
+06:31:45 <aj> (that's `class alignas(char*) prevector { .. }`, so it seems to work right)
+06:31:51 <aj> yeah, sizeof,alignof
+06:32:22 <wumpus> LGTM then, that should solve the alignment issue without increasing the size of any of the structures
+06:33:51 <sipa> nice!
+08:17:31 <bitcoin-git> [bitcoin] ajtowns opened pull request #17708: prevector: avoid misaligned member accesses (master...201912-prevec-pack) https://github.com/bitcoin/bitcoin/pull/17708
+08:27:39 <vasild> Ah, I am late to the alignment party, but let me throw my $0.02: the program would indeed crash on nonaligned access at least on some platforms (Solaris/sparc64). E.g. if you have a uint64_t pointer that points to a location that is not aligned on a 8 byte boundary. x86 is more forgiving - no crash, but however the read or write is split in two words so it is not atomic anymore which could cause 
+08:27:45 <vasild> difficult to debug bugs if some code assumes that read/writes to 64 integers are atomic on 64 bit CPUs (which they are if aligned, and yes, better use std::atomic).
+09:13:45 <wumpus> we definitely don't assume writes to CScript are atomic :)
+09:29:36 <sipsorcery> re. the latest appveyor job failures I'm not seeing any problem with local msvc builds.
+09:29:57 <sipsorcery> suspect it could be related to appveyor updating their VS2019 image https://www.appveyor.com/updates/
+09:30:55 <sipsorcery> I'll do some checks by switching one of my appveyor jobs to the previous VS2019 image.
+09:50:05 <wumpus> they should really stop changing those kind of things behind our back
+10:28:48 <bitcoin-git> [bitcoin] sipsorcery opened pull request #17709: msvc: Add an ignore for warning C4834 related to nodiscard attribute. (master...msvc_ignore_c4834) https://github.com/bitcoin/bitcoin/pull/17709
+10:30:33 <bitcoin-git> [bitcoin] laanwj closed pull request #17707: util: Use try_lock return value in UniqueLock::TryEnter (master...2019_12_try_lock_returnval) https://github.com/bitcoin/bitcoin/pull/17707
+11:16:24 <bitcoin-git> [bitcoin] sipsorcery opened pull request #17710: msvc: Change appveyor build image to previous visual studio 2019. (master...appveyor_prev2019) https://github.com/bitcoin/bitcoin/pull/17710
+11:34:49 <aj> hmm, with taproot, should we consider bumping CScript from 28 bytes (which fits p2pkh(25B), p2sh(23B) and p2wpkh(22B)) to 36 bytes (which would also fit p2wsh(34B) and p2tr(34B))?
+14:25:20 <bitcoin-git> [bitcoin] MarcoFalke closed pull request #17704: depends: Set default depends fallback url to drahtbot.space (master...1912-dependsDrahtBot) https://github.com/bitcoin/bitcoin/pull/17704
+17:12:24 <bitcoin-git> [bitcoin] instagibbs opened pull request #17712: sendmany/bumpfee: Avoid address reuse and partial spends as per walle… (master...avoid_reuse_sm_bf) https://github.com/bitcoin/bitcoin/pull/17712
+17:13:30 <bitcoin-git> [bitcoin] MarcoFalke pushed 3 commits to master: https://github.com/bitcoin/bitcoin/compare/1189b6acab11...fae94785d99e
+17:13:31 <bitcoin-git> bitcoin/master 638e40c Andrew Chow: Have a PSBTAnalysis state that indicates invalid PSBT
+17:13:32 <bitcoin-git> bitcoin/master 773d457 Andrew Chow: Mark PSBTs spending unspendable outputs as invalid in analysis
+17:13:32 <bitcoin-git> bitcoin/master fae9478 MarcoFalke: Merge #17524: psbt: handle unspendable psbts
+17:14:00 <bitcoin-git> [bitcoin] MarcoFalke merged pull request #17524: psbt: handle unspendable psbts (master...analyzepsbt-invalid) https://github.com/bitcoin/bitcoin/pull/17524
+17:52:21 <bitcoin-git> [bitcoin] MarcoFalke pushed 2 commits to master: https://github.com/bitcoin/bitcoin/compare/fae94785d99e...ea756bc48cd5
+17:52:21 <bitcoin-git> bitcoin/master 1bb5d51 Sebastian Falbesoner: test: add unit test for non-standard bare multisig txs
+17:52:22 <bitcoin-git> bitcoin/master ea756bc MarcoFalke: Merge #17502: test: add unit test for non-standard bare multisig txs
+17:52:40 <bitcoin-git> [bitcoin] MarcoFalke merged pull request #17502: test: add unit test for non-standard bare multisig txs (master...20191118-test_check-for-non-standard-txs-bare-multisig) https://github.com/bitcoin/bitcoin/pull/17502
+18:03:59 <bitcoin-git> [bitcoin] MarcoFalke opened pull request #17713: doc: Add release notes for 17447 (master...1912-docRelNotes) https://github.com/bitcoin/bitcoin/pull/17713
+18:10:15 <bitcoin-git> [bitcoin] MarcoFalke pushed 2 commits to master: https://github.com/bitcoin/bitcoin/compare/ea756bc48cd5...2126d6ce6977
+18:10:15 <bitcoin-git> bitcoin/master 5ad4dd1 Marius Kjærstad: doc: Changed MiniUPnPc link to https in dependencies.md
+18:10:16 <bitcoin-git> bitcoin/master 2126d6c MarcoFalke: Merge #17561: doc: Changed MiniUPnPc link to https in dependencies.md
+18:10:34 <bitcoin-git> [bitcoin] MarcoFalke merged pull request #17561: doc: Changed MiniUPnPc link to https in dependencies.md (master...patch-1) https://github.com/bitcoin/bitcoin/pull/17561
+18:17:31 <bitcoin-git> [bitcoin] MarcoFalke pushed 3 commits to master: https://github.com/bitcoin/bitcoin/compare/2126d6ce6977...d5674c5f0f7e
+18:17:31 <bitcoin-git> bitcoin/master 8ddcbb4 fanquake: build: Remove backticks from configure.ac
+18:17:32 <bitcoin-git> bitcoin/master 3ab1824 fanquake: build: Use dnl for all comments in configure.ac, rather than #
+18:17:32 <bitcoin-git> bitcoin/master d5674c5 MarcoFalke: Merge #17703: build: Improve configure.ac formatting
+18:17:50 <bitcoin-git> [bitcoin] MarcoFalke merged pull request #17703: build: Improve configure.ac formatting (master...configure_ac_formatting) https://github.com/bitcoin/bitcoin/pull/17703
+18:31:50 <bitcoin-git> [bitcoin] MarcoFalke pushed 2 commits to master: https://github.com/bitcoin/bitcoin/compare/d5674c5f0f7e...3d6752779f05
+18:31:50 <bitcoin-git> bitcoin/master 5db506b practicalswift: tests: Add option --valgrind to run nodes under valgrind in the functional...
+18:31:51 <bitcoin-git> bitcoin/master 3d67527 MarcoFalke: Merge #17633: tests: Add option --valgrind to run the functional tests und...
+18:32:10 <bitcoin-git> [bitcoin] MarcoFalke merged pull request #17633: tests: Add option --valgrind to run the functional tests under Valgrind (master...functional-valgrind) https://github.com/bitcoin/bitcoin/pull/17633
+18:50:55 <bitcoin-git> [bitcoin] jonatack opened pull request #17714: rpc: add missing newline in analyzepsbt RPCResult (master...pr-17524-follow-up) https://github.com/bitcoin/bitcoin/pull/17714

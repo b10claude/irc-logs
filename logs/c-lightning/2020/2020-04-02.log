@@ -1,0 +1,121 @@
+03:04 <polydin> zmnscpxj, i will follow the rabbit hole down on this PR request, any other tips before i get started?
+03:05 <zmnscpxj> first, understand that c-lightning is composed of multiple daemons, not a single daemon
+03:05 <polydin> this i know
+03:05 <polydin> i did actually browse through it awhile ago but i've just forgotten everything
+03:06 <zmnscpxj> each peer is passed around a set of daemons.
+03:06 <zmnscpxj> initially, a peer is connected to by the connectd
+03:06 <zmnscpxj> or an incoming peer connects to the connectd
+03:06 <zmnscpxj> then when the connectd sees the peer has a channel, a channeld is launched which handles the channel
+03:06 <polydin> with you so far
+03:07 <zmnscpxj> and the peer fd is given to the channeld
+03:07 <zmnscpxj> since the channeld is strictly a single-channel process, it is not able to handle more than one channel for that peer
+03:07 <zmnscpxj> to keep the architecture of the channeld simple
+03:07 <zmnscpxj> now, if the peer does not have a channel yet, the peer fd is managed by connectd still
+03:08 <polydin> still with you
+03:08 <zmnscpxj> if you, or your peer, then send a request to open a channel, an openingd is started to handle the opening protocol
+03:08 <zmnscpxj> So openingd works in one of two modes, either it is the one initiating the open, or it is the one that is initiated to
+03:09 <zmnscpxj> for current single-funding, the initiator is the funder
+03:09 <zmnscpxj> for dual-funding, we still retain this concept of "initiator"
+03:09 <zmnscpxj> the channel, even after fully established, still keeps track of who is the initiator of the channel open
+03:10 <zmnscpxj> because at closing, it is the initiator who pays for onchain fees
+03:10 <polydin> ah that make sense
+03:10 <zmnscpxj> so openingd is the one that handles the opening protocol
+03:10 <polydin> meaning the handshake process?
+03:10 <zmnscpxj> it completes the opening protocol up to signing transactions and broadcasting the funding tx
+03:11 <zmnscpxj> *waiting* for the funding tx to be confirmed is the first task of channeld
+03:11 <polydin> ok
+03:12 <zmnscpxj> so channel states start with CHANNELD_AWAITING_LOCKIN
+03:12 <polydin> so far then the order is    connectd -> openingd -> channeld ?
+03:12 <zmnscpxj> yep
+03:12 <polydin> yes the channel states i am aware of
+03:13 <zmnscpxj> when lightningd notices a funding txo is spent, it invokes onchaind to check what happened (unilateral close)
+03:13 <zmnscpxj> if you or the peer request a mutual close, channeld enters CHANNELD_SHUTTING_DOWN and eventually switches to closingd
+03:13 <zmnscpxj> but we were talking about dual-funding, so let's not go deep into that
+03:14 <polydin> lol ok
+03:14 <zmnscpxj> all of the dual-funding changes are mostly in the openingd
+03:14 <zmnscpxj> since it encapsulates the entire funding process
+03:14 <zmnscpxj> niftynei is proposing a completely-new opening protocol that uses completely different messages as the current single-funding opening protocol
+03:15 <zmnscpxj> lemme dig a bit....
+03:15 <polydin> kk
+03:16 <zmnscpxj> Here is the mailinglist post for that: https://lists.linuxfoundation.org/pipermail/lightning-dev/2020-January/002466.html
+03:17 <zmnscpxj> And is continued in Feb here: https://lists.linuxfoundation.org/pipermail/lightning-dev/2020-February/002500.html
+03:17 <zmnscpxj> The dual-funding proposal has a marked increase in complexity relative to single-funding
+03:17 <polydin> can you explain "marked increase in complexity" ?
+03:18 <zmnscpxj> see https://github.com/ElementsProject/lightning/pull/3418
+03:18 <zmnscpxj> there's a message diagram there
+03:18 <zmnscpxj> Compare that message diagram to the one here, for single-funding: https://github.com/lightningnetwork/lightning-rfc/blob/master/02-peer-protocol.md#channel-establishment
+03:19 <polydin> you mean there's just more message calls?
+03:19 <zmnscpxj> there's also a loop in niftynei proposal
+03:19 <polydin> ah gotcha
+03:19 <zmnscpxj> (b) can go back to (5)
+03:19 <zmnscpxj> this loop handles RBF and might not actually repeat
+03:20 <polydin> rbf?
+03:20 <zmnscpxj> but note that current funding protocol does not support RBF directly except as a hacky trick that needs multiple channels per peer
+03:20 <zmnscpxj> replace-by-fee
+03:20 <zmnscpxj> fee-bumping
+03:21 <polydin> gotcha
+03:21 <polydin> thank you so much for your help
+03:21 <zmnscpxj> np
+03:21 <polydin> i've got so much to learn haha
+03:22 <zmnscpxj> one of the notable things in the dual-funding proposal is that I proposed adding JoinMarket-style PoDLEs to mitigate some privacy-leak attacks
+03:22 <zmnscpxj> I do not know if nifty has added that to the PR yet
+03:22 <zmnscpxj> probably not
+03:22 <zmnscpxj> though general consensus as I understand at the time is that some kind of PoDLE thing would probably be a good thing to implement
+03:23 <polydin> PoDLEs ?
+03:23 <zmnscpxj> lemme dig....
+03:23 <polydin> hahaha thx
+03:24 <zmnscpxj> PoDLE = proof of Discrete Log Equivalence
+03:24 <zmnscpxj> basically, using this I can prove that I own a UTXO
+03:24 <zmnscpxj> the initiator gives this to the acceptor of the channel
+03:25 <polydin> why would you need to prove this? or why would it create a privacy leak?
+03:25 <zmnscpxj> before the acceptor will tell the initiator about any of its own UTXOs it wants to add to the channel
+03:25 <zmnscpxj> otherwise, I could "initiator" a channel with you, you tell me some of your UTXOs, now I know you own those UTXOs
+03:25 <polydin> ah gotcha
+03:26 <zmnscpxj> by forcing the initiator to show its own UTXO(s) first, the acceptor at least gets dirt on the initiator
+03:26 <zmnscpxj> now, a PoDLE can be gossiped as well
+03:26 <zmnscpxj> but a PoDLE by itself does not reveal the UTXO
+03:26 <zmnscpxj> which is the nice thing about PoDLE.
+03:26 <zmnscpxj> so suppose I initiate a channel with you and tell you my UTXOs, then you tell me yours.
+03:26 <zmnscpxj> but I stop
+03:27 <zmnscpxj> Then I go to niftynei and initiate a channel with her
+03:27 <zmnscpxj> if you shared the PoDLE I gave to you to niftynei, then niftynei will say "but you already tried that on polydin"
+03:27 <zmnscpxj> and refuses to talk to me
+03:27 <zmnscpxj> so I cannot use a single UTXO to get the UTXOs of many other nodes
+03:28 <zmnscpxj> However, even if you share the PoDLE, it does not show which UTXO I was using
+03:28 <zmnscpxj> so if I was able to complete the initiation with you, then the PoDLE does not leak the UTXO
+03:28 <zmnscpxj> got that?
+03:28 <zmnscpxj> waxwing explains here as well: https://joinmarket.me/blog/blog/poodle/
+03:29 <polydin> i think so
+03:29 <polydin> i will look at the link further
+03:29 <zmnscpxj> this was first used in JoinMarket, which is a privacy mechanism.
+03:29 <polydin> so this would require that all nodes are sharing the proofs throughout the entire graph?
+03:29 <zmnscpxj> yes
+03:30 <zmnscpxj> But a PoDLE is just a point, so 33 bytes each
+03:30 <zmnscpxj> much smaller than a channel advertisement
+03:30 <polydin> got it
+03:31 <polydin> i have enough to keep me busy for awhile, i'm gonna go make food and get on it
+03:31 <polydin> thanks for all your help
+03:31 <polydin> will check back in when i've made some progress
+03:31 <zmnscpxj> np
+03:35 <zmnscpxj> waxwing does not explain in the article, but JoinMarket allows a UTXO to be used up to 3 times by using 3 different J points (NUMS points that replace the normal G generator)
+03:36 <zmnscpxj> because that innovation was created after waxwing wrote the article
+03:37 <zmnscpxj> haha
+11:31 <darosior> Ah lightning-cli still passes the satoshi param to fundchannel..
+11:35 <darosior> Ah it's not lightning-cli !
+11:42 <darosior> Was the fundchannel plugin
+12:10 <darosior> This is quite bad that Travis was still green while we broke the most fundamental command ^^
+12:39 <m-schmoock> we broke the fundchannel command? which commit
+12:39 <m-schmoock> ?
+12:52 <darosior> m-schmoock: Cf https://github.com/ElementsProject/lightning/pull/3615
+12:53 <darosior> How expensive would it be to add a new Travis job ?
+13:25 <m-schmoock> darosior: good catch :D
+13:25 <m-schmoock> travis is very stressed, maybe we should run deprecated tests before release? waiting for 40 minutes for travis is insane already
+13:26 <m-schmoock> but I dont know how much deprecated tests would be affected
+13:39 <darosior> Yeah that's what I thought or when you test a PR
+15:06 <m-schmoock> darosior: Since you did that now, how much more time does the testsuite take when deprecated is enabled?
+15:06 <m-schmoock> if its not much, we should enable them on travis
+15:06 <m-schmoock> if much, than maybe only for a realease
+15:18 <darosior> Same
+15:18 <darosior> apart from 3 tests we skip
+15:19 <darosior> The thing is about adding another parallel job, which I think they pay 
+23:19 <darosior> https://github.com/Blockstream/esplora/pull/190 will help test Esplora plugins for our custom Bitcoin backends (Sauron and lvaccaro's lamp) !

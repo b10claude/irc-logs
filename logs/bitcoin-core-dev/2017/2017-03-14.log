@@ -1,0 +1,185 @@
+06:27:55 <wumpus> luke-jr: that would be a great idea
+06:28:13 <wumpus> luke-jr: jeremyrubin was also talking about that, it's pretty hard to do in practice, though
+06:28:16 <wumpus> jonasschnelli: my mac just arrived, so I'll hopefully be able to help with macosx releases and development now, too
+06:36:21 <warren> brg444: it just occurred to me that optimizations beyond validation performance have helped core deal with larger block sizes up to 1MB. Do you already have the few cases where the performance of `getblocktemplate` was dramatically improved in the context of a huge mempool? That became slow at some point, and fear of orphans from it being slow also contributed to centralization pressure.
+06:38:42 <bitcoin-git> [bitcoin] laanwj pushed 2 new commits to master: https://github.com/bitcoin/bitcoin/compare/8040ae6fc576...cce056d72918
+06:38:43 <bitcoin-git> bitcoin/master a327e8e Wladimir J. van der Laan: devtools: Make github-merge compute SHA512 from git, instead of worktree...
+06:38:43 <bitcoin-git> bitcoin/master cce056d Wladimir J. van der Laan: Merge #9984: devtools: Make github-merge compute SHA512 from git, instead of worktree...
+06:39:03 <bitcoin-git> [bitcoin] laanwj closed pull request #9984: devtools: Make github-merge compute SHA512 from git, instead of worktree (master...2017_03_merge_hash_git) https://github.com/bitcoin/bitcoin/pull/9984
+06:43:46 <jeremyrubin> luke-jr: there are some nice ways to effectively recover, the key is to make the bad_alloc handler rentrant-safe (it's not right now) and then try to flush some caches, or even just wait a split second in hopes that another thread frees whatever large allocation it made.
+06:44:21 <jeremyrubin> I have some notes somewhere on some of the various things that could be done. if you're interested, email me
+06:44:38 <luke-jr> I suppose the bigger problem will be overcommitments
+06:48:20 <gmaxwell> luke-jr: you can do virtually nothing without more allocations happening, you certantly can't flush the dbcache.
+06:48:29 <gmaxwell> maybe you could drop the mempool completely.
+06:48:54 <gmaxwell> but its unlikely that you caught the exception at a point you could continue from.
+06:52:04 <jeremyrubin> so one idea i had
+06:52:17 <jeremyrubin> is to have 10MB as a "break in case of emergency" memeory
+06:52:20 <jeremyrubin> so when you OOM
+06:52:22 <jeremyrubin> you free that
+06:52:26 <jeremyrubin> and then try to flush
+06:53:35 <midnightmagic> That seems to be a single entity, by the way, joining and leaving with all those usernames and IP addresses.
+07:13:50 <wumpus> gmaxwell: after an exception it is hard to recover, the idea of set_new_handler is to handle out-of-memory errors before an exception happens; "make more memory available" is an explicit goal of it
+07:13:56 <wumpus> e.g. http://en.cppreference.com/w/cpp/memory/new/set_new_handler
+07:14:20 <wumpus> so it will call that on allocation, if it notices no memory is available
+07:14:46 <sipa> wumpus: so, it seems part of our oom prblems are due to the fact that the writebatch in peveldb is allocated as one continuous region
+07:14:54 <sipa> *leveldb
+07:15:04 <wumpus> it's exactly designed to be able to flush caches and such, though getting the locking etc. straight is a challenge
+07:15:49 <wumpus> sipa: yes the batches are huge in memory
+07:16:19 <sipa> but from a casual look, it's just an std::string in memory that gets appended over and iterated over
+07:16:33 <sipa> i.e., nothing a linked list of blobs can't do
+07:16:52 <wumpus> right, a deque or such
+07:17:18 <wumpus> dividing it up is a good idea, would also avoid copying while resizing, blobs shouldn't be too small to avoid this resulting in more overhead
+07:18:07 <sipa> i was thinking 1 MB as blob size
+07:18:22 <wumpus> yes something of that order
+07:19:00 <wumpus> a serious number but not enough to run into address space fragmentation issues on 32 bit
+07:19:49 <jonasschnelli> wumpus: A Mac?! Will it be your main workstation? :-)
+07:20:04 <wumpus> it'd be a great improvement from using strings... that always bothered me too
+07:20:14 <wumpus> jonasschnelli: hah, probably not, I have to chase my gf away from it first :p
+07:20:23 <jonasschnelli> hehe... 
+07:22:17 <wumpus> sipa: I actually have very little problem with improving leveldb to be a better database for our specific usecase; it seems upstream development is kind of dormant anyway, though you could always try to upstream things ofcourse
+07:23:46 <wumpus> but the more this UTXO set grows the less likely is that an off the shelf database library just provides what we need. And leveldb seems a good starting point in any case, it worked better for our use case than anything else I tried
+07:24:01 <sipa> wumpus: right
+07:24:20 <sipa> utxo size growth is an unsolvable problem except using txo/mmr trees
+07:25:12 <sipa> though consensus rules that punish growth may go a long way
+07:26:36 <wumpus> that would be solving the problem at the source, yes
+07:27:24 <wumpus> in any case we could do a 0.14.1 that reduces default memory requirements
+07:27:48 <wumpus> then in 0.15 try to improve memory handling at large
+07:28:45 <sipa> how fast do we want a 0.14.1?
+07:29:29 <gmaxwell> wumpus: ah, indeed if you can catch it before the exception, thats at least somewhat interesting.
+07:30:54 <warren> I personally have always been sad we have been unable to bend down the growth curve of UTXO expansion by realigning the relative cost of UTXO creation.  I am aware and appreciative of how segwit mitigates this problem a bit by reducing the cost to spend a UTXO.  But sadly that is only effective for the legitimate UTXO ... there are plenty of questionable other UTXO that may never be spent.   Runaway growth of UTXO expansion for data storage
+07:30:55 <warren>  is among the worst efficient uses of Bitcoin.  I think a more effective guard against too-cheap UTXO creation leading to such a persistent negative externality in which people use the precious resource inefficient ways would be fix the original design problem.   Maybe change it so fees to create a UTXO are more front-loaded more toward time of creation instead of at the time it is spending?
+07:31:09 <wumpus> sipa: I don't know. All the OOM issues reported seem to point at this being quasi urgent
+07:31:09 <gmaxwell> I think for 0.14.1 it would be sufficient to twiddle the mempool sharing enough that an 2GB aarch64 device wyncs. 
+07:31:24 <wumpus> gmaxwell: right - it does it before getting back to the application
+07:32:14 <gmaxwell> warren: that is exactly what segwit does, increases cost to create while decreasing cost to consume; assuming constant relative load.
+07:32:46 <warren> gmaxwell: which mostly works, except what of the cheap-to-create utxo that didn't have the goal of being spent?
+07:32:52 <sipa> gmaxwell: i'm not sure that making dbcache borrow only 50% of the free mempool space... i'm not sure that's enough to make the odroid-c2 sync out of the box
+07:32:58 <sipa> but i haven't tried
+07:33:29 <gmaxwell> warren: it was made more expensive.
+07:35:14 <warren> I might have missed something ... how?
+07:35:33 <gmaxwell> ...     
+07:36:11 <gmaxwell> Because it is exclusively non-witness data, and under constant relative load non-witness data is several times more expensive than witness data.
+07:39:26 <jeremyrubin> I have a feeling that theres a bunch of small things that could be refactored to save a MB here or there. I know there are a couple places where queues are pushed/popped without actually freeing the space in the vector later. I think if 0.14.1 is going to have a memory goal, a lot of headway can be made with a bunch of small things that require less review. 
+07:39:45 <gmaxwell> no.     
+07:40:03 <gmaxwell> 0.14.1 is a bugfix release it will not get a pile of little MB shaving changes.
+07:41:14 <wumpus> that would be for 0.15
+07:41:20 <gmaxwell> ya.     
+07:41:54 <gmaxwell> it might pick up a single blunt fix to prevent IBD from failing on 2GB hosts... sure. but I think thats all thats interesting for a backport. 
+07:42:55 <jeremyrubin> ah ok I misunderstood what "in any case we could do a 0.14.1 that reduces default memory requirements" meant
+07:43:16 <jeremyrubin> you just mean the parameters?
+07:43:22 <gmaxwell> jeremyrubin: because of fragmentation shrinking those vectors often doesn't reduce memory usage-- though fine enough to do so if we're actually done with them.
+07:43:52 <jeremyrubin> gmaxwell: yeah these are ones that are done with, freeing them won't worsen fragmentation
+07:44:26 <gmaxwell> yea, won't worsen but due to it may not reduce usage. Still good to do. Don't get your hopes up too much, we suffer badly from fragmentation.
+07:45:02 <wumpus> parameters, or small tweaking, anything that is sure to fix the "IBD crashes on 1GB/2GB ARM boards by default" issue
+07:46:51 <jeremyrubin> There's at least one that is at most 4MB that is held permanently, never could be resized, that could be released when not used.
+07:47:05 <jeremyrubin> *never is resized/freed
+07:48:01 <jeremyrubin> There are a couple things I think might be similar, but I need to actually measure what their max loads are
+07:48:36 <gmaxwell> well if you can add up to the several hundred megs of overage that we have, that would be nice. :P
+08:25:37 <wumpus> even someone with 4GB reporting OOM crash issues
+08:25:38 <wumpus> https://github.com/bitcoin/bitcoin/issues/9969#issuecomment-286207333
+08:25:42 <wumpus> windows tho, but still
+08:26:14 <wumpus> windows 32 bit even, err yea, the amount of memory can be safely ignored I guess..
+08:26:33 <rabidus_> :D     
+08:26:43 <gmaxwell> likely virt more of an issue than actual usage...
+08:27:06 <wumpus> IIRC windows 32 bit virtual memory use is terrible, even worse than linux 32-bit usage
+08:27:20 <wumpus> exactly
+08:31:07 <wumpus> ah yes: split is 2GB/2GB between kernel/user on windows by default, 3GB/1GB on linux (most distros), although on both OSes it is configurable in some way
+08:32:39 <wumpus> this might actually help some users: https://knowledge.autodesk.com/support/autocad/troubleshooting/caas/sfdcarticles/sfdcarticles/How-to-enable-a-3GB-switch-on-Windows-Vista-Windows-7-or-Windows-XP-s.html
+09:05:58 <bitcoin-git> [bitcoin] NicolasDorier opened pull request #9989: [Doc] Removing references to Windows 32 bit from README (master...patch-2) https://github.com/bitcoin/bitcoin/pull/9989
+09:06:31 <bitcoin-git> [bitcoin] Rav3nPL opened pull request #9990: Merge pull request #1 from bitpay/master (0.14...master) https://github.com/bitcoin/bitcoin/pull/9990
+09:07:03 <bitcoin-git> [bitcoin] fanquake closed pull request #9990: Merge pull request #1 from bitpay/master (0.14...master) https://github.com/bitcoin/bitcoin/pull/9990
+09:15:31 <bitcoin-git> [bitcoin] MarcoFalke pushed 2 new commits to master: https://github.com/bitcoin/bitcoin/compare/cce056d72918...857d1e171e05
+09:15:31 <bitcoin-git> bitcoin/master 655df06 Suhas Daftuar: QA: getblocktemplate_longpoll.py should always use >0 fee tx
+09:15:32 <bitcoin-git> bitcoin/master 857d1e1 MarcoFalke: Merge #9977: QA: getblocktemplate_longpoll.py should always use >0 fee tx...
+09:15:51 <bitcoin-git> [bitcoin] MarcoFalke closed pull request #9977: QA: getblocktemplate_longpoll.py should always use >0 fee tx (master...2017-03-gbt-longpoll-test) https://github.com/bitcoin/bitcoin/pull/9977
+09:38:54 <bitcoin-git> [bitcoin] laanwj pushed 4 new commits to master: https://github.com/bitcoin/bitcoin/compare/857d1e171e05...1b046603b30e
+09:38:55 <bitcoin-git> bitcoin/master cc44c8f NicolasDorier: ContextualCheckBlockHeader should never have pindexPrev to NULL
+09:38:55 <bitcoin-git> bitcoin/master 972714c Daniel Cousens: pow: GetNextWorkRequired never called with NULL pindexLast
+09:38:56 <bitcoin-git> bitcoin/master 4d51e9b NicolasDorier: Assert ConnectBlock block and pIndex are the same block
+09:41:28 <bitcoin-git> [bitcoin] NicolasDorier closed pull request #9989: [Doc] Removing references to Windows 32 bit from README (master...patch-2) https://github.com/bitcoin/bitcoin/pull/9989
+09:43:30 <bitcoin-git> [bitcoin] laanwj pushed 3 new commits to master: https://github.com/bitcoin/bitcoin/compare/1b046603b30e...67ed40ed82c6
+09:43:31 <bitcoin-git> bitcoin/master aaa02e7 Jeremy Rubin: Add prevector destructor benchmark
+09:43:31 <bitcoin-git> bitcoin/master 45a5aaf Jeremy Rubin: Only call clear on prevector if it isn't trivially destructible and don't loop in clear
+09:43:32 <bitcoin-git> bitcoin/master 67ed40e Wladimir J. van der Laan: Merge #9505: Prevector Quick Destruct...
+09:43:43 <bitcoin-git> [bitcoin] laanwj closed pull request #9505: Prevector Quick Destruct (master...prevector-quick-destruct) https://github.com/bitcoin/bitcoin/pull/9505
+10:22:03 <bitcoin-git> [bitcoin] laanwj pushed 3 new commits to master: https://github.com/bitcoin/bitcoin/compare/67ed40ed82c6...3cc13eac40a0
+10:22:04 <bitcoin-git> bitcoin/master b9f34e8 Suhas Daftuar: Improve readability of segwit.py
+10:22:05 <bitcoin-git> bitcoin/master 1269b8a Suhas Daftuar: Fix logging bug and improve readability of smartfees.py
+10:22:05 <bitcoin-git> bitcoin/master 3cc13ea Wladimir J. van der Laan: Merge #9970: Improve readability of segwit.py, smartfees.py...
+10:22:19 <bitcoin-git> [bitcoin] laanwj closed pull request #9970: Improve readability of segwit.py, smartfees.py (master...2017-03-segwit-test-improvements) https://github.com/bitcoin/bitcoin/pull/9970
+10:23:26 <wumpus> cfields: any opinion on https://github.com/bitcoin/bitcoin/pull/9921?
+10:24:49 <luke-jr> why is SOCKET unsigned anyway?
+10:25:43 <wumpus> luke-jr: because it is on windows
+10:26:08 <luke-jr> no?     
+10:26:16 <luke-jr> #ifndef WIN32
+10:26:18 <luke-jr> #define MSG_DONTWAIT        0		￼ +typedef unsigned int SOCKET;
+10:26:18 <wumpus> if I were to design something like this I'd just use int for fds, as that's what all the UNIXes have, but someone coming from windows would use unsigned types
+10:26:26 <wumpus> SOCKET is a standard type on win32
+10:26:29 <wumpus> which is an unsigned int
+10:26:32 <luke-jr> yes, but this is ifNdef WIN32
+10:26:48 * luke-jr peers at the paste adding MSG_DONTWAIT in
+10:27:01 <wumpus> I know, but defining it as signed on unix would be confusing
+10:27:18 <wumpus> as all the socket handling code is written to handle unsigned integers
+10:27:29 <luke-jr> weird.
+10:27:37 <wumpus> I hope most of this can go away once the P2P code is switched to libevent
+10:27:59 <luke-jr> is that going to finally be in 0.15? or maybe I should reopen the libevent-optional PR :p
+10:28:15 <wumpus> I hope so.
+10:32:54 <wumpus> anyhow if "we're going to nuke all of this and replace it with libevent soon" is the reason to not merge #9921 I'd be happy, but if that's going to take a while it's somewhat useful to me
+10:32:56 <gribble> https://github.com/bitcoin/bitcoin/issues/9921 | build: Probe MSG_DONTWAIT in the same way as MSG_NOSIGNAL by laanwj · Pull Request #9921 · bitcoin/bitcoin · GitHub
+10:33:08 <wumpus> and it's not like it is a huge risky change...\
+11:24:06 <bitcoin-git> [bitcoin] laanwj pushed 3 new commits to master: https://github.com/bitcoin/bitcoin/compare/3cc13eac40a0...2c781fb92026
+11:24:07 <bitcoin-git> bitcoin/master e207342 Jeremy Rubin: Fix CCheckQueue IsIdle (potential) race condition and remove dangerous constructors.
+11:24:07 <bitcoin-git> bitcoin/master 96c7f2c Jeremy Rubin: Add CheckQueue Tests
+11:24:08 <bitcoin-git> bitcoin/master 2c781fb Wladimir J. van der Laan: Merge #9497: CCheckQueue Unit Tests...
+11:24:21 <bitcoin-git> [bitcoin] laanwj closed pull request #9497: CCheckQueue Unit Tests (master...checkqueue-tests) https://github.com/bitcoin/bitcoin/pull/9497
+11:56:25 <bitcoin-git> [bitcoin] laanwj pushed 3 new commits to master: https://github.com/bitcoin/bitcoin/compare/2c781fb92026...416809c11b82
+11:56:26 <bitcoin-git> bitcoin/master abe7b3d Suhas Daftuar: Don't require segwit in getblocktemplate for segwit signalling or mining...
+11:56:26 <bitcoin-git> bitcoin/master c85ffe6 Suhas Daftuar: Test transaction selection when gbt called without segwit support
+11:56:27 <bitcoin-git> bitcoin/master 416809c Wladimir J. van der Laan: Merge #9955: Don't require segwit in getblocktemplate for segwit signalling or mining...
+11:56:44 <bitcoin-git> [bitcoin] laanwj closed pull request #9955: Don't require segwit in getblocktemplate for segwit signalling or mining (master...2017-03-mining-segwit-changes) https://github.com/bitcoin/bitcoin/pull/9955
+12:07:06 <bitcoin-git> [bitcoin] laanwj pushed 4 new commits to master: https://github.com/bitcoin/bitcoin/compare/416809c11b82...ce01e6226ce5
+12:07:07 <bitcoin-git> bitcoin/master c5adf8f Jonas Schnelli: [Qt] Show more significant warning if we fall back to the default fee
+12:07:08 <bitcoin-git> bitcoin/master 3e4d7bf Luke Dashjr: Qt/Send: Figure a decent warning colour from theme
+12:07:08 <bitcoin-git> bitcoin/master 7abe7bb Luke Dashjr: Qt/Send: Give fallback fee a reasonable indent
+12:07:16 <bitcoin-git> [bitcoin] laanwj closed pull request #9481: [Qt] Show more significant warning if we fall back to the default fee (master...2017/01/fee_warning) https://github.com/bitcoin/bitcoin/pull/9481
+13:23:48 <bitcoin-git> [bitcoin] NicolasDorier opened pull request #9991: listreceivedbyaddress Filter Address (master...listreceivedbyaddress-filtered) https://github.com/bitcoin/bitcoin/pull/9991
+14:11:44 <bitcoin-git> [bitcoin] MarcoFalke closed pull request #9503: listreceivedbyaddress Filter Address (master...listreceivedbyaddress-filtered) https://github.com/bitcoin/bitcoin/pull/9503
+15:40:02 <afk11_> could someone get me the raw block hex for 000000000066757b6b59f9a18b1021f160e48f0f75211800961c4fe2535acd7f - pm please
+15:40:07 <afk11_> (on testnet)
+15:45:42 <nemgun> one minut
+15:48:43 <afk11_> thanks. your node version would interest me as well
+15:49:55 <nemgun> i use an api
+15:50:22 <nemgun> webbtc.com says the block doesn't exists
+15:52:43 <sipa> afk11_: i onoy have the header
+15:54:41 <sipa> *only
+15:57:37 <Victorsueca> afk11_: still need it?
+16:14:10 <afk11_> my segwit node has something different for that height. its currently on 1093617, but v0.12 explorers are on 1093623. the last block I have in common with them is 00000000000000ebf174a2ccaaf2024baadba5cef04862d2ce261097c574f712
+16:14:27 <afk11_> which is 1093555
+16:15:45 <Victorsueca> yeah, I think testnet got hard-forked at some point around that
+16:16:16 <nemgun1> Victorsueca, didn't heard of a testnet hard fork
+16:16:18 <afk11_> looking for a reject message or something
+16:18:23 <Victorsueca> I don't remember well but I think bitcoin classic got to hard-fork on testnet
+16:23:52 <nemgun1> Victorsueca, bitcoin classic is annother coin no ?
+16:26:13 <Victorsueca> it's a hard-fork that replaces the rule that says blocks can't be more than 1MB for one that says blocks can be up to 2MB
+16:27:09 <nemgun1> ah     
+17:51:54 <tb302> Hello, is there a possibility at electrum to receive a notification when a payment is received?
+17:52:45 <achow101> tb302: this channel is for bitcoin core, not electrum
+17:53:13 <tb302> oh sry, is there a channel for electrum?
+17:53:51 <achow101> probably #electrum
+22:48:12 <bitcoin-git> [bitcoin] antron3000 opened pull request #9992: Update amount.h (master...patch-1) https://github.com/bitcoin/bitcoin/pull/9992
+22:49:07 <bitcoin-git> [bitcoin] fanquake closed pull request #9992: Update amount.h (master...patch-1) https://github.com/bitcoin/bitcoin/pull/9992
+22:53:09 <bitcoin-git> [bitcoin] pstratem opened pull request #9993: Initialize nRelockTime (master...2017-03-14-cwallet-nrelocktime-init) https://github.com/bitcoin/bitcoin/pull/9993
+23:31:33 <luke-jr> a number of decent BIPs have negative comments; I suggest perhaps people may wish to provide positive feedback to counter them. https://github.com/bitcoin/bips/pull/500
+23:37:47 <gmaxwell> luke-jr: really? thats what you're going to do?
+23:37:54 <gmaxwell> I can't even see what the comments are!
+23:38:35 <gmaxwell> oh it's fucking Voskuil shitting on everything.
+23:39:11 <gmaxwell> no, I think I'll just recommend no one use BIPs for anything. Process has failed.
+23:39:16 <luke-jr> …     
+23:39:46 <luke-jr> why can't you see what the comments are? why not leave positive comments?
+23:40:57 <luke-jr> processes may fail if people just give up rather than using them, but we're not quite there yet.
+23:47:19 <gmaxwell> luke-jr: the editor on github is uselessly bad.
+23:47:51 <gmaxwell> luke-jr: because someone who does pratically nothing but shit over anything has a fundimental advantage in this process.
+23:48:03 <gmaxwell> from a position of low reputation they can fling poo all day.
+23:48:21 <luke-jr> could git clone https://github.com/bitcoin/bips.wiki.git if that makes it easier
+23:48:57 <luke-jr> although I personally don't see a problem with github's editor
+23:54:25 <TD-Linux> how do I see the comments?

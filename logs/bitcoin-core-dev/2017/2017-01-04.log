@@ -1,0 +1,342 @@
+02:52:55 <morcos> BlueMatt: The remaining sdaftuar comment is in regards to the fact that you could announce two compact blocks via NewPoWValidBlock in quick succession even after the change to only announce potential new tips
+02:55:33 <morcos> If those are tied at the same height, then one of them will not have ever become our tip and sp wpm
+02:56:33 <morcos> oops..  and so won't be BLOCK_VALID_SCRIPTS or in our best chain and we'll stall any node asking for it
+03:00:02 <morcos> but yes the change to BLOCK_VALID_TRANSACTIONS is in the later line where we set "send".  and the recently added code in getdata to fix my bug from 9447 can go away.
+03:03:43 <gmaxwell> I've kinda wonered if we shouldn't just remember the NewPoWblock announcements that we've done e.g. {peer, hash} in a limitedmap, and then if we get in a request that is in that map, just blindly reply with the data on disk.
+03:03:50 <gmaxwell> Similar to how the relay pool works.
+03:05:10 <gmaxwell> (in that the relay pool means we'll give you a transaction we offered to you, even if we've since discarded it)
+03:07:33 <morcos> gmaxwell: that's what i was thinking at first too, but i think sdaftuar's solution might just be more elegant
+03:09:00 <morcos> as long as you lock cs_main if the requested hash doesn't match the cached block, that'll mean any announced block will be written to disk, and be available to be read..
+03:10:05 <morcos> since these will be rare, i don' tthink there is a performance issue with reading them back from disk, the only existing problem is we weren't serving them b/c we weren't seeing them as BLOCK_VALID_SCRIPTS b/c they'd never been connected
+03:10:24 <morcos> oh shoot... i keep forgetting... you can't serve them in that case
+03:10:40 <morcos> well if we're going to be pedantic about following the protocol we've got a problem
+03:11:00 <morcos> b/c we're announcing blocks before we even now if we're going to test them for validity, so what do we do if we never test them
+03:11:35 <morcos> also perhaps we never though through the case of what to do if we announce a block that turns out to be invalid... surely stalling the requester isn't the right course of action
+03:17:33 <gmaxwell> (actually the deseralizzation is pretty slow, as an aside)
+03:18:07 <gmaxwell> your concern is because we didn't really properly consider relaying unvalidated blocks, but we just glommed it on because it would have unfortunate to specify BIP152 another way.
+03:18:33 <morcos> i hope thats a statement and not a question
+03:18:50 <gmaxwell> We should specify a network message that says "I think block XYZ is invalid, if I told you about it before, forget about it, I'm not going to respond to requests about it."
+03:19:03 <gmaxwell> statement.
+03:19:15 <gmaxwell> A negative-inv if you will.
+03:19:48 <morcos> yeah..   but we need to do something for now..  
+03:20:06 <gmaxwell> though perhaps like the relay pool we ought to be willing to serve up data for any block we've pre-relayed, even if we never verified it and don't intend to. 
+03:20:39 <gmaxwell> which we could do with a relay pool like strategy. even avoid putting them on disk... (who cares about a few megabytes of blocks in ram?) 
+03:21:51 <morcos> yes but avoiding disk is an unnecessary optimization... we're talking about a rare race condition here (and we've already writtent them to disk before we've even decided whether to validate or not)
+03:23:57 <gmaxwell> okay, from your comments above I was thinking there was some path where we didn't save to disk.
+03:24:42 <gmaxwell> We don't generally want to allow arbritary peers to fetch blocks on disk that aren't in our best chain. (leads to fingerprinting attacks). Which was why I made the peer,hash suggestion above.
+03:26:17 <morcos> gmaxwell: we already have other various protections that aren't always that it's in our best chain, in this case, we require non-best-chain blocks to be less than 30 days old
+03:26:40 <morcos> but we also require BLOCK_VALID_SCRIPTS, if we just loosen that we're ok  (for the case of untested blocks)
+03:27:28 <morcos> i still think we potentially have a problem about what to do with blocks that turn out to be invalid
+03:27:51 <morcos> back in a bit
+03:36:29 <gmaxwell> I think for now we should serve them if we've advertised them... but should make a protocol extension so we can refuse to. 
+03:37:05 <gmaxwell> (we do ourselves no favors to help the network converge on things we think are invalid)
+06:33:08 <gmaxwell> why do we know have a birthday/rescan height for importaddress? 
+06:33:39 <gmaxwell> I had thought this was going to get fixed with a range setting for the rescan rpc, but I see we closed that with 'you should import with birthdays' but there is no way to do that for a watching address import.
+06:36:22 <gmaxwell> oh I see importmulti has a timestamp. cool.
+06:38:00 <gmaxwell> midnightmagic: wrt the question someone was asking in #bitcoin about how do you handle an import backlog for a node that was offline: You use importmulti with the approrpiate birthdates, and it will handle any required rescan.
+06:39:40 <gmaxwell> perhaps the importaddress RPC help text should recommend you use importmulti instead.
+07:21:32 <bitcoin-git> [bitcoin] laanwj pushed 2 new commits to master: https://github.com/bitcoin/bitcoin/compare/2a524b8e8fe6...649cf5fe894b
+07:21:32 <bitcoin-git> bitcoin/master fab6c5f MarcoFalke: [qt] Do not translate `~`
+07:21:33 <bitcoin-git> bitcoin/master 649cf5f Wladimir J. van der Laan: Merge #9462: [qt] Do not translate tilde character...
+07:21:52 <bitcoin-git> [bitcoin] laanwj closed pull request #9462: [qt] Do not translate tilde character (master...Mf1701-qtTransTilde) https://github.com/bitcoin/bitcoin/pull/9462
+08:11:54 <gmaxwell> gah we still sign inside the transaction creation inner loop?! I thought we fixed that a long time ago. :-/
+08:12:03 <gmaxwell> insanity.
+08:38:18 <jonasschnelli> gmaxwell: you don't if you are using fundrawtx
+08:38:46 <jonasschnelli> well, you use the dummy signer
+08:41:49 <Jouke> pruning node do forward blocks nowadays right?
+08:41:56 <gmaxwell> yes.
+08:42:52 <Jouke> A rescan on my problem node didn't work, so I removed the block and chainstate dir and let it sync from fresh.
+08:43:34 <gmaxwell> rescan? why were you rescanning?
+08:44:18 <Jouke> I had that problem before which you helped me with a couple of days ago.
+08:44:47 <Jouke> It couldn't read a block from disk when I issued a getblock rpc call
+08:44:52 <gmaxwell> did you rescan or reindex?
+08:45:06 <gmaxwell> rescan will do nothing, so if that didn't work it's unsurprising.
+08:45:14 <Jouke> Euh, reindex indeed
+08:45:36 <Jouke> I did a reindex
+08:45:45 <gmaxwell> whew. Interesting!
+08:46:38 <Jouke> But since it was connected only to a pruning node, I had it temporarily connect to an other node of mine through an ssh tunnel.
+08:46:55 <gmaxwell> yes, can't fetch the history through the pruned node.
+08:47:54 <Jouke> That connection went down this evening (I'm in europe), and it synced to block 445248
+08:48:33 <Jouke> But the pruning node it connects to should have the rest of the blocks as prune=80000
+08:48:46 <gmaxwell> if you were expecting it to fetch blocks that weren't at the tip but were within the pruning window, that also won't work: the pruned node has no way to tell the peer what blocks it has.
+08:49:55 <gmaxwell> your fetching node will not try to sync off it. But when the pruned node has a new block it will relay it along (and if there is a reorg required, the client node will still fetch whatever blocks are required to accomplish the reorg).
+08:50:28 <Jouke> Hmm, ok.
+08:50:55 <Jouke> So my expectations were wrong. Thanks again for explaining!
+08:57:16 <bitcoin-git> [bitcoin] gmaxwell opened pull request #9465: [Wallet] Do not perform ECDSA in the fee calculation inner loop. (master...no_signing_in_inner_loop) https://github.com/bitcoin/bitcoin/pull/9465
+09:10:06 <gmaxwell> wumpus: I'm glad I wasn't the only person who thought it was already the case.
+09:10:30 <bitcoin-git> [bitcoin] fanquake opened pull request #9467: [Trivial] [Doc] Install Protobuf v3 on OS X (master...osx-protobuf-doc) https://github.com/bitcoin/bitcoin/pull/9467
+09:10:46 <gmaxwell> only noticed it wasn't when I went to decrement the fee when we found we needed less than we expected and found I couldn't because the transaction was already signed.
+09:10:47 <wumpus> gmaxwell: I thought that was exactly why the dummy signer was introduced, but apparently not 
+09:11:23 <gmaxwell> I ... think there was a miscommunication when it was proposed that a dummy signer be used there. :P
+09:12:11 <gmaxwell> As in someone thought that it was only needed for the fundrawtransaction case. :P
+09:12:12 <wumpus> probably
+09:12:25 <wumpus> ohh, so that's why it was introduced. Yes I remember now
+09:12:52 <wumpus> anyhow using it for normal transaction generation makes a lot of sense
+09:13:16 <gmaxwell> should be a lot faster in some cases.
+09:13:30 <gmaxwell> but also lets us do more sensible things with fees.
+09:23:23 <jonasschnelli> We could remove the "real" signing from CreateTransaction and factor out SignTransaction (from signrawtx) and use everywhere Create/Fund/Sign.
+09:23:40 <jonasschnelli> (everywhere internally)
+09:23:49 <jonasschnelli> Qt / sendtoaddr / sendmany
+09:24:56 <jonasschnelli> Ah. Just saw. #9465
+09:24:58 <gribble> https://github.com/bitcoin/bitcoin/issues/9465 | [Wallet] Do not perform ECDSA signing in the fee calculation inner loop. by gmaxwell · Pull Request #9465 · bitcoin/bitcoin · GitHub
+09:40:01 <fanquake> Is libevent 2.1.7 actually a release candidate, or just new beta version? Maybe a chance for a new release in the next few months.
+09:40:47 <fanquake> wumpus would you be opposed to moving depends to the latest libevent beta (which it is pre 0.14) for the 0.14 release?
+09:41:51 <fanquake> Just looking through dependancies now. Qt is another one to consider. 5.7 has had a point release, so should be more stable.
+09:42:29 <cfields> fanquake: speaking of, I know I owe you a bunch of review/acks on depends PRs. Been rushing to get net stuff finished up. I'll find some time this week to go through those.
+09:43:51 <fanquake> cfields no worries. I've just fixed-up the Zero-MQ one. Was going to open a more general depends related one tonight/tomorrow. Are you working on anything there that might conflict?
+09:45:12 <cfields> fanquake: no, only qt would conflict. I have a halfway-rewritten .mk to take advantage of some of the new build features for 5.7. But iirc we can bump without that and save it for 5.8 if needed.
+09:46:11 <cfields> er, that should say halfway-done rewrite
+09:47:36 <fanquake> cfields cool. I'll get these changes finished up and PR. Are we at all confident of dropping Boost for 0.14.0? Otherwise is a 1.61.0 -> 1.63.0 bump worth it in the interim?
+09:48:37 <cfields> fanquake: yea, not going to make it for 0.14. The changes are no fun to review, so it tends to go slowly
+09:51:45 <fanquake> cfields fair enough, it's a long slog. You're doing great work though. :)
+09:53:08 <cfields> heh, thanks
+10:21:51 <wumpus> fanquake: no, I'd propose the same
+10:22:09 <wumpus> fanquake: the libevent beta is *lots* better than the last stable, lots of fixes and new features
+10:23:04 <fanquake> wumpus: Great, i'll work on some changes for that as well.
+10:25:48 <wumpus> IIRC also means a windows-specific patch is no longer necesary
+10:26:25 <fanquake> Yes, I think there is the possibility to drop some workarounds as well.
+10:26:35 <fanquake> Yea #8867
+10:26:37 <gribble> https://github.com/bitcoin/bitcoin/issues/8867 | Move to Libevent 2.1.x · Issue #8867 · bitcoin/bitcoin · GitHub
+11:09:47 <bitcoin-git> [bitcoin] laanwj pushed 2 new commits to master: https://github.com/bitcoin/bitcoin/compare/649cf5fe894b...c0ddd32bf629
+11:09:47 <bitcoin-git> bitcoin/master 27765b6 isle2983: Increment MIT Licence copyright header year on files modified in 2016...
+11:09:48 <bitcoin-git> bitcoin/master c0ddd32 Wladimir J. van der Laan: Merge #9450: Increment MIT licence copyright header year on files modified in 2016...
+11:10:04 <bitcoin-git> [bitcoin] laanwj closed pull request #9450: Increment MIT licence copyright header year on files modified in 2016 (master...PR-increment-year) https://github.com/bitcoin/bitcoin/pull/9450
+11:22:17 <bitcoin-git> [bitcoin] laanwj pushed 8 new commits to master: https://github.com/bitcoin/bitcoin/compare/c0ddd32bf629...d9ae1cefa081
+11:22:18 <bitcoin-git> bitcoin/master 7325b15 Cory Fields: net: a few small cleanups before replacing boost threads...
+11:22:18 <bitcoin-git> bitcoin/master 799df91 Cory Fields: net: add CThreadInterrupt and InterruptibleSleep
+11:22:19 <bitcoin-git> bitcoin/master 0985052 Cory Fields: net: make net interruptible...
+11:22:28 <bitcoin-git> [bitcoin] laanwj closed pull request #9289: net: drop boost::thread_group (master...connman-threads) https://github.com/bitcoin/bitcoin/pull/9289
+11:23:31 <bitcoin-git> [bitcoin] laanwj pushed 5 new commits to master: https://github.com/bitcoin/bitcoin/compare/d9ae1cefa081...869781c51cc1
+11:23:32 <bitcoin-git> bitcoin/master c44e4c4 Pieter Wuille: Make AcceptToMemoryPool take CTransactionRef
+11:23:32 <bitcoin-git> bitcoin/master 62607d7 Pieter Wuille: Convert COrphanTx to keep a CTransactionRef
+11:23:33 <bitcoin-git> bitcoin/master 6713f0f Pieter Wuille: Make FillBlock consume txn_available to avoid shared_ptr copies
+11:23:42 <bitcoin-git> [bitcoin] laanwj closed pull request #9283: A few more CTransactionRef optimizations (master...sharedblock2) https://github.com/bitcoin/bitcoin/pull/9283
+11:34:21 <bitcoin-git> [bitcoin] laanwj pushed 3 new commits to master: https://github.com/bitcoin/bitcoin/compare/869781c51cc1...1ce7ede2a9df
+11:34:22 <bitcoin-git> bitcoin/master eab8e1b Alex Morcos: fix a bug if the min fee is 0 for FeeFilterRounder
+11:34:22 <bitcoin-git> bitcoin/master f8d43b8 Alex Morcos: Avoid rollingMinimumFeeRate never being able to decay below half
+11:34:23 <bitcoin-git> bitcoin/master 1ce7ede Wladimir J. van der Laan: Merge #9288: Fix a bug if the min fee is 0 for FeeFilterRounder...
+11:34:29 <bitcoin-git> [bitcoin] laanwj closed pull request #9288: Fix a bug if the min fee is 0 for FeeFilterRounder (master...fixFFRbug) https://github.com/bitcoin/bitcoin/pull/9288
+11:48:18 <bitcoin-git> [bitcoin] laanwj pushed 2 new commits to master: https://github.com/bitcoin/bitcoin/compare/1ce7ede2a9df...d65a13b773f8
+11:48:18 <bitcoin-git> bitcoin/master 3f67972 accraze: updated listsinceblock rpc docs...
+11:48:19 <bitcoin-git> bitcoin/master d65a13b Wladimir J. van der Laan: Merge #9396: Updated listsinceblock rpc documentation...
+11:48:35 <bitcoin-git> [bitcoin] laanwj closed pull request #9396: Updated listsinceblock rpc documentation (master...docs-listsinceblock-rpc) https://github.com/bitcoin/bitcoin/pull/9396
+12:01:33 <bitcoin-git> [bitcoin] MarcoFalke pushed 2 new commits to master: https://github.com/bitcoin/bitcoin/compare/d65a13b773f8...c2ea1e6561ca
+12:01:33 <bitcoin-git> bitcoin/master 0513c70 Gregory Sanders: Make rpcauth help message clearer, add example in example .conf
+12:01:34 <bitcoin-git> bitcoin/master c2ea1e6 MarcoFalke: Merge #9401: Make rpcauth help message clearer, add example in example .conf...
+12:01:46 <bitcoin-git> [bitcoin] MarcoFalke closed pull request #9401: Make rpcauth help message clearer, add example in example .conf (master...rpcauthnotes) https://github.com/bitcoin/bitcoin/pull/9401
+12:46:49 <bitcoin-git> [bitcoin] MarcoFalke pushed 2 new commits to master: https://github.com/bitcoin/bitcoin/compare/c2ea1e6561ca...5bc3b6cede8d
+12:46:49 <bitcoin-git> bitcoin/master 35ee63c fanquake: [Doc] Install Protobuf v3 on OS X
+12:46:50 <bitcoin-git> bitcoin/master 5bc3b6c MarcoFalke: Merge #9467: [Trivial] [Doc] Install Protobuf v3 on OS X...
+12:47:05 <bitcoin-git> [bitcoin] MarcoFalke closed pull request #9467: [Trivial] [Doc] Install Protobuf v3 on OS X (master...osx-protobuf-doc) https://github.com/bitcoin/bitcoin/pull/9467
+13:15:15 <bitcoin-git> [bitcoin] fanquake opened pull request #9468: [WIP][Depends] Dependancy updates for 0.14.0 (master...depends-update-014) https://github.com/bitcoin/bitcoin/pull/9468
+13:28:30 <bitcoin-git> [bitcoin] fanquake opened pull request #9469: [WIP][depends] Qt 5.7.1 (master...depends-0-14-0-qt) https://github.com/bitcoin/bitcoin/pull/9469
+13:37:28 <bitcoin-git> [bitcoin] laanwj opened pull request #9470: qt: Set (count) placeholder in sendcoinsdialog to notranslate (master...2017_01_more_translate_fixes) https://github.com/bitcoin/bitcoin/pull/9470
+13:42:27 * jonasschnelli is downloading github issue/PR-html 0-10000 to process html and calculate how many comments where made in 2016
+13:43:04 <fanquake> jonasschnelli What's your guess?
+13:43:11 <jonasschnelli> No idea. :)
+13:43:20 <jonasschnelli> I guess around 30 per day
+13:44:39 <jonasschnelli> I though about counting words per comment,... but due to code/log copy and paste, etc., this is not really representative 
+13:45:40 <fanquake> I was going to say far less than that, maybe between 3000-5000 comments total. However now I think about it, some days I'd easily see > 30 emails from bitcoin/bitcoin heh
+13:46:01 <fanquake> Depends how many people you have blocked :p
+13:47:13 <MarcoFalke> Huh, you can block comments from specific people?
+13:48:01 <fanquake> I don't think so, just block the entire user. So you won't see any PRs/comments etc
+13:48:42 <MarcoFalke> hmm, interesting. Luckily we don't have returning spammers.
+13:50:14 <fanquake> One thing I had been considering was going back through some ancient issues/PRs, and "locking" the conversation. That would at least stop the random comments/replies on some.
+14:00:57 <fanquake> wumpus looks like we can drop both libevent patches
+14:08:37 <sipa> jonasschnelli: isn't easier through the json interface?
+14:09:12 <bitcoin-git> [bitcoin] fanquake opened pull request #9471: [WIP][depends] libevent 2.1.7rc (master...depends-0-14-0-libevent) https://github.com/bitcoin/bitcoin/pull/9471
+14:09:19 <jonasschnelli> sipa: last time I checked there where some limits and not all data was available
+14:13:28 <jonasschnelli> sipa: I guess the main problem is: curl https://api.github.com/rate_limit
+14:13:51 <jonasschnelli> Maybe I need to a sleep(100) and run it over night
+14:14:08 <jonasschnelli> I mean, not I need a sleep(100), the script.
+14:19:01 <jonasschnelli> Ah. Found the reason why I didn't used the API: "Requests that return multiple items will be paginated to 30 items by default."
+14:20:17 <bitcoin-git> [bitcoin] MarcoFalke pushed 2 new commits to master: https://github.com/bitcoin/bitcoin/compare/5bc3b6cede8d...df1ab5b4d67b
+14:20:17 <bitcoin-git> bitcoin/master 388ea19 Wladimir J. van der Laan: qt: Set (count) placeholder in sendcoinsdialog to notranslate
+14:20:18 <bitcoin-git> bitcoin/master df1ab5b MarcoFalke: Merge #9470: qt: Set (count) placeholder in sendcoinsdialog to notranslate...
+14:20:32 <bitcoin-git> [bitcoin] MarcoFalke closed pull request #9470: qt: Set (count) placeholder in sendcoinsdialog to notranslate (master...2017_01_more_translate_fixes) https://github.com/bitcoin/bitcoin/pull/9470
+14:50:37 <luke-jr> https://www.reddit.com/r/Bitcoin/comments/5ltw5n/bitcoin_core_v0131_sends_enormously_high_fee/ seems to not be an isolated case
+14:54:23 <MarcoFalke> jonasschnelli: I think there is already a repo with all the github comments to Bitcoin Core. (Including history for each comment)
+14:54:44 <MarcoFalke> But I can't find the link. I think someone mentioned it last year in Zürich
+14:54:48 <jonasschnelli> Yes. I remember that. Is it up to date? I can't recall the URL though
+14:56:37 <jonasschnelli> A html dump is always a good thing. Also, parsing auto-generated-html is simple and a good regex exercise. :)
+14:56:57 <luke-jr> a markdown dump would be better *hides*
+14:59:17 <jonasschnelli> luke-jr: Yeah. But does Github offers a md dump? I don't think so.
+14:59:29 <rabidus_> http://bitcoinfees.21.co shows that there are plenty of more those 421-450 satoshi/byte transactions. Maybe related to that bug?
+15:01:37 <MarcoFalke> kanzure: ^ Might know the url to the repo. :)
+15:02:01 <kanzure> actually no, i'd like to know that repo as well
+15:02:15 <MarcoFalke> How come no one ever reported that wallet fee bug?
+15:03:29 <kanzure> (i've also never heard of it.)
+15:05:19 <luke-jr> jonasschnelli: there must be some way, since the AJAX gets it for comment editing
+15:07:04 <kanzure> or email inbox receiving all comments
+15:07:30 <kanzure> which is better because you have even deleted comments (which, ahem, has happened to btcdrak and others)
+15:13:36 <jtimon> jonasschnelli: I just realized I never understood your proposal for the spv mode in bitcoin core (or maybe I'm missing something about bloom filter based implementations of SPV)
+15:13:59 <jonasschnelli> jtimon: It's simple.
+15:14:07 <jtimon> you said that this is better for privacy because it will download full blocks, which makes sense to me
+15:14:24 <jtimon> but how do you know which blocks you want to download?
+15:14:24 <jonasschnelli> Just download blocks, scan transactions, if relevant to the wallet, mark them a fSPV=true
+15:14:31 <jonasschnelli> Just all of them!
+15:14:43 <jonasschnelli> But not deeper then your wallet birthday.
+15:15:08 <jonasschnelli> If you start a fresh bitcoin-qt/d, you download only a couple of blocks and can start using Core with SPV
+15:15:08 <jtimon> mhmm, you download all blocks without validating them?
+15:15:28 <jonasschnelli> jtimon: You have to do that anyways
+15:15:32 <jonasschnelli> (if you want a full node)
+15:15:36 <jtimon> ok, I get now, thanks
+15:15:48 <jonasschnelli> Just download the relevant blocks first, don't validate and use them for SPV
+15:16:21 <jonasschnelli> As soon as we have block-bloom-filters, we can find out which of the blocks are relevant to the wallet (2nd step)
+15:18:11 <MarcoFalke> kanzure: jonasschnelli: If it is on the web, you can find it: https://github.com/zw/bitcoin-gh-meta
+15:18:19 <jonasschnelli> MarcoFalke: thanks.
+15:18:56 <jonasschnelli> jtimon: If your node is out-of-sync for a week, you need to catch up 144*7 blocks = ~1GB data, ... .maybe 30min.
+15:19:35 <jonasschnelli> and the download blocks are kept for the later full-validation
+15:20:26 <jtimon> thanks again, it was the "download all blocks from wallet creation" part that I was missing
+15:25:55 <kanzure> MarcoFalke: thank you. i've now timestamped that repository as of 38ff87cb68592ca19b10803908cf3d1bf0320bf7 :D.
+15:29:17 <kanzure> we should probably ask whoever maintains that to do some automatic timestamping (petertodd made a git compatibility tool)
+15:42:08 <bitcoin-git> [bitcoin] laanwj pushed 3 new commits to master: https://github.com/bitcoin/bitcoin/compare/df1ab5b4d67b...123ea7362478
+15:42:09 <bitcoin-git> bitcoin/master fae26e8 MarcoFalke: [qt] Add more sources to translate
+15:42:09 <bitcoin-git> bitcoin/master facf3e7 MarcoFalke: [qt] `make translate`
+15:42:10 <bitcoin-git> bitcoin/master 123ea73 Wladimir J. van der Laan: Merge #9457: [qt] Select more files for translation...
+15:42:28 <bitcoin-git> [bitcoin] laanwj closed pull request #9457: [qt] Select more files for translation (master...Mf1701-qtTrans) https://github.com/bitcoin/bitcoin/pull/9457
+15:56:37 <gmaxwell> morcos: RE #9167  I asked a question there and I think you may have answered me on IRC but I don't remember the reply.
+15:56:39 <gribble> https://github.com/bitcoin/bitcoin/issues/9167 | IsAllFromMe by morcos · Pull Request #9167 · bitcoin/bitcoin · GitHub
+15:59:59 <morcos> gmaxwell: yep, will copy conversation into PR
+16:01:33 <luke-jr> gmaxwell: sigh, #9326 apparently breaks with LibreSSL
+16:01:35 <gribble> https://github.com/bitcoin/bitcoin/issues/9326 | Update for OpenSSL 1.1 API. by gmaxwell · Pull Request #9326 · bitcoin/bitcoin · GitHub
+16:05:54 <gmaxwell> luke-jr: okay, well we don't support that.... And dark, I did test it with older OpenSSL.
+16:06:27 <luke-jr> apparently LibreSSL claims to be OpenSSL >=1.1 for some stupid reason :/
+16:06:40 <luke-jr> without supporting 1.1 APIs..
+16:07:18 <gmaxwell> morcos: oh right, that was where I commented that we should track input values so fees could be computed accurately.
+16:07:49 <morcos> ha, yes, i left out the rest of the conversation, because i figured that was a bigger change. sorry.
+16:08:03 <gmaxwell> it was, I agree.
+16:08:18 <luke-jr> libressl-2.5.0/include/openssl/opensslv.h:#define OPENSSL_VERSION_NUMBER  0x20000000L
+16:08:19 <luke-jr> >_<     
+16:10:56 <timothy> luke-jr: cool
+16:11:14 <gmaxwell> luke-jr: so it needs to be changed to a #if NEW_OPENSSL_API  and a #define NEW_OPENSSL_API that has a different version test for libressl and openssl?
+16:12:11 <luke-jr> I guess so. I was just going to change it to http://bpaste.net/show/ac2c68d93576
+16:12:30 <luke-jr> (getting some libressl user to test this before I open a PR)
+16:12:44 <timothy> luke-jr: I think you should use something like have_func("CRYPTO_lock") || $defs.push("-DHAVE_OPENSSL_110_THREADING_API")
+16:13:07 <timothy> check if CRYPTO_lock function exists instead of rely on OPENSSL_VERSION_NUMBER
+16:13:18 <luke-jr> EVP_MD_CTX_new in this case
+16:13:41 <luke-jr> I suppose that'd probably be more future-proof if LibreSSL then adds it
+16:18:46 <luke-jr> someone here has an OpenSSL 1.1 system? Can you test http://bpaste.net/show/7565deaf5c48 ?
+16:20:17 <luke-jr> (note re-running autogen.sh is needed)
+16:22:00 <timothy> luke-jr: give me 2 minutes
+16:24:37 <bitcoin-git> [bitcoin] sipa opened pull request #9472: Disentangle progress estimationc from heckpoints and update it (master...update_tx_estimation) https://github.com/bitcoin/bitcoin/pull/9472
+16:40:18 <bitcoin-git> [bitcoin] sipa opened pull request #9474: Mark the minconf parameter to move as ignored (master...stale_minconf_parameter) https://github.com/bitcoin/bitcoin/pull/9474
+16:41:13 <timothy> luke-jr: you have to use AC_CHECK_FUNCS instead
+16:47:11 <luke-jr> timothy: does this work any better? http://bpaste.net/show/b0c01efeceb6
+16:49:04 <timothy> AC_CHECK_DECLS is wrong
+16:49:28 <timothy> wait
+16:49:55 <gmaxwell> luke-jr: patch does not work on openssl 1.1
+16:51:21 <gmaxwell> HAVE_DECL_EVP_MD_CTX_NEW isn't getting set.
+16:54:31 <timothy> setting CFLAGS is useless since it's using g++
+16:55:23 <luke-jr> hmm     
+16:55:41 <timothy> configure:29569: g++ -c -g -O2 -Wall -Wextra -Wformat -Wformat-security -Wno-unused-parameter -DHAVE_BUILD_INFO -D__STDC_FORMAT_MACROS conftest.cpp >&5
+16:57:10 <timothy> gmaxwell: do you have the same behaviour?
+17:02:11 <luke-jr> ok, tested http://bpaste.net/show/5acc82591b69 with a non-installed OpenSSL 1.1 build, should work finally
+17:03:47 <timothy> +CXXFLAGS="${CFLAGS} ${SSL_CFLAGS}"
+17:03:49 <timothy> typo
+17:04:02 <timothy> CXXFLAGS+"${CXXFLAGS} ${SSL_CFLAGS}" imho
+17:04:08 <timothy> CXXFLAGS=
+17:05:15 <luke-jr> oops good catch
+17:05:29 * luke-jr wonders why autoconf doesn't have a macro to push-and-append stuff like this
+17:06:12 <timothy> since SSL_CXXFLAGS doesn't exists, SSL_CFLAGS is ok
+17:06:48 <gmaxwell> that (fixed version of luke's patch) compiles for me.
+17:07:08 <timothy> for me too
+17:08:41 <luke-jr> thanks
+17:08:48 <bitcoin-git> [bitcoin] luke-jr opened pull request #9475: Let autoconf detect presence of EVP_MD_CTX_new (master...EVP_MD_CTX_new) https://github.com/bitcoin/bitcoin/pull/9475
+17:16:45 <timothy> luke-jr: why don't you use  #include <openssl/evp.h> (https://www.openssl.org/docs/manmaster/man3/EVP_MD_CTX_new.html) ?
+17:18:00 <luke-jr> timothy: the actual code doesn't.
+17:18:23 <luke-jr> figure less hiccups if the check and code are closer aligned
+17:21:18 <timothy> luke-jr: on openssl 1.1  you have openssl/evp.h
+17:21:58 <luke-jr> x509_vfy.h includes evp.h, and Core's code only includes x509_vfy.h
+17:26:18 <jtimon> how realistic it is to hope to get https://github.com/bitcoin/bitcoin/pull/8994 merged for 0.14 ?
+17:27:21 <jtimon> what is it missing? as said in a comment, segwit.py and p2p-compactblocks.py still need to run with self.chain = "regtest" instead of self.chain = "custom". But perhaps that's ok?
+17:37:21 <jtimon> maybe a new rpc test changing some chainparams values?
+17:50:18 <MarcoFalke> cfields: Any guess why #9416 causes a undefined reference to `qInitResources_bitcoin()'?
+17:50:19 <gribble> https://github.com/bitcoin/bitcoin/issues/9416 | travis: make distdir before make by MarcoFalke · Pull Request #9416 · bitcoin/bitcoin · GitHub
+18:20:37 <paveljanik> MarcoFalke, https://travis-ci.org/bitcoin/bitcoin/jobs/187303535#L1939
+18:20:46 <paveljanik> Cannot find file 'res/movies/spinner-000.png'
+18:21:27 <paveljanik> strange 8)
+18:24:28 <Chris_Stewart_5> Just to be clear, there are public keys in the blockchain that do not pass the `IsCompressedOrUncompressedPubKey` check right? This is enforced as policy right? 
+18:28:42 <sipa> there may be
+18:28:44 <sipa> i'm not sure
+18:28:45 <bitcoin-git> [bitcoin] instagibbs closed pull request #8992: Enable pubkey lookup for p2sh-p2wpkh in validateaddress (master...validatep2pkh) https://github.com/bitcoin/bitcoin/pull/8992
+18:28:57 <sipa> there certainly are in testnet
+18:29:16 <Chris_Stewart_5> sipa: Is there a BIP that was proposed that check?
+18:31:01 <sipa> not afaik
+18:38:45 <cfields> MarcoFalke: hmm, sounds like something's legitimately not getting included
+18:39:12 <MarcoFalke> paveljanik had a hint. Let me try to solve the wildcard
+18:40:04 <cfields> MarcoFalke: ah, missed that
+18:45:47 <cfields> MarcoFalke: hmm, it's been a while, but i'm assuming that I somehow missed the other qrc in fc4ad0c7fcf2e5841756c9d1003f95c879ee5cd2
+18:48:02 <Chris_Stewart_5> sipa: We don't have a more general public key check do we? For instance, a valid public key encoding that encompasses all encodings that are valid in openssl?
+18:48:12 <cfields> MarcoFalke: so.. http://pastebin.com/raw/xYXmu8Jk
+18:48:21 <MarcoFalke> cfields: Could be but when this is the cause, I don't understand why travis didn't fail back then: https://github.com/bitcoin/bitcoin/blob/fc4ad0c7fcf2e5841756c9d1003f95c879ee5cd2/.travis.yml#L76
+18:48:58 <sipa> Chris_Stewart_5: CPubKey::IsFullyValid()
+18:49:09 <sipa> (which is implemented in libsecp256k1)
+18:49:17 <Chris_Stewart_5> Thank you! 
+18:50:07 <cfields> MarcoFalke: unsure. The above is just a guess. I need to catch a flight, I'll catch up on irc logs later
+18:50:25 <MarcoFalke> sure, will try your patch
+18:50:28 <gmaxwell> sipa: I'm doubtful that SIGCHECK_VERIFICATION_FACTOR is correct anymore except on really slow computers, fwiw.
+18:50:42 <cfields> MarcoFalke: heh, that came off as very rude. Wasn't intentional :)
+18:50:50 <sipa> gmaxwell: willing to change it based on HARD DATA
+18:51:02 <MarcoFalke> cfields: I didn't read any rudeness. :P
+18:51:13 <gmaxwell> 'HARD DATA, Soft forks.'
+18:51:26 <sipa> gmaxwell: though, it's probably better to overshoot than undershoot
+18:51:36 <sipa> (seeing a progress bar speed up over time is nice)
+18:51:52 <Chris_Stewart_5> /r/oddlysatisfying
+18:52:14 <gmaxwell> jeremyrubin: did you ever explore having a simple bypass of the signature cache when validating blocks far from the best header, to reduce lock contention during IBD?
+18:52:22 <sipa> gmaxwell: oops
+18:52:29 <sipa> my code is wrong
+18:52:46 <sipa> it assumes no signature checks up to the timestamp given
+18:57:38 <Chris_Stewart_5> sipa: I did not realize libsecp256k1 had java bindings in the repo, nice! 
+18:58:08 <gmaxwell> they might even work!
+18:58:30 <sipa> gmaxwell: they have unit tests!
+18:58:56 <Chris_Stewart_5> assert(true == true, "true")
+19:00:11 <sipa> gmaxwell: jeremyrubin: did you ever explore having a simple bypass of the signature cache   ->   you can't do that at the sigcache level, as there may be CHECKSIG NOTs in the chain
+19:01:20 <gmaxwell> sipa: hm? just treat it as there being nothing in the cache for the whole block.
+19:01:35 <sipa> Ah     
+19:01:36 <sipa> nvm     
+19:01:42 <gmaxwell> which there won't be, in ibd.
+19:02:21 <jtimon> btw gmaxwell did you stop working on your patch to get rid of Checkpoints::GetLastCheckpoint() ? it looked quite advanced a while ago
+19:05:08 <gmaxwell> We're really review starved right now.
+19:09:09 <jtimon> I see
+19:09:30 <jtimon> but you didn't open a PR, did you?
+19:10:05 <jtimon> no, just looked
+19:10:17 <jtimon> anyway, leaving now...
+19:18:32 <MarcoFalke> cfields: Your patch works! Mind to create a pull for that some time after your flight?
+19:23:50 <morcos> gmaxwell: re: 9465, it concerns me a little that DummySignatureCreator creates 72-byte signatures and not 73-byte signatures.  I realize most of the time its neglible, but it seems like it could just lead to bad edge cases.  It seems like we should always overpay instead.
+19:28:31 <sipa> morcos: since low-S, the maximum is 72, i think
+19:28:35 <sipa> and on average 71.5
+19:28:50 <gmaxwell> darn sipa with the answer while I was off trying to confirm it. :)
+19:28:50 <morcos> ah, missed that.. yeah i was caring about the maximum
+19:30:17 <sipa> gmaxwell: of course, i also tried to confirm first :)
+19:30:35 <morcos> out of curiousity, how were you confirming that
+19:30:42 <sipa> 32 bytes S, 33 bytes R, 6 bytes DER stupidity, 1 byte sighash
+19:31:03 <sipa> is the maximum
+19:31:18 <sipa> where R is 32 bytes 50% of the tie
+19:31:51 <morcos> ok i thought you meant confirming S couldn't be more than 32 bytes, which seemed pretty obvious if i understood what low-S meant
+19:35:48 <sipa> maybe we should grind by default to produce a 32-byte R as well
+19:35:50 <sipa> :)     
+19:36:05 <sipa> would need 2 iterations on average
+19:38:04 <gmaxwell> sipa: it could be done in constant time using the endomorphism, no?
+19:40:03 <sipa> gmaxwell: oh, sure!
+19:40:14 <sipa> the negation endomorphism, you mean?
+19:41:37 <gmaxwell> negation doesn't change X, and it's used by low-S.  I mean multiply by lambda, potentially twice.
+19:43:02 <sipa> is there a guarantee that that will always result in a R.x value in the lower range?
+19:49:47 <bitcoin-git> [bitcoin] MarcoFalke pushed 2 new commits to master: https://github.com/bitcoin/bitcoin/compare/123ea7362478...0fc1c31a878e
+19:49:47 <bitcoin-git> bitcoin/master ffeb195 Alex Morcos: add test for -walletrejectlongchains
+19:49:47 <bitcoin-git> bitcoin/master 0fc1c31 MarcoFalke: Merge #9395: Add test for -walletrejectlongchains...
+19:49:57 <bitcoin-git> [bitcoin] MarcoFalke closed pull request #9395: Add test for -walletrejectlongchains (master...fixmovedtx) https://github.com/bitcoin/bitcoin/pull/9395
+19:51:43 <gmaxwell> sipa: thats why I asked, expirementally it's true bit it's not obvious to me how to prove it.
+19:53:05 <gmaxwell> sipa: I tested for F(-1) to F(-100000) and in all case either *beta or *beta^2 results in a number less than 2**255  
+19:53:32 <gmaxwell> okay -1 to -1000000 now.
+19:55:28 <gmaxwell> okay, theory disproved.
+19:56:41 <bitcoin-git> [bitcoin] sipa pushed 2 new commits to master: https://github.com/bitcoin/bitcoin/compare/0fc1c31a878e...7dac1e5e9e88
+19:56:41 <bitcoin-git> bitcoin/master b50cd7a Alex Morcos: Fix dangerous condition in ModifyNewCoins....
+19:56:41 <bitcoin-git> bitcoin/master 7dac1e5 Pieter Wuille: Merge #9107: Safer modify new coins...
+19:56:52 <bitcoin-git> [bitcoin] sipa closed pull request #9107: Safer modify new coins (master...saferModifyNewCoins) https://github.com/bitcoin/bitcoin/pull/9107
+19:58:46 <gmaxwell> (it's only true 87% of the time, but happens to hold for all very large and very small field elements)
+20:32:53 <dcousens> gmaxwell: RE https://github.com/bitcoin/bitcoin/issues/9463#issuecomment-270303374,  my point was for naming of the RPC calls
+20:33:37 <dcousens> Wait, I've just realised I've mis-read what belcher meant, I read it as:   " bitcoin nodes known to your node via RPC."
+20:34:17 <dcousens> as in,  RPC connections
+20:35:41 <gmaxwell> dcousens: I thought you might have been misreading it that way, thus the question.
+20:36:04 <dcousens> gmaxwell: cheers :)

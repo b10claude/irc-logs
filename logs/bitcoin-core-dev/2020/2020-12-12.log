@@ -1,0 +1,584 @@
+00:02:35 <achow101> I'll try an updated native_cctools first
+00:02:58 <sipa> cool
+00:03:15 <sipa> it's also possible that jonasschnelli's codesign tool is too old!
+00:03:28 <sipa> (as native_cctools was updated for 0.21)
+00:03:41 <achow101> Well it's worked for the previous rc
+00:04:29 <sipa> it may be that some alignment thing changed that doesn't matter in every situation
+00:07:45 <sipa> maybe we should just make some arbitrary binary-changing commits for rc4, and hope that that fixes it
+00:07:48 <sipa> *hides*
+00:12:49 <sipa> jonasschnelli: what version is your cctools? if you have the ability to change it, use 949.0.1 
+00:13:07 <sipa> achow101: what version is your codesigning tool on macos?
+00:13:22 <achow101> no idea
+00:13:47 <achow101> there's no version command for codesign or codesign_allocate
+00:14:59 <sipa> this line in codesign_allocate changed in the latest cctools:
+00:15:10 <sipa> object->seg_linkedit->vmsize = rnd32(object->seg_linkedit->filesize, get_segalign_from_flag(&arch_signs[i].arch_flag));
+00:15:39 <achow101> where do you see this?
+00:17:10 <sipa> https://github.com/tpoechtrager/cctools-port/commit/466063c7f7486762a5a8f0d98c48dc5ffbe42f74#diff-c0274ccf413d9c63c15dc20f765faa1dd750ae7a74b65dfda9afbe1e91ea137cR711
+00:17:22 <sipa> this is in the version we're using in the gitian build
+00:17:48 <sipa> but given that it recently changed (may 2020), perhaps somehow jonasschnelli is using an apple equivalent that is older
+00:17:57 <sipa> *march 2020
+00:19:22 <sipa> actually, no
+00:19:30 <sipa> rnd -> rnd32 doesn't change anything
+00:21:08 <achow101> eh.. they don't make tags for new versions.. great
+00:24:18 <sipa> got it!
+00:24:34 <sipa> cctools v921 uses 4k as default alignment for x86_64
+00:24:44 <sipa> oh, no, i misread :(
+00:28:01 <sipa> what is the full output from that x86_64-apple-darwin-otool -l Bitcoin-Qt command?
+00:29:52 <achow101> of which version of Bitcoin-Qt
+00:30:11 <sipa> no matter
+00:31:01 <achow101> https://0bin.net/paste/ArdAXxJ3#67qz6LxpqPGqIXWODToWwyFxorHcouHH1CzJGxdBB2I
+00:31:04 <gribble> https://github.com/bitcoin/bitcoin/issues/67 | does not compile with boost_1_45_0 on OS X 10.6 · Issue #67 · bitcoin/bitcoin · GitHub
+00:31:15 <achow101> bad bot
+00:35:47 <sipa> the __LINKEDIT "filesize" entry is the same for the codesign-output-binary and the gitian-reconstructed one, right?
+00:35:51 <sipa> just vmsize is different
+00:35:57 <achow101> yes
+00:36:06 <sipa> yeah, if it wasnt't, more than 1 byte would differ
+00:38:17 <sipa> literally every version of cctools i can find uses 0x1000 as segment alignment for X86_64
+00:38:51 <sipa> so the correct rounding of filesize 500144 to vmsize is 0x7b000
+00:39:15 <sipa> why is jonas' tool rounding it to 0x7c000 (like he's using a segment alignment of 0x2000 or 0x4000)
+00:39:47 <sipa> now, libstuff uses 0x2000 for unknown CPU architectures
+00:40:43 <sipa> so maybe somehow the wrong architecture is passed down?
+00:41:24 <sipa> see https://opensource.apple.com/source/cctools/cctools-949.0.1/libstuff/arch.c.auto.html look for "{ CPU_TYPE_X86_64,    LITTLE_ENDIAN_BYTE_SEX, 0x7fff5fc00000LL,  0x1000 },"
+00:41:59 <achow101> updating cctools (specifically codesign_allocate) did not make a difference
+00:42:54 <achow101> jonasschnelli: are you using the same signing machine as before?
+00:43:00 <sipa> and in https://opensource.apple.com/source/cctools/cctools-949.0.1/misc/codesign_allocate.c.auto.html look for "object->seg_linkedit->vmsize ="
+00:43:22 <achow101> IIRC he has one of the M1 macs for testing stuff, maybe he used that for signing?
+00:50:47 <sipa> i suspect that if we add 1024 bytes to the sig size in codesign_allocate it may work
+00:50:56 <sipa> if you do:
+00:51:05 <sipa> codesign_allocate -i <unsigned Bitcoin-Qt filename> -a x86_64 $((225312+1024)) -o <some temp file>
+00:51:08 <sipa> on linux
+00:51:28 <sipa> it may just work, with the existing signature
+00:51:41 <achow101> I'm wondering why this size makes a difference to how the signature validates
+00:51:50 <achow101> istm it shouldn't be covered by the signature itself
+00:52:06 <sipa> i believe the code signature covers the entire binary, with the signature itself wiped out (this is a guess...)
+00:52:11 <sipa> so its size matters
+00:52:25 <sipa> that would explain why a tool like codesign_allocate exists in the first place
+00:52:34 <sipa> as its behavior is nominal for the signing process
+00:52:40 <achow101> but the size of the signature isn't known until the signature is made
+00:53:13 <sipa> i assume that the codesign tool does now the signature size beforehand
+00:53:16 <sipa> *know
+00:53:26 <sipa> or it pads it to make sure it does
+00:53:39 <achow101> i suppose it just needs to fall within the page size
+00:53:46 <achow101> and that's probably a big enough range
+00:53:51 <sipa> right
+00:54:24 <achow101> so apple makes codesign_allocate open source, but not codesign itself?
+00:54:47 <sipa> apparently
+00:54:56 <sipa> but codesign invokes codesign_allocate
+00:55:09 <achow101> supposedly
+00:55:18 <sipa> and you can override which codesign_allocate to use... as long as it's signed by apple
+00:56:44 <sipa> if you run "codesign_allocate -i <gitian Bitcoin-Qt filename> -a x86_64 $((225312+1024)) -o <newname>" in linux, does the resulting binary work in macos?
+00:57:06 <sipa> oh, nvm
+00:57:11 <sipa> nope, won't work
+00:57:21 <sipa> that'll actually make space in the binary
+01:00:01 <achow101> what if I set arch to ARM64 so it uses 0x4000 as the page size?
+01:03:33 <achow101> and codesign_allocate doesn't like it
+01:08:26 <sipa> yeah i don't expect that'd work
+01:08:56 <sipa> achow101: but if you run codesign_allocate with 225312, on macos, you also get the 0x7c000 vmsize?
+01:11:14 <achow101> Ah, yes
+01:12:41 <sipa> so perhaps... the codesign tool isn't invoking it with size 225312
+01:12:53 <sipa> mayne it invokes it twice
+01:13:20 <sipa> once with a prospective size, to get the to-be-signed binary, and then again with the real size
+01:13:39 <achow101> Now, I think the installation of codesign_allocate is different from the open source one
+01:13:54 <sipa> that'd explain the filesize of LINKEDIT being correct, but vmsize isn't
+01:14:01 <achow101> Because it matches jonas's, not gitian
+01:19:15 <sipa> right
+01:23:43 <sipa> if you on linux run codesign_allocate with a larger size first, and then again withnthe correct size, does the __linkedit stuff end up being correct?
+01:33:56 <achow101> what's a big enough size?
+01:35:02 <sipa> $((225312+1024))
+01:39:21 <achow101> nope. also still 7b
+01:40:36 <sipa> after both commands, or even after the first one?
+01:40:41 <achow101> both
+01:40:44 <sipa> oh, i'm wrong
+01:40:54 <achow101> well both as in both both commands and first one
+01:40:55 <sipa> 0x1000 is not 1024, but 4096
+01:41:04 <sipa> so $((225312+4024))
+01:41:10 <sipa> so $((225312+4096))
+01:41:12 <achow101> oh right
+01:43:36 <achow101> that works
+01:43:57 <achow101> although I will say that this is not a suitable workaround
+01:44:55 <sipa> we could produce in the gitian output the information on what size to resize to
+01:45:11 <sipa> it can be deterministically inferred from the macos-signed binary
+01:46:25 <achow101> i suppose
+01:46:58 <achow101> it feels like there should be a better way
+01:47:17 <sipa> yes
+01:47:37 <sipa> there is clearly a discrepancy between the macos codesign_allocate tool and the opensource one
+01:47:54 <sipa> and i'm confused why that isn't a problem for other projects
+01:48:47 <achow101> maybe no one has tried to make a new release recently?
+01:49:14 <achow101> we didn't see this a few weeks ago for rc2
+01:52:38 <sipa> yeah, baffling
+01:54:17 <sipa> lol @ actively {-beating our heads against Apple's walled garden wall-} debugging this issue
+01:56:41 <sipa> there is a macports version of cctools, presumably using the open source code
+01:56:53 <sipa> if you run that on macos, what behavior does it have?
+01:57:22 <achow101> I don't have macports installed
+02:01:14 <achow101> I found an old version of codesign source on apple's opensource site: https://opensource.apple.com/source/security_systemkeychain/security_systemkeychain-55191.1/src/codesign.cpp.auto.html
+02:01:26 <achow101> it disappears eventually, but that might just mean it got moved to somewhere else
+02:02:21 <sipa> that one doesn't invoke codesign_allocate
+02:02:52 <sipa> as far i can see, but it may be in another source file
+02:27:22 <achow101> sipa: macports cctools uses 0x7b000
+02:32:21 <ConsciousFlesh> Are there any devs here who were involved with, or around when the `RPCHelpMan()` function replaced throwing a runtime error to display JSON-RPC help text?
+02:33:43 <sipa> achow101: great, so the apple codesign_allocate just behaves differently from their published source code
+02:59:11 <achow101> i guess we shouldn't be that surprised that they do different things
+03:52:33 <achow101> sipa: adding the run codesign_allocate twice trick to detached-sig-apply.sh does make rc3 pass signature validation
+03:52:53 <sipa> great
+03:53:27 <sipa> so we just need something to take a size from the code-signatures.tgz
+03:53:41 <sipa> and modify jonas' script to compute what the right pre-allocate size is
+03:53:54 <achow101> I wonder if maybe it would be easier to codesign_allocate the unsigned dmg with a larger than necessary but fixed sized chunk
+03:54:29 <achow101> the gitian signer's codesign allocate shrinks it, but I don't think effects the vmsize
+03:54:47 <sipa> looking at the codesign_allocate tool, it just only ever increments the vmsize
+03:55:08 <sipa> which is going to be the rounded-up version of the largest value the filesize ever had
+03:55:37 <sipa> and whatever we do, we need to replicate the apple tool's behavior
+03:55:38 <achow101> right, so we could always overshoot by a lot when we make the unsigned dmg
+03:55:47 <sipa> yup
+03:55:52 <sipa> that's a possibility
+03:56:24 <luke-jr> [20:46:44] <jonasschnelli> is there a way to speeup gitians "Upgrading system, may take a while (log in var/install.log)"? <-- I just run the base VM and update it
+03:56:25 <achow101> I'm going to go through history and see what the largest sigs we've had before is
+03:57:48 <achow101> any idea if an overly large vmsize has any negative effects?
+03:59:48 <sipa> i suspect if we crank up the codesign --pagesize value the sig will be much smaller
+04:00:57 <sipa> it signs every page separately
+04:01:11 <achow101> oh, is that why the sig is so big and varies a lot
+05:05:41 <bitcoin-git> [bitcoin] pox opened pull request #20635: fix misleading comment about call to non-existing function (master...master) https://github.com/bitcoin/bitcoin/pull/20635
+07:00:19 <jonasschnelli> sipa, achow101: I'm reading the backlog... for your info,... I haven't changed anything on my signing computer since signing rc2 (which was successful).
+07:01:12 <achow101> jonasschnelli: good to know. the backlog is quite a journey..
+07:01:21 <jonasschnelli> AFAIK detached-sig-create.sh under the hood, it uses the macOS codesign tool (which I haven't changed)
+07:01:32 <jonasschnelli> achow101: yeah.. halfway through.
+07:01:35 <jonasschnelli> Very interesting.
+07:03:11 <jonasschnelli> 2020-12-11T23:57:47  <sipa> an alternative is making jonasschnelli downgrade his codesign_allocate tool to one that's compatible with the native_ccttols we use, and then tell his codesign tool to use that
+07:03:24 <jonasschnelli> ^ as said,... I haven't upgraded anything since rc2
+07:04:03 <jonasschnelli> 2020-12-12T00:12:49  <sipa> jonasschnelli: what version is your cctools? if you have the ability to change it, use 949.0.1
+07:05:02 <jonasschnelli> I guess sipa wants to know what clang version I have on my signing mac. Why would this be relevant? IMO codesign is not part of the llvm suite
+07:05:14 <jonasschnelli> And cctools on the gitian host should be irrelevant
+07:05:15 <achow101> cctools is separate from clang
+07:05:27 <achow101> it's part of xcode's developer tools
+07:06:04 <achow101> jonasschnelli: the tl;dr is that codesign_allocate as distributed by apple is different from codesign_allocate compiled from source
+07:06:28 <achow101> codesign uses codesign_allocate under the hood somewhere and that's causing us problems
+07:06:40 <jonasschnelli> achow101: thats very interesting... 
+07:07:46 <sipa> jonasschnelli: can you try whag happens if you pass --pagesize 0 to the codesign tool?
+07:08:28 <sipa> that's unrelated, but it may result in smaller ans more predictable signature sizes
+07:08:58 <jonasschnelli> sipa: okay... I executed "./detached-sig-create.sh -s "Bitcoin" --pagesize 0"
+07:09:14 <sipa> no no, to the codesign tool
+07:09:24 <sipa> so inside detached-sig-create.sh
+07:09:28 <achow101> sipa: I've figured out what that codesign source I found doesn't have a call to codesign_allocate - the actual signing is way deeper in the stack and isn't open source. the code I found is just the wrapper to expose things as a command line tool
+07:09:31 <jonasschnelli> sipa: okay
+07:09:39 <sipa> or does it pass everything through?
+07:09:45 <achow101> passing extra args to detached-sig-create should pass through to codesign
+07:09:52 <sipa> ok
+07:10:39 <sipa> achow101: yeah, i tried browsing but i couldn't even find any place where the pagesize argument was used
+07:11:23 <jonasschnelli> https://bitcoin.jonasschnelli.ch/signature-osx_pagesize_0.tar.gz
+07:11:46 <jonasschnelli> I changed L26 to ${CODESIGN} --pagesize 0 -f --file-list ${TEMPLIST} "$@" "${BUNDLE}"
+07:12:25 <jonasschnelli> but why was rc2 fine and rc3 isn't?
+07:12:31 <achow101> beats me
+07:12:39 <achow101> I think we've found an edge case
+07:12:49 <jonasschnelli> as I suspected
+07:13:04 <achow101> it's weird that this is not present in the open soure build though
+07:13:11 <sipa> jonasschnelli: it appears that the macos tool uses a different segment alignment
+07:13:32 <sipa> as your signed result has an alignment of 8192 or 16384 bytes
+07:13:45 <sipa> while the gitian result is 4096 byte aligned
+07:14:00 <jonasschnelli> okay
+07:14:11 <sipa> but the apple (open source) definitely uses 4096
+07:14:29 <sipa> it may be that rc2 just accidentally was already 8192 aligned
+07:14:37 <sipa> we could check
+07:14:53 <sipa> jonasschnelli: how big is the .sign file now?
+07:15:13 <achow101> sipa: I checked earlier, it's 7b0000
+07:15:54 <sipa> ok, i have no explanation then :)
+07:16:04 <jonasschnelli> sipa: jonasschnelli  staff  18496 12 Dez 08:10 Bitcoin-Qt.sign
+07:17:52 <sipa> much better!
+07:18:12 <sipa> the previous ones were 200 kB or so
+07:18:35 <jonasschnelli> I can try to gbuild the macOS signer with that
+07:18:54 <sipa> it's worth a try
+07:19:13 <sipa> if it was a weird edge case due to alignments, maybe this is enough to fix it
+07:38:59 <achow101> --pagesize 0 might actually make it possible for us to hack together a tool for codesigning
+07:39:07 <achow101> that doesn't require macOS
+07:39:20 <jonasschnelli> pagesize 0 seems also not to work
+07:39:20 <jonasschnelli> https://bitcoin.jonasschnelli.ch/bitcoin-osx-signed_pagesize0.dmg
+07:41:38 <achow101> I was going to suggest that we try using the macports codesign_allocate, but the manpage for codesign says "The system will not accept such substitutes unless they are specially signed (by Apple)." on that topic, so I don't think it will work
+07:42:02 <sipa> indeed
+07:42:25 <sipa> jonasschnelli: same problem?
+07:42:39 <sipa> achow101: is it again the vmsize being off?
+07:42:53 <achow101> checking
+07:43:11 <sipa> jonasschnelli: is that file the signed binary that comes out of the codesign tool?
+07:44:05 <jonasschnelli> sipa: no... that file above is the gitian signer result with using the signature.tar.gz that was built with pagesize 0
+07:44:20 <achow101> i need to compare against the result of the codesign tool
+07:44:27 <sipa> jonasschnelli: we'll also need the codesign output
+07:44:41 <jonasschnelli> okay.. one sec
+07:46:33 <jonasschnelli> https://bitcoin.jonasschnelli.ch/bitcoin-0.21.0rc3-osx-unsigned-pagesize-0.zip
+07:47:47 <achow101> yes same problem
+07:48:03 <achow101> codesign_allocate really likes 7c000 for some reason
+07:48:05 <sipa> achow101: what are the vmsize values now?
+07:48:18 <sipa> wait what
+07:48:38 <sipa> what is the filesize field and the vmsize field in both?
+07:48:42 <achow101> gitian is 0x4800 and codesign is 7c000
+07:49:08 <sipa> dafuq
+07:49:11 <achow101> fileoff and filesize are the same
+07:49:21 <achow101> both are otherwise identical except for vmsize
+07:49:28 <sipa> and what is that filesize?
+07:49:30 * jonasschnelli throws away his mac
+07:49:42 <achow101> filesize 293328
+07:49:44 <sipa> jonasschnelli: a just decision
+07:50:07 <achow101> signature is 18496
+07:50:40 <sipa> 0x48000 is the correct vmsize
+07:51:22 <sipa> well, "correct", from my understanding of what the opensource allocate tool does
+07:51:28 <achow101> yes
+07:51:34 <sipa> and that's no surprise, because that's also what it did
+07:51:55 <sipa> but so this means it is not a rounding issue at all
+07:52:11 <sipa> unless it's rounding up to a multiple of 0x7c000 !
+07:53:29 <sipa> if you on macos run codesign_allocate infile -a x86_64 18496 -o outfile on the unsigned binary, does it also produce 0x7c000 as vmsize?
+07:54:11 <jonasschnelli> let me try
+07:55:29 <sipa> jonasschnelli: did you accidentally codesign an already-signed binary?
+07:55:52 <jonasschnelli> sipa:.... hmm.. that could be for the latest just done build
+07:55:56 <sipa> vmsize is not expected to go down in that case
+07:56:13 <sipa> so you have to start with the unsigned binary
+07:56:36 <achow101> vmsize 0x0000000000043188
+07:56:43 <jonasschnelli> I try it again with pagesize 0 and make sure it's not signed already
+07:56:49 <achow101> that's not a multple of 0x1000, 0x2000, or 0x4000
+07:56:58 <sipa> achow101: wut
+07:57:41 <achow101> ah wrong file
+07:57:42 <achow101> vmsize 0x0000000000048000
+07:57:52 <achow101> that's correct and what we expect
+07:58:37 <sipa> achow101: with the macos tool?
+07:58:42 <achow101> yes
+07:59:34 <sipa> and just to be sure... if you pass 225312 as size?
+08:00:08 <sipa> (i know we did that before, but perhaps that before we knew that history of sig sizes the binary has been through mattered)
+08:00:11 <achow101> as before vmsize 0x000000000007c000
+08:00:17 <sipa> ok
+08:00:54 <sipa> well, if it's an alignment issue, 0x48000 is 0x4000 aligned, so unlikely to cause problem
+08:01:08 <jonasschnelli> https://bitcoin.jonasschnelli.ch/bitcoin-0.21.0rc3-osx-unsigned-again-pagesize0.zip   <--- signed with pagesize 0, check that is was not already codesigned
+08:01:08 <sipa> so i expect this will be a solution
+08:01:12 <jonasschnelli> (gitian output follows)
+08:02:50 <achow101> sipa: it's aligning against 0x2000
+08:03:37 <sipa> achow101: you found that by trying more sizes?
+08:03:45 <achow101> if I use 4096 as the size, I get 46000. same with 8192
+08:04:04 <jonasschnelli> and if anyone wants to test 0.20.2rc1, I just created the detached signature (no gitian build yet):  https://bitcoin.jonasschnelli.ch/signature-osx_0.20.2rc1.tar.gz
+08:04:05 <sipa> ok
+08:04:18 <sipa> achow101: we could patch out cctools to do the same
+08:04:21 <sipa> *our
+08:04:32 <sipa> it's a tiny change
+08:04:47 <achow101> I'm not optimistic that that's a lasting solution
+08:05:55 <sipa> yeah, agree
+08:06:27 <sipa> but it's simpler than trying to hack around the issue with multiple preallocate calls and passing the size through
+08:07:19 <achow101> https://github.com/achow101/bitcoin/commit/26f8ebcca26eb74b6546b5d551f3ec468e2878be is my current proposal
+08:07:27 <achow101> if we combine with pagesize 0, then it'll probably always work
+08:08:10 <achow101> the largest signature since 0.12.1 is 407424
+08:10:55 <sipa> achow101: if the gitian preallocate takes it to a large *odd* multiple of 0x1000, will the macos sign tool not increase it further to a multiple of 0x2000 ?
+08:11:23 <sipa> if it's anything like the opensource version, it won't
+08:11:39 <sipa> but who knows what it does
+08:12:20 <jonasschnelli> oh!
+08:12:30 <jonasschnelli> pagesize 0 result in a valid signatue (through gitian)
+08:12:43 <jonasschnelli> I didn't before because I signed an already signed binary
+08:13:07 <jonasschnelli> https://bitcoin.jonasschnelli.ch/bitcoin-osx-signed_pagesize0_clean.dmg
+08:13:33 <jonasschnelli> (used detach signature from https://bitcoin.jonasschnelli.ch/bitcoin-0.21.0rc3-osx-unsigned-again-pagesize0.zip )
+08:13:52 <achow101> I think that is currently the expected result
+08:14:12 <sipa> jonasschnelli: yeah, matches our understanding
+08:14:47 <achow101> sipa: it does not appear to shrink the vmsize at all
+08:15:07 <sipa> achow101: yes, but it may increase it further
+08:15:26 <sipa> (i don't expect it to, but we should check i think)
+08:15:50 <achow101> i'll try against the macports cctools
+08:19:30 <achow101> it preserves it
+08:20:15 <sipa> great
+08:20:52 <sipa> 500000 is probably overkill if we're going to use pagesize 0
+08:21:21 <sipa> but that does like a pretty simple fix
+08:21:38 <achow101> probably, but I also have no idea what goes into the signature size
+08:22:00 <achow101> i'll open a pr when i wake up
+08:22:13 <jonasschnelli> thanks achow101!
+08:22:15 <jonasschnelli> and sipa 
+08:22:53 <bitcoin-git> [bitcoin] MarcoFalke pushed 6 commits to master: https://github.com/bitcoin/bitcoin/compare/6a4806367177...ffc4d0499020
+08:22:53 <bitcoin-git> bitcoin/master 5aaeb6c Russell Yanofsky: MOVEONLY: Move IsBDBFile, IsSQLiteFile, and ListWalletDir
+08:22:54 <bitcoin-git> bitcoin/master 6ee9cbd Russell Yanofsky: refactor: Replace ListWalletDir() function with ListDatabases()
+08:22:55 <bitcoin-git> bitcoin/master 6a7a636 Russell Yanofsky: refactor: Drop call to GetWalletEnv in wallet salvage code
+08:23:02 <jonasschnelli> I knew that when I'm going to wake up that you guys will have a solution
+08:23:09 <achow101> lol
+08:23:11 <bitcoin-git> [bitcoin] MarcoFalke merged pull request #20275: wallet: List all wallets in non-SQLite and non-BDB builds (master...pr/exist) https://github.com/bitcoin/bitcoin/pull/20275
+08:24:13 <sipa> achow101: number of pages, and "resources" are counted separately
+08:24:39 <sipa> with pagesize=0 the executable code is always 1 page
+08:27:02 <sipa> so i expect it to be mostly constant with pagesize=0
+08:34:00 <jonasschnelli> I'm also getting an invalid signature for 0.20.2rc1
+08:34:12 <jonasschnelli> shall I codesign with --pagesize 0?
+08:35:12 <sipa> jonasschnelli: that may work (50% chance)
+08:36:17 <sipa> jonasschnelli: basically any pagesize you try (has to be zero or a power of 2) has an independent 50% chance of being succesful with the current tooling
+08:36:28 <sipa> with achow's fix it should always work
+08:36:41 <sipa> better just wait; it can be backported too
+08:38:07 <jonasschnelli> ok
+11:35:51 <bitcoin-git> [bitcoin] MarcoFalke pushed 3 commits to master: https://github.com/bitcoin/bitcoin/compare/ffc4d0499020...b18978066d87
+11:35:51 <bitcoin-git> bitcoin/master fad68af MarcoFalke: p2p: Ignore non-version msgs before version msg
+11:35:52 <bitcoin-git> bitcoin/master faaad1b MarcoFalke: p2p: Ignore version msgs after initial version msg
+11:35:53 <bitcoin-git> bitcoin/master b189780 MarcoFalke: Merge #20079: p2p: Treat handshake misbehavior like unknown message
+11:36:09 <bitcoin-git> [bitcoin] MarcoFalke merged pull request #20079: p2p: Treat handshake misbehavior like unknown message (master...2010-p2pNoVersion) https://github.com/bitcoin/bitcoin/pull/20079
+16:06:09 <prusnak> do you know if https://github.com/shesek is on IRC?
+16:06:36 <belcher> prusnak yes hes called shesek 
+16:06:54 <prusnak> shesek: no such nick
+16:07:27 <prusnak> thanks, i was asking because he's offline most probably
+16:25:55 <achow101> sipa: I found the codesign source. It's in a library called "Security": https://opensource.apple.com/source/Security/Security-59306.140.5/OSX/libsecurity_codesigning/lib/
+16:29:41 <achow101> Would it be worthwhile to write a tool that lets us code sign macOS from linux? Given that we can read the original code signing source, I don't think it would be too difficult to write one.
+16:58:08 <bitcoin-git> [bitcoin] achow101 opened pull request #20638: Mac codesign fixed alloc (master...mac-codesign-fixed-alloc) https://github.com/bitcoin/bitcoin/pull/20638
+17:38:35 <sipa> achow101: maybe, depending on how hard it is to compile that for linux
+17:58:58 <wumpus> achow101: nice!
+18:01:43 <achow101> sipa: I don't think we can compile it ourselves. It would have to be a completely separate implementation.
+18:02:31 <sipa> achow101: that sounds nontrivial
+18:02:58 <wumpus> assuming, of course, it's the same as the binary they ship
+18:03:39 <sipa> the benefit is that if someone actually makes that work, we may be able to replace it with multiparty RSA or s
+18:03:40 <achow101> it appears to be nontrivial. the code is a bit hard to understand
+18:03:42 <sipa> o
+18:04:05 <achow101> I just wanted to make it use rfc6979
+18:04:07 <wumpus> if it's RSA in the first place
+18:04:21 <achow101> the cert is rsa
+18:05:43 <achow101> it's amazing how hard it is to actually find the function that does the cryptographic signature
+18:07:01 <sipa> i assume the signature contais a certnl chain too
+18:07:08 <wumpus> you'd say if you're going to do something like per-page signing you'd use an algorithm with short signatures :)
+18:07:16 <sipa> which may complicate thihgs
+18:07:39 <sipa> and the code for deciding exactly is being signed may be nontrivial too
+18:07:58 <wumpus> that explains why no one else made a portable signer i guess
+18:08:29 <achow101> I'm surprised no one has put in the effort to make one given that it's actually open source
+18:08:31 <sipa> i wonder how many people even care about doing codesigning macos binaries on a non-macos platform
+18:09:15 <wumpus> true, not that many projects are doing deterministic builds
+18:10:25 <wumpus> though even for non-deterministic builds it can often be useful to do all builds on a single build host platform
+18:12:32 <achow101> even with per-page signing, shouldn't the signature be way larger than 200k?
+18:12:35 <achow101> given our binary size
+18:13:55 <sipa> what is the actual binary size without resources?
+18:14:24 <sipa> i think jonasschnelli's tgz has a file that lists all the resources
+18:15:12 <achow101> 26891600 Dec 12 11:40 Bitcoin-Qt
+18:16:51 <sipa> do you know how many bits the RSA key is?
+18:17:48 <achow101> hmm. the cert is not in contrib/macdeploy.. I thought it was
+18:17:49 <sipa> achow101: perhaps you can find in that apple source code what the default page size is
+18:19:34 <sipa> perhaps the default page size is 32k or 64k
+18:19:35 <achow101> turns out codesign has a lot of --verbose options
+18:19:42 <achow101> the page size is 4096 in the rc3 sig
+18:19:56 <sipa> hmm
+18:20:02 <sipa> that makes little sense
+18:21:01 <achow101> here is the full verbose output of codesign -d: https://0bin.net/paste/2gi9BEF9#YOEGkrrhbpToojZbGKJhHvcYp5H1zV3MfO+skMBRotg
+18:21:07 <sipa> well that"s 35 bytes per sig
+18:21:13 <achow101> it looks like it's actually just a ton of hashes and the signature is over all of them?
+18:21:20 <achow101> it says Signature size=8973
+18:21:21 <sipa> ah!
+18:21:35 <sipa> it's a merkle tree over the binary?
+18:21:54 <sipa> that makes sens
+18:22:24 <achow101> couldn't say. but 6463 * 32 is in the ballpark of the signature size
+18:23:00 <achow101> and there's 6432 hashes. that also fits with the page size and binary size, 6432 * 4096 is near the binary size
+18:23:50 <achow101> *6463 hashes
+18:24:26 <sipa> yup
+18:24:34 <sipa> i suspect that's it exactly
+18:24:54 <achow101> making hashes of each page seems excessive though
+18:25:06 <sipa> it allows for fast per-page validation
+18:25:27 <sipa> without needing to hash all the leaves every time
+18:28:29 <bitcoin-git> [bitcoin] jbampton opened pull request #20639: doc: fix case of GitHub (master...fix-case-of-github) https://github.com/bitcoin/bitcoin/pull/20639
+18:32:48 <achow101> I don't think it's a merkle tree. I'm pretty sure it's just a flat list of hashes
+18:33:01 <achow101> that's what gets hashes again and signed
+18:35:50 <wumpus> that makes sense
+18:36:36 <wumpus> a hash would be much more efficient to verify per page, after all, and the signature check can be done once at load time for the hashes section
+18:37:39 <wumpus> per page (or bunch-of-pages) makes sense as it decreases the granularity of loading, a hash over the entire binary means the entire binary has to be read 
+18:38:17 <achow101> so our trick to do a single page may not be ideal
+18:38:32 <wumpus> well if it works as a workaround
+18:38:50 <wumpus> but not in the long term no i guess
+18:39:28 <achow101> well we now know mostly how big the signature will be, so we could compute an overestimate instead
+18:40:08 <sipa> achow101: why not? do we care about not loading all pages all at once?
+18:40:13 <wumpus> if someone wants to reverse engineer this i'd prefer having a signature *verifier* first, so the gitian process can detect if it went wrong
+18:40:51 <wumpus> sipa: i guess so? there's always a lot of data in a binary that's not 'hot', might never be accessed at all, especially as we static link qt
+18:41:17 <achow101> i dunno
+18:41:29 <achow101> it seems like there's a default for a reason
+18:41:51 <achow101> and it's clearly architecture optimized
+18:41:53 <wumpus> that said, given the memory requiremetns i'm not sure we care about paging much
+18:42:24 <achow101> verification of the signature itself should only happen once
+18:42:41 <sipa> oh you think it's re-verifying the pages every time they get loaded again from disk
+18:42:43 <wumpus> yes, but the hash might be done more often, say if a page is paged out and in again?
+18:42:44 <achow101> I would guess this is some kind of runtime integrity check
+18:42:44 <sipa> that does make sense
+18:42:59 <sipa> but just the hash, not the full sig
+18:43:03 <achow101> yeah
+18:43:23 <wumpus> yes, the sig verification for the hashes section is likely done only once
+18:43:30 <sipa> but that means that the list of hashes must be loaded at all times
+18:43:43 <wumpus> yes
+18:44:45 <wumpus> so it'd be a compromise--too small page size and the list of hashes is huge, too big page size and it has very large paging granularity
+18:46:23 <wumpus> and i'm not sure--if it wouldn't check every time a page is re-loaded from disk it might open up some kinds of exploits, espeically for network file systems if manipulation of the data can happen without the OS knowing
+18:47:27 <wumpus> but that's not certain
+18:48:05 <sipa> if it was a Merkle tree instead they wouldn't need to keep the hash lish loaded, but it'd be twice the size
+18:52:09 <achow101> I think we can produce a good enough overestimate to allow for the default page size
+18:53:09 <achow101> (((unsigned_size / 4096) + 1) * 32) + 50000
+18:53:30 <sipa> yup
+18:53:38 <wumpus> good!
+18:53:39 <achow101> the sig is 9k, and there's an additional 10k of overhead. with + 50k, we get 30k of extra
+18:54:21 <achow101> i'll update the pr
+18:55:45 <phantomcircuit> it seems to be using https://en.wikipedia.org/wiki/Cryptographic_Message_Syntax
+18:56:17 <achow101> oh!
+18:56:26 <achow101> so openssl can be used?
+18:59:08 <phantomcircuit> achow101, well to quote a comment 'Sign a Mach-O binary, using liberal dollops of that special Mach-O magic sauce.'
+18:59:09 <phantomcircuit> so
+18:59:23 <achow101> when I read that, I was not encouraged
+18:59:57 <sipa> how to construct the Xcode extract for the 0.20 and 0.19 builds?
+19:00:21 <achow101> sipa: see contrib/macdeploy/README in the 0.20 branch
+19:00:26 <achow101> it explains how for both
+19:00:59 <wumpus> if the download is still available on the apple site, hopefully
+19:01:14 <sipa> https://github.com/bitcoin-core/docs/blob/master/gitian-building/gitian-building-mac-os-sdk.md seems to refer to very old stuff
+19:01:24 <sipa> i guess it should be updated or deleted?
+19:01:33 <sipa> or changed into a link to the macdeploy stuff?
+19:01:39 <achow101> I think it should link to macdeploy
+19:02:08 <wumpus> yea the information on a branch should probably only describe for that branch
+19:02:47 <achow101> for some reason the 0.19 branch doesn't describe the extract process, but 0.20 does as "the old way"
+19:03:29 <phantomcircuit> achow101, yeha i cant figure out where it's actually signing either
+19:03:52 <phantomcircuit> im sure if i could download that entire directory from git or as a tar ball i could
+19:04:02 <phantomcircuit> but no
+19:04:13 <phantomcircuit> classic apple
+19:04:56 <achow101> phantomcircuit: mirror of it here https://github.com/apple-opensource/Security/
+19:05:11 <achow101> slightly older version, but close enough
+19:06:06 <achow101> I got to SecCodeSigner::Signer::signCodeDirectory in signer.cpp before I got super lost
+19:06:45 <phantomcircuit> achow101, yeah that's definitely the right function
+19:07:22 <phantomcircuit> i got to CMSEncoderAddSigners but can't tell what it's actually doing
+19:07:29 <phantomcircuit> at least i think that's a decent place to look
+19:08:07 <phantomcircuit> also, if(hashDict != NULL) {assert(hashDict != NULL); they must not trust their compiler very much
+19:08:27 <achow101> CMSEncoderCopyEncodedContent claims to do the actual signing, but I find no evidence that supports that. it just kinda goes into a while function stack that I can't understand
+19:08:37 <achow101> *wild
+19:09:45 <achow101> CMSEncoderAddSigners just adds some kind of signer object to a list
+19:11:03 <phantomcircuit> achow101, CMSEncoderUpdateContent
+19:13:30 <phantomcircuit> wait this looks like it's generating hashes and then encrypting them???
+19:13:46 <achow101> I think they use encrypt and sign interchangeably
+19:14:43 <phantomcircuit> achow101, https://github.com/apple-opensource/Security/blob/3aaa9af09496be26b5c15ff011e3d65ca75821ac/libsecurity_smime/lib/cmsencode.c#L389
+19:14:51 <phantomcircuit> iono kinda looks like it's actually encrypting things
+19:15:25 <phantomcircuit> of course there's about 10 levels of indirection though so who can even tell
+19:15:41 <achow101> I think it's just some more generic code that can also handle encryption?
+19:15:44 <achow101> honstly it's hard to know
+19:16:31 <sipa> for RSA encrypting and signing are kind-of interchangeable (but the devil is in the details)
+19:20:20 <phantomcircuit> sipa, just gotta figure out where the ciphcx object is set.. which is uhhh
+19:29:18 <sipa> ok, downloading xocde 10.2.1
+19:29:21 <sipa> *xcode
+20:04:50 <wumpus> can you see what hash algorithm they use? if so it might be most straightforward to check if the hashes are encrypted or otherwise obfuscating by hashing pages and looking if they appear in the signature section of the file
+20:06:04 <wumpus> pages are bound to have an address aligned to the start of the file, otherwise it'd be wildly inefficient
+20:15:43 <achow101> they use sha256, so it shouldn't be hard to check
+20:42:33 <achow101> The hashes are definitely embedded
+20:43:05 <achow101> From the 2nd page to the end of the file, the hashes in the signed binary match the unsigned one
+20:43:26 <achow101> the 2nd page contains the alloc thing, so it's different, but if the alloc is done, it matches
+20:43:55 <achow101> only the first page doesn't match. and then there are 3 "special" hashes that are of... something else
+20:45:50 <wumpus> achow101: oh that's great!
+20:46:07 <achow101> actually the first page matches, it just doesn't match the unsigned one
+20:47:19 <wumpus> maybe it updates something in the header first
+20:50:03 <sipa> well, we know it does :)
+20:50:12 <sipa> if it didn't, this whole problem wouldn't exist
+20:50:27 <sipa> the vmsize/filesize entries on the __LINKEDIT section are changed
+20:50:56 <wumpus> yeah then it makes sense for the hash to match the new state, not the original one
+20:51:01 <wumpus> right, true :)
+20:58:47 <achow101> yep, first 2 pages differ from unsigned because of the addition of the code signing section
+20:59:21 <achow101> so the hashes in the sig are 4096 byte pages from beginning of the signed binary to the beginning of the code signature
+20:59:29 <achow101> this is something we can verify ourselves
+21:08:58 <sipa> ah, neat
+21:09:57 <achow101> i figured out 2 of the 3 special hashes
+21:17:41 <wumpus> that's fast :)
+21:18:06 <sipa> last one may be some metadata with the signature/hashing parameters?
+21:18:56 <achow101> looking at the source, I think it's "entitlements"
+21:18:59 <achow101> but I don't know what that means
+21:19:26 <sipa> the codesign tool has a way to provide something called entitlements to it
+21:21:14 <achow101> one of the hashes is of the file Bitcoin-Qt.app/Contents/_CodeSignature/CodeResources, and the other is Bitcoin-Qt.app/Contents/Info.plist
+21:22:02 <achow101> but this last hash is not any of the files in the bundle
+21:23:24 <wumpus> if we don't pass "entitlements", maybe it's a hash of empty data?
+21:23:49 <achow101> I don't think so
+21:24:00 <achow101> The hash is Bitcoin-Qt.app/Contents
+21:24:08 <achow101> 1761bc7a0f37e9809acd22c53f42ff21622ea02093c14058e7daa3a466c95d97
+21:29:01 <sipa> is this hash the same for other releases?
+21:29:13 <sipa> if it's just some constant we don't actually care what it's a hash of
+21:34:29 <wumpus> right a proto-verifyer could just compare it against the fixed hash and raise alarm if it doesn't match
+21:34:44 <achow101> it's the same in 0.20.1, 0.21.0rc2, and 0.21.0rc3
+21:35:05 <achow101> afaik we don't have any entitlements so it should just be the hash of an empty something
+21:35:54 <sipa> google is of no help
+21:40:43 <wumpus> "
+21:40:45 <wumpus> The specific entitlements will be embedded in the signature of an application. If you are having trouble, it can help to look at what the signature actually says about the entitlements: $ codesign -d --entitlements - Example.app will show an XML property list similar to the one above.
+21:41:04 <achow101> it gives nothing so there are no entitlements
+21:41:07 <wumpus> so it's a hash of something that is in the signature itself, that sounds strange but...
+21:41:22 <sipa> maybe it's just <xml></xml> or something
+21:41:31 <wumpus> I'd expect so
+21:42:04 <achow101> the source code has it as a datatype of CFDataRef which I think just means it's a void *
+21:42:10 <sipa> wumpus: sounds similar to bitcoin's use of a sighash byte
+21:42:18 <sipa> part of the signature itself, and also signed
+21:43:11 <wumpus> sipa: ah yes
+21:53:40 <achow101> is there such a thing as a generic DER decoder?
+21:53:54 <sipa> yes
+21:55:22 <sipa> https://github.com/pornin/DDer
+21:55:44 <sipa> ha, thomas pornin
+21:55:46 <sipa> i've met him
+21:57:41 <achow101> hmm, openssl should be able to decode this if it was properly CMS DER, but it doesn't like it
+21:58:07 <wumpus> it apparently DiskRep::component(cdEntitlementSlot) gets the data that is hashed to verify the entitlement slot, there are different implementations of DispRep though, but in diskrep this is the file "CodeEntitlements"
+21:58:20 <wumpus> filediskrep*
+22:00:38 <wumpus> in CodeDirectory::slotIsPresent a non-zero digest in the slot means that is is present
+22:02:38 <wumpus> i guess i should be looking at BundleDiskRep::component(cdEntitlementSlot) as it can fetch components from the executable itself
+22:02:44 <achow101> I found a bunch of ASN.1 templates, this means it should be possible to figure the serialization, right?
+22:03:04 <sipa> achow101: can you show me the DER data?
+22:03:39 <achow101> sipa: in the bitcoin-detached-sigs repo osx/dist/Bitcoin-Qt.app/Contents/MacOS/Bitcoin-Qt.sign
+22:03:45 <achow101> that's the code signature. in theory it's DER
+22:03:59 <achow101> (checkout 0.21 branch)
+22:03:59 <sipa> you don't actually need the schema to decode DER, it's self-descriptive
+22:04:09 <sipa> the scheme just helps with naming stuff
+22:04:30 <achow101> I'm not convinced it's actually DER
+22:04:59 <wumpus> *i have no clue what i'm doing dog image*
+22:05:08 <wumpus> this looks interesting: https://chromium.googlesource.com/experimental/chromium/src/+/refs/wip/bajones/webvr/chrome/browser/safe_browsing/signature_evaluator_mac.mm
+22:06:16 <sipa> it's not
+22:06:25 <wumpus> ok
+22:07:01 <sipa> $ file Bitcoin-Qt.sign
+22:07:01 <sipa> Bitcoin-Qt.sign: Mac OS X Detached Code Signature (non-executable) - 216249 bytes
+22:07:23 <achow101> wait file recognizes this???
+22:09:16 <sipa> hmm where does file keeps its magic definitions these days?
+22:09:28 <sipa> i only find a precompiled magic.mgc file
+22:09:46 <achow101> I think that's it
+22:09:51 <achow101> gotta find the source for file
+22:09:54 <wumpus> from MachORep::compoenent to EmbeddedSignatureBlob::component now
+22:10:31 <sipa> https://github.com/file/file/blob/master/magic/Magdir/apple
+22:11:05 <wumpus> "An EmbeddedSignatureBlob is a SuperBlob indexed by component slot number." of coursee
+22:11:53 <wumpus> class EmbeddedSignatureBlob : public SuperBlobCore<EmbeddedSignatureBlob, 0xfade0cc0, uint32_t>
+22:13:13 <sipa> _0x0ff: belong0xfade0cc1Mac OS X Detached Code Signature
+22:13:48 <sipa> 0 belong 0xfade0cc1 Mac OS X Detached Code Signature
+22:14:31 <wumpus> typedef SuperBlob<0xfade0cc1> DetachedSignatureBlob;  // indexed by main architecture
+22:14:52 <wumpus> superblobs, all of them
+22:15:09 <sipa> turtles all the way down
+22:15:15 <wumpus> hehe
+22:15:24 <achow101> blobloblob
+22:17:58 <wumpus> / as a genuine Blob (e.g. for insertion into a SuperBlob).
+22:18:22 <wumpus> a superblob is a map of integers to blobs
+22:18:46 <sipa> getting deeper
+22:19:44 <wumpus> "// echoes from parent BlobCore (the C++ type system is too restrictive here)" uh
+22:21:50 <wumpus> tbh seems like it's actually all fairly straightforward C++ code
+22:22:19 <wumpus> the comments are way scarier than the code itself
+22:24:41 <sipa> wumpus: you're biased
+22:24:44 <sipa> :)
+22:25:45 <wumpus> i... suppose hehe
+22:26:30 <achow101> i've somehow wandered into some code in this libsecurity that's Copyright Mozilla
+22:54:51 <sipa> so do we know how to extract the blobs from the EmbeddedSignatureBlob ?
+23:00:51 <achow101> nope?
+23:04:18 <achow101> That unknown hash earlier is apparently "internal requirements", not entitlements
+23:11:38 <wumpus> kind of, it's u32 magic (BE), u32 (BE) size, then u32 (LE) number of blobs, then per blob u32 (LE) blob type, u32 LE offset
+23:11:47 <wumpus> then the data
+23:12:47 <wumpus> blob type is the slot id, so 5 for the cdEntitlementSlot, but apprantly we're no longer looking for that
+23:13:41 <sipa> ok so 3 blobs 
+23:14:26 <sipa> first blob is type 0, length 0x24
+23:14:40 <wumpus> which is good as it doesn't have that one
+23:14:47 <sipa> ah no, not length; offset
+23:15:01 <sipa> the individual blobs don't have a length?
+23:15:16 <wumpus> sipa: that seems correct?
+23:15:28 <wumpus> yes, offset
+23:15:33 <wumpus> the length is in the blob itself
+23:15:37 <sipa> the first blob has magic fa de 0c 02
+23:15:46 <wumpus> blobs are all <magic> <length>
+23:15:57 <sipa> got it
+23:16:12 <achow101> list of magics in OSX/libsecurity_codesigning/lib/CSCommonPriv.h
+23:16:51 <sipa> Mac OS X Code Directory is the first one
+23:16:55 <wumpus> so yes we have 0 at offset 0x24, 2 at offset 0x2f7a4 and 0x100 at offset 0x2f864
+23:17:16 <achow101> sipa: yes. this contains our list of hashes
+23:17:19 <wumpus> (all integers are BE, it seemed from the code that they'd be LE but apparently they're swapped somewhere)
+23:18:04 <achow101> it looks like the structure is the class members
+23:18:08 <achow101> in order as listed
+23:18:09 <sipa> second one has magic fa de 0c 01, Mac OS X Code Requirement Set
+23:18:45 <wumpus> there's your requirement set to hash i guess
+23:18:54 <sipa> last blob has magic fa de 0b 01
+23:19:57 <wumpus> class BlobWrapper : public Blob<BlobWrapper, 0xfade0b01> 
+23:20:01 <sipa> the first blob has magic fa de 0c 02
+23:20:05 <sipa> https://gist.github.com/nmoinvaz/cd8651ffb3659161423534b29824510a
+23:20:22 <achow101> oh nice
+23:21:33 <achow101> hmm, it can't be the structure as listed because I run into some strings before I'm supposed to
+23:21:38 <achow101> but it's pretty close
+23:21:59 <wumpus> euhh the third's slot id is 0x10000 which is cdSignatureSlot = 0x10000,|     |       |       // CMS signature
+23:22:24 <achow101> that might be DER encoded
+23:22:26 <wumpus> which is wrapped in a BlobWrapper which is simply a blob header with arbitrary binary dat
+23:22:58 <sipa> this has so many layers, i'd be surprised if it isn't somehow exploitable...
+23:24:40 <achow101> In class CodeDirectory, everything in the class decodes in order up to spare3
+23:25:00 <achow101> then we get to the offset for identifier string and the identifer string begins there, as expected
+23:25:31 <wumpus> otoh the blob format is super simple, there could be a mistake of course, but yes e.g. DER parsers are notoriously exploitable
+23:30:09 <wumpus> the CMS signature is produced in SecCodeSigner::Signer::signCodeDirectory in signer.cpp
+23:30:39 <achow101> it seems like the message that is signed is the CodeDirectory blob
+23:31:48 <wumpus> that's what the comment says too "Generate the CMS signature for a (finished) CodeDirectory.", in addition it takes a hashDict and hashList
+23:38:05 <wumpus> where hashDict is apparently "v2" and hashList for "v1"
+23:40:43 <wumpus> the encoding is indeed the Cryptographic Message Syntax what phantomcircuit linked to with apple specific tags
+23:49:31 <phantomcircuit> <sipa> this has so many layers, i'd be surprised if it isn't somehow exploitable...
+23:49:33 <phantomcircuit> indeed
+23:53:08 <achow101> wumpus: that Requirement Set blob is indeed the unknown hash.

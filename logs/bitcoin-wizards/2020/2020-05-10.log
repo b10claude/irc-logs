@@ -1,0 +1,72 @@
+04:34 <gmaxwell> In a channel on video codec development I recently shared an idea for error recovery in live video streaming that avoids the overhead of sending keyframes.
+04:34 <gmaxwell> -----
+04:34 <gmaxwell> I had a cute idea for error recovery in a keyframeless CBR-ish realtime stream. Every X seconds (say 10), the decoder re-encodes
+04:34 <gmaxwell> a decoded frame from a couple frames ago. with some fast bit-exact encoder (can be at a higher bitrate than the stream).
+04:34 <gmaxwell> It decodes the re-encode, and then uses that recoded frame as its oldest reference frame. Then for every successive frame,
+04:34 <gmaxwell> it receives some FEC computed over the reencoded frame and every packet that comes after (using a rolling window FEC like
+04:34 <gmaxwell> https://github.com/catid/CauchyCaterpillar/ ) coded at a rate such that once it's received ten seconds of frames (minus
+04:34 <gmaxwell> some additional packet loss) it'll be able to recover everything in the window including the re-encoded reference.
+04:34 <gmaxwell> So this functions just like adding a bit of FEC to recover from small amounts of packet loss, but it can also recover
+04:34 <gmaxwell> from a total loss, but without ever sending a keyframe, and without the coding efficiency losses of a rolling keyframe.
+04:34 <gmaxwell> The added bitrate of the reencoded reference still benefits decoders which haven't lost their reference because it helps
+04:34 <gmaxwell> them recover from ordinary packet loss. Beyond complexity, the main downsides I see is that the decoder has to run
+04:34 <gmaxwell> fast enough to do these decodes, and also to catch up from behind when it finally recovers a bunch of past frames.
+04:34 <gmaxwell> -----
+04:34 <gmaxwell> Now take the above, and apply to bitcoin nodes syncing over a broadcast (like a satellite) with assumevalid-like security.
+04:34 <gmaxwell> Replace "keyframe" with UTXO set"  "X seconds (say 10) with X blocks (say 4032)"... and it applies. It would let a node
+04:34 <gmaxwell> sync state from a broadcast stream after 4032 blocks, with a little over ~size(utxo set)/4032 additional data per block,
+04:34 <gmaxwell> and the additional data would also be 100% useful for recovering from packet loss for nodes that were in sync, so it's not
+04:34 <gmaxwell> wasted on peers that are in sync (like just slowly sending an old utxo set in the background would be).
+04:44 <BlueMatt> gmaxwell: ah, thats clever. so, ie, for assumevalid+previous blocks download
+04:44 <BlueMatt> would allow you to effectively skip fetching any utxos you can get from recent blocks
+04:49 <gmaxwell> I suppose that too, but more my though was basically sending the UTXO set slowly in the background but without 'wasting' any bandwidth on it.
+04:50 <gmaxwell> In a context where you have two way connectivity and don't need FEC, it's not a win (or at least not a big win, as you note you could use it so that utxo from recent blocks could be left out of the next utxo snapshot)
+04:50 <BlueMatt> right. you'd have to send utxo updates correlated with the block itself
+04:50 <BlueMatt> right
+05:07 <gmaxwell> it was just interesting to me that utxo could be made zero overhead over ordinary FEC on blocks that keeps you from falling behind.
+05:07 <BlueMatt> wait wut
+05:07 <BlueMatt> sec
+05:08 <BlueMatt> wait, ok, so you're saying encode the utxo set in such a way to point the block data at the utxos encoded in the fec
+05:08 <gmaxwell> no.
+05:08 <BlueMatt> ok, then I'm confused
+05:09 <zmnscpxj__> the utxo set is used to seed the FEC?
+05:09 <gmaxwell> In a window of 4032 blocks,  you FEC code:   [serialized UTXO set, block10000, block10001, ..., block 14031]
+05:10 <gmaxwell> you don not transmit the serialized utxo set, you transmit the blocks, each with a little bit of FEC data.
+05:10 <BlueMatt> right. ok. yea, just gotta either init it with utxo set and receive blocks or have a bit extra fec in the block data to make sure you can recover if you dont have the utxo set
+05:11 <gmaxwell> Now, assuming you do not know the UTXO set... by the time you get to the end of that window, you've recieved enough FEC data to recover the whole utxo set (plus some small number of additional missing packets).
+05:11 <gmaxwell> Assuming you DID have the utxo set,  you can use this FEC data to incrementally recover from missing packets in blocks as the come in.
+05:11 <gmaxwell> This assumes you have an FEC that can be incrementally appended to like https://github.com/catid/CauchyCaterpillar/
+05:12 <gmaxwell> (or you could just use an arbritary random linear code, but decoding erasures in that has cubic complexity from gaussian elimination)
+05:13 <gmaxwell> the "simple" alternative to my scheme is that you just send 1/4032th of the old serialized UTXO set along with each block.  Which works, but the bandwidth spend on that is entirely wasted for peers that knew the UTXO set.
+05:14 <gmaxwell> which is also why I say it's not applicable to non-broadcast mediums-- if you're not broadcasting, you send the utxo set to peers that need it and don't send it to ones that don't. :)
+05:14 <BlueMatt> well, i mean its still useful in that you can use it in the fec for that block
+05:14 <BlueMatt> just not across a long window
+05:16 <gmaxwell> oh so you're saying you could add 1/4032th of the UTXO set to each block, don't send it, but send FEC over the block and the UTXO set?  That would work too, though you lose the long window advantage.  For the sat broadcast long windows are preetty damn useful because bad weather can cause hours of poor connectivity.
+05:16 <BlueMatt> right
+05:19 <gmaxwell> it's pretty similar to the scheme I wanted to use for transaction lengths in fibre, but which you didn't implement-- I assume because the savings was too small.
+05:24 <BlueMatt> hmm. right, well in fibre you send the tx lengths in the initial header fec thing
+05:24 <BlueMatt> so looking up txid -> lengths means you'd have to send three fec data groups
+05:24 <BlueMatt> which would hurt
+05:29 <gmaxwell> BlueMatt: actually what I think it should have done is send length-fec words along with every payload FEC packet, because the need for the two are exactly proportional.
+05:30 <gmaxwell> e.g. with the header sent a couple length-fec words to get started,  and then exact additional payload FEC packet sends  avg_tx_per_packet  length-fec along with them.
+05:30 <BlueMatt> E_NO_PARSE
+05:31 <gmaxwell> because like if you were missing 1 txn you'll only need 1/2 payload fec blocks to reconstruct.   If you were missing 200 TXN   and there are 20 txn per packet, you'll need 10 payload packets to recover.  So you're good to go if there were 20 length FEC words with every payload packet.
+05:32 <gmaxwell> BlueMatt: the seperate fec groups isn't a problem because you need some constant fraction of each type, so you can just interleave them.
+05:34 <gmaxwell> like for a given block you need  missing_txn words of length fec (to find your missing lengths)  and missing_data words of payload to recover the missing transaction data.  And  the ratio of these is roughly a constant.
+05:36 <BlueMatt> wait, maybe I mis-parsed "it's pretty similar to the scheme I wanted to use for transaction lengths in fibre, but which you didn't implement-- I assume because the savings was too small."
+05:38 <gmaxwell> in fibre you just explicitly send all the lengths of the transactions using a varint.
+05:38 <gmaxwell> which is wastful, taking like 2-3 bytes per transaction even when 99-100% of those lengths are known already to the reciever.
+05:39 <BlueMatt> ohhhhhhh
+05:39 <BlueMatt> ok, now i get it
+05:39 <BlueMatt> right, you could do that, but you still have the issue that you cant start processing the tx data fec until after you've recovered the full tx length fec
+05:40 <BlueMatt> which sucks, cause fiber is not-irregularly cpu bound recovering the tx data fec
+05:40 * BlueMatt -> sleep
+05:40 <gmaxwell> sure you can, you don't have to give it data in order.
+05:41 <gmaxwell> you can give it the FEC as it comes in, then give it the mempool as soon as you have the lengths.
+05:41 <gmaxwell> and you'll have the lengths several packets before the data (if you set the ratios right)
+05:41 <gmaxwell> e.g. give the header the expected number of missing lengths, and give ntx more in each payload packet.
+05:42 <gmaxwell> I mean all it saves you is 3 bytes per txn, so I think for internet fibre you don't care.
+05:42 <gmaxwell> it makes a much bigger difference for minisketch based fibre.
+12:41 <yanmaani> I know that Proof of Stake is generally impossible
+12:41 <yanmaani> but would it be possible for a bitcoin sidechain?
+12:41 <yanmaani> stake real bitcoins, use the real bitcoin chain's block hashes to select validator, etc

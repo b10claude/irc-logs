@@ -1,0 +1,354 @@
+00:00:18 <BlueMatt> achow101: give 11824 a spin?
+00:00:22 <bitcoin-git> [bitcoin] TheBlueMatt opened pull request #11824:  Block ActivateBestChain to empty validationinterface queue (master...2017-12-11822-debug) https://github.com/bitcoin/bitcoin/pull/11824
+00:00:22 <BlueMatt> seems to be working for me
+00:00:47 <achow101> pulling now
+00:01:17 <achow101> why's it so big?
+00:05:03 <BlueMatt> cause you cant call the callbacks themselves with cs_main held...I mean the first commit is just a nice-to-have that makes the queue drain faster, the third commit adds DEBUG_LOCKORDER annotations and removes spurious locks in tests, and the last two should probably be squashed
+00:05:04 <achow101> BlueMatt: build error ---> validation.cpp:2480:18: error: ‘promise’ is not a member of ‘std’
+00:05:06 <BlueMatt> its not as bad as it looks
+00:05:37 <BlueMatt> achow101: oops, try now, forgot to commit that line
+00:07:36 <achow101> what's the queue depth set to?
+00:08:10 <BlueMatt> max is 10
+00:08:14 <BlueMatt> feel free to play with it
+00:09:34 <achow101> well it compiled and it's running
+00:10:00 <sipa> ship it.
+00:10:57 <BlueMatt> someone should tag 11822 as 0.16
+00:11:16 <achow101> I'll let you know how it goes, so far so good.
+00:11:47 <BlueMatt> I mean it definitely fixes the obvious infite-queue issue, but there could be other gremlins hiding
+00:11:50 <BlueMatt> I doubt it
+00:12:07 <BlueMatt> my bigger worry with that patch is future lockorder violations, but not a ton to be done about it, honestly
+00:12:11 <sipa> tagged
+00:15:42 <cfields> BlueMatt: i think it'd make for a smoother transition if a fence was inserted after each block's callbacks had been queued, rather than stalling at an arbitrary depth
+00:16:04 <cfields> that way we could still work with the same assumptions as before, while we work out any remaining out-of-sync issues
+00:16:30 <BlueMatt> cfields: ugh, we started the fence-removal process two releases ago, I'd rather not add it back if we can avoid it :(
+00:18:19 <cfields> BlueMatt: the PR is the same thing, I'm just suggesting using a block-callback-depth (depth == 1 initially) rather than an individual callback depth.
+00:18:27 <BlueMatt> hmm, that patch may not be sufficient :/ achow101 you see it staying low?
+00:18:57 <achow101> BlueMatt: it's reasonable given my current dbcache of 8000
+00:19:56 <BlueMatt> cfields: well if you want to do that we should move the blocking to the end and not the beginning and set it to 1 right before release/on the backport branch, not on master, please
+00:20:08 <BlueMatt> cfields: 90% of the reason to merge this stuff sooner rather than later is to get testing cycles on it
+00:20:19 <BlueMatt> otherwise its never gonna happen
+00:21:41 <achow101> BlueMatt: I'd like this to be merged so I can run my fucking node :p
+00:22:08 <BlueMatt> achow101: lol, you dont carry patches on your node?
+00:23:28 <achow101> BlueMatt: my node is also what I test and develop on and I would like to be able to test the other stuff I'm working on and PR it without extra patches
+00:24:33 <BlueMatt> heh, well feel free to review
+00:26:32 <cfields> BlueMatt: to be clear, i was suggesting that we let it run a full block ahead (depth of single block's callbacks). I wasn't suggesting that we use an actual depth of 1.
+00:26:36 <BlueMatt> well res size seems to have stabilized on my reindex-chainstate node
+00:26:55 <BlueMatt> cfields: I dont know how much that'd do aside from hide bugs?
+00:27:20 <BlueMatt> if we want to neuter it cause we're worried, we should make ProcessNewBlock/ActivateBestChain block until callbacks finish for the latest action
+00:27:38 <BlueMatt> letting it run ahead but heavily limiting how much it can run ahead just sounds like it'll hide more bugs than anything, no?
+00:29:40 <cfields> well yes, but it'd ensure that we're only introducing one class of bugs at a time
+00:33:16 <achow101> for each extra item in the queue, how much extra memory does that use
+00:35:27 <sipa> a few MB, i expect
+00:37:29 <BlueMatt> achow101: (or not reindex)
+00:37:52 <BlueMatt> achow101: its (during IBD, mostly just) a shared_ptr<const CBlock>
+00:38:05 <achow101> BlueMatt: I'm not sure if the problem I saw was limited to reindex only though
+00:38:06 <BlueMatt> cfields: I'm not sure which class of bugs is resolved by your suggestion, tbh?
+00:38:18 <BlueMatt> achow101: it should almost entirely be
+00:38:34 <BlueMatt> your wallet shouldnt take 10 minutes to process a new block....
+00:38:44 <achow101> BlueMatt: the node crashed at some point before I had to reindex, and I think that was because of an OOM to (had to do the whole reboot computer stuff as I did when it crashed during reindex)
+00:38:48 <BlueMatt> cfields: blocking before return may fix some stuff, but....
+00:39:03 <achow101> that crash caused me to need to reindex it now
+00:39:13 <BlueMatt> achow101: thats.....weird
+00:39:58 <achow101> it's possible that that was unrelated, but I'm not sure
+00:41:11 <BlueMatt> was that like right after a restart where you needed to catch up a few days blocks?
+00:41:12 <BlueMatt> though even that shouldnt use all that much memory....
+00:41:31 <BlueMatt> i mean this has been on master a while...
+00:42:01 <achow101> no, it had been up for a few days at that point, and I had it running for several weeks with a build of master prior to that
+00:42:19 <achow101> although it is possible that the build I was running before did not have your PR merged
+00:44:48 <achow101> I can grep through my log file to see what was running before I started on this build. although it may take a while since that log file is 42 GB because I forgot to turn of debug=net
+00:45:10 <BlueMatt> hmm, I mean I did a read-through of the queue logic and didnt see any obvious races
+00:45:42 <BlueMatt> ls -lh ~/.bitcoin/debug.log
+00:45:42 <BlueMatt> -rw------- 1 matt matt 6.5T Dec  4 19:45 /home/matt/.bitcoin/debug.log
+00:45:59 <BlueMatt> errr, s/races/leaks/
+00:46:28 <achow101> BlueMatt: do you have your node patched to not shrink the debug.log at each restart?
+00:46:44 <BlueMatt> i believe it does not shrink by default if -debug? or something like that
+00:47:26 * BlueMatt -> out, if bug is still there, do a heap profile
+01:03:09 <jamesob> going to test #11824 with -reindex
+01:03:10 <gribble> https://github.com/bitcoin/bitcoin/issues/11824 | Block ActivateBestChain to empty validationinterface queue by TheBlueMatt · Pull Request #11824 · bitcoin/bitcoin · GitHub
+02:15:02 <promag> please give feedback to #11826, ty
+02:15:04 <gribble> https://github.com/bitcoin/bitcoin/issues/11826 | RFC: Activity feature · Issue #11826 · bitcoin/bitcoin · GitHub
+04:44:15 <bitcoin-git> [bitcoin] kallewoof closed pull request #11489: [wallet] sendtoaddress style argument (master...201709_segwitwallet2_sendtoaddress) https://github.com/bitcoin/bitcoin/pull/11489
+05:22:49 <kallewoof> I've been asked about address index on top of bitcoin core (to replace the unmaintained fork that exists somewhere else). What are people's opinions on this? I know some people prefer a minimal code base, but having an address index option seems like it would alleviate a lot of problems in a lot of places.
+05:27:15 <gmaxwell> a history address index is unsustainable; anyone who uses it is eventually going to be forced to use trust a third party service.  
+05:27:45 <kallewoof> Why?
+05:28:00 <kallewoof> Too much space, or..?
+05:28:05 <gmaxwell> I don't see any problems with having hooks to support such things, but directly incorporating an index of history wouldn't just be a waste of our review and maintaince resources, it would be actively harmful to the ecosystem.
+05:28:28 <gmaxwell> Yes too much space, too much seek load, and incompatible with pruning; or any kind of pruned sync.
+05:29:02 * kallewoof nods
+05:29:17 <gmaxwell> we've also already seen that behavior where people using such indexes constructed via abe or other tools that created them, failed back to blockchain.info and similar.
+05:29:57 <gmaxwell> They're also not required except for unusual cases (like making an explorer, which also requires spent-position indexes).   An index of unspent outputs would be far more reasonable.
+05:30:43 <kallewoof> Yeah, this would be used by explorers, I would expect. I think some (lots?) of them use the unmaintained fork I mentioned earlier.
+05:30:59 <gmaxwell> I sure hope not.
+05:31:16 <kallewoof> Rumor says it is so. Part of why I was asked to look into it.
+05:31:23 <gmaxwell> I know with absolute certanty that that old index patch could lose data, I just don't know _how_.
+05:32:04 <kallewoof> I think having hooks in bitcoin core that let such a system exist separately is a good plan. It would only rely on API breakage, which bitcoin core is very careful about.
+05:32:32 <gmaxwell> As in I had a node with it where it was faliing to actual spendable outputs connected to an address, and I tested that it was incorrect quite throughly. I assumed the bad data was some gotcha with reorgs or likewise, but no one investigated.
+05:32:41 <gmaxwell> Yes, hooks for such things seem fine to me.
+05:32:59 <kallewoof> Ah.. yeah, reorgs is definitely a challenge.
+05:35:34 <sipa> if i had infinite time i'd write a separate efficient indexing service, which just speaks the p2p protocol
+05:36:18 <sipa> which you then can connect to bitcoind 
+05:38:00 <kallewoof> sipa: I guess that would have the obvious benefit of not actually needing a node at all if it could just sync from the network?
+05:38:38 <sipa> right
+05:39:25 <sipa> it would be nice to reuse some of the headers sync logic in core, but if you assume you're connected to a trusted peer anyway, i don't think it needs to be allthat complicated
+05:39:29 <sipa> just deal with reorgs
+05:40:53 <gmaxwell> from an arch perspective you'd even want it to just keep a SQL database in sync, unfortunately the performance would be horrible except on gold plated system. (massive nvem raid 1 arrays and gobs of ram or whatever)
+05:42:06 <kallewoof> SQL db sounds like it would be kinda slow yeah.
+05:42:39 <gmaxwell> thats how abe worked.
+05:42:58 <kallewoof> I was thinking of using redis, but I think I'm gonna have to do profiling to find a good solution.
+05:43:07 <gmaxwell> last I heard of anyone successfully running it, it required well over 1TB state and would take a month to sync or something.
+05:43:18 <kallewoof> Wow..
+05:43:54 <sipa> i think it's been unusably slow for the better part of 5 years now
+05:44:10 <gmaxwell> this was years ago, it would presumably be some multiple of that now.
+05:49:19 <kallewoof> It would be address -> tx list, tx -> address list, block -> tx list.. tx'es could be compressed as block height + index (so ~8b). Not sure what else neat stuff you could do. sipa's work on tx format should be inspiring.
+05:50:12 <esotericnonsense> blockheight + index doesn't work well at all, what about reorgs
+05:51:29 <kallewoof> Maybe keep track of last 1000 entries and undo all based on shared fork point height?
+05:51:30 <gmaxwell> works fine, so long as you're only tracking a single chain at a time.
+05:51:36 <gmaxwell> you have to back out the index and reapply.
+05:51:48 <kallewoof> Could just look at block again and undo, yeah.
+05:53:10 <esotericnonsense> eh I suppose that's right. SQL is a bit abstracted for me i'm not sure how it stores repeated data internally. f.ex. if you have a ton of tables with foreign keys do they store the keys repeatedly or use a more space efficient method.
+05:55:45 <esotericnonsense> for example on chain you might have a 256bit txid used hundreds of times if it has a bunch of outputs but you can probably just store that as a 32bit(?) incrementing integer on every tx you've seen since genesis.
+05:55:47 <kallewoof> I really doubt SQL would work well for this, but I could be wrong.
+05:56:45 <Randolf> esotericnonsense:  It depends on the SQL server software being used.  As far as I know, whatever you choose to store in the columns is what's stored there.
+05:57:18 <Randolf> esotericnonsense:  Usually it's up to the DBA to choose to set up smaller IDs that reference more data in a separate row.
+05:58:40 <kallewoof> We've used up 6.5% of a uint32 (278236762/4294967295), but it could work for awhile at least.
+05:58:51 <Randolf> esotericnonsense:  For Bitcoin stuff, I'd create custom datatypes that save the data in binary format.
+05:59:21 <esotericnonsense> basically what i'm thinking is that these indexes can easily multiply the blockchain size by five  and possibly more depending on how you do it if you store the full data.
+05:59:48 <Randolf> It's possible.
+06:00:29 <esotericnonsense> address -> txlist, block -> txlist, and tx (unless you don't store tx but pull it out of a stored blockchain) is 3x txid
+06:00:40 <Randolf> An index normally refers to an internal reference that's usually smaller than the column data it's indexing.
+06:01:23 <Randolf> Can arrays help?  In PostgreSQL a column type can be an array.
+06:01:31 <Randolf> These can also be indexed efficiently.
+06:02:35 <Randolf> While you'd still be storing TX data, you could cut down on the number of rows.
+06:08:05 <gmaxwell> this sort of speculation isn't so useful.
+06:09:06 <gmaxwell> IIRC the abe schema wasn't too offensively inefficienct, but there are overheads and billions of records add up... but nothing is really learned from this discussion.  just "I think this would be not efficienct" and "I think it would be, maybe" :P
+06:09:30 <esotericnonsense> yeah agree.
+06:09:38 <kallewoof> I'll just try a bunch of stuff I guess.
+06:10:51 <esotericnonsense> it sounds to me like what might be useful is to have a seperate service that only maintains the set of things core doesn't
+06:11:22 <esotericnonsense> so basically addrindex but as an external thing. all it needs is addr->[txids]. if you want the transactions just ask core rpc with txindex on
+06:12:23 <esotericnonsense> that'd only need the core rpc api to remain (relatively) static and not have to be maintained as a thing on an ongoing basis if internals shuffle around.
+06:12:43 <kallewoof> If txs are stored as height+index you don't even need txindex, at least if #10275 is merged.
+06:12:47 <gribble> https://github.com/bitcoin/bitcoin/issues/10275 | [rpc] Allow fetching tx directly from specified block in getrawtransaction by kallewoof · Pull Request #10275 · bitcoin/bitcoin · GitHub
+06:13:36 <kallewoof> And yeah, we agreed this should be an external thing that either uses hooks in bitcoin or implements the p2p protocol and talks to the network directly.
+06:15:22 <esotericnonsense> i guess i was commenting on "address -> tx list, tx -> address list, block -> tx list" and how i don't think you need the latter two because bitcoind does it
+06:15:45 * kallewoof nods
+06:16:09 <kallewoof> I wasn't assuming the person running had a local synced node. Maybe I should.
+06:17:00 <esotericnonsense> eh? addrindex implies that no? (well that or that you have rpc access anyway).
+06:18:07 <kallewoof> sipa had the idea of an efficient indexing service which speaks the p2p protocol.
+06:19:12 <gmaxwell> that assumption saves you basically 1x copy of the blockchain at most, but then means you can't run the indexer on the seperate hardware from the node or fail over between multiple nodes, etc.
+06:19:28 <gmaxwell> or upgrade the node independantly from the indexer
+06:22:24 <kallewoof> Makes sense
+06:22:35 <kallewoof> (to not assume local node)
+06:23:36 <esotericnonsense> i'm confused. you can run the indexer on seperate hardware just fine. failover works in the same way anyway (you can have multiple bitcoinds if you want)
+06:24:48 <esotericnonsense> height+index storing of transactions becomes complicated in that case sure.
+06:25:40 <kallewoof> Ultimately it doesn't matter to the indexer if you have a local node or not. It won't use it directly, it will use the p2p network. The only time it needs the RPC is when it wants to convert e.g. block height+index into a tx, but it might just as well give you the height+index pairs and let you deal yourself.
+06:29:15 <gmaxwell> also if the node the indexer is behind is pruned then the overhead of a redundant copy mostly goes away.
+06:38:16 <kallewoof> If the node is pruned, the indexer will not be able to use it for any lookups of block height <= pruned height
+06:38:42 * esotericnonsense is in a state of befuddlement
+06:39:11 <esotericnonsense> if it has p2p logic (basically it's a node) then what is the seperate bitcoind node being used for at all
+06:39:41 <esotericnonsense> trusted verifier i guess?
+06:39:59 <kallewoof> The indexer doesn't store anything but the indexing parts, so it needs a node to resolve the 8 byte (block height + tx index) into actual transactions. It could store the entire block chain while at it, but that seems a bit redundant.
+06:40:25 <sipa> kallewoof: that seems inefficient
+06:40:46 <sipa> relying on a node for storage won't gove the kind of performance a blockexplorer needs
+06:41:30 <kallewoof> I thought you were suggesting a p2p indexer that doesn't depend on a local node. Why not use RPC then?
+06:42:41 <sipa> rpc is slow
+06:42:43 <kallewoof> Or are you saying store the entire transaction in the indexer db?
+06:42:47 <sipa> yes     
+06:42:51 <kallewoof> Ah     
+09:21:26 <kallewoof> Hum. I could avoid a lot of reinventing wheels by simply requiring libbitcoin_[x].a in the indexer to link p2p stuff in. Potential minefield, but would be super easy to keep up to date with bitcoin core if it worked.
+09:23:20 <kallewoof> Rewriting a minimal p2p codebase could be useful for lots of cases, but would need to be maintained to a greater degree.
+09:24:48 <gmaxwell> also less important if its out of date... p2p protocol intentionally does not change frequently.
+09:25:16 <gmaxwell> an indexer written against 0.2.10 would likely still work (though wouldn't index p2sh/segwit, but that may not matter if you're not using those things)
+09:25:51 <kallewoof> That's a good point.
+09:27:19 <kallewoof> I guess I'll try linking directly and see how far that gets me. I suspect there will be a lot of issues where the bitcoin code expects a fully fledged bitcoin instance running.
+09:28:09 <kallewoof> If not, not regularly maintained would not be a critical issue as you noted.
+11:28:55 <bitcoin-git> [bitcoin] MeshCollider opened pull request #11829: Test datadir specified in conf file exists (master...201712_datadir_crash) https://github.com/bitcoin/bitcoin/pull/11829
+11:30:25 <luihuidui> Hi core devs
+14:23:53 <promag> ping jnewbery
+14:24:27 <promag> is it possible to test .conf file?
+14:24:52 <promag> ref #11829
+14:24:54 <gribble> https://github.com/bitcoin/bitcoin/issues/11829 | Test datadir specified in conf file exists by MeshCollider · Pull Request #11829 · bitcoin/bitcoin · GitHub
+14:29:24 <aj> promag: do stuff like https://github.com/bitcoin/bitcoin/pull/10996/files#diff-7814a1916d2f12f31509d33370931974 ?
+14:29:59 <promag> aj: \m/
+14:54:03 <bitcoin-git> [bitcoin] hkjn opened pull request #11830: rpcuser.py: Use 'python' not 'python2' (master...rpcuser-py) https://github.com/bitcoin/bitcoin/pull/11830
+15:41:16 <bitcoin-git> [bitcoin] TheBlueMatt opened pull request #11831: Always return true if AppInitMain got to the end (master...2017-12-startup-exit-return-code-race) https://github.com/bitcoin/bitcoin/pull/11831
+15:56:35 <promag> BlueMatt: I didn't realise main thread was sitting there in WaitForShutdown
+15:56:57 <BlueMatt> hmm?
+15:57:08 <BlueMatt> ohoh, yea, we have a global thread that sits there and does nothing :(
+15:57:52 <promag> actually it does.. are we there yet? are we there yet? are we there yet? ..
+15:58:27 <BlueMatt> heh     
+15:58:29 <BlueMatt> yea...that
+15:59:28 <promag> so zapwallettxes causes the process to exit with non-zero
+15:59:55 <BlueMatt> Ive never seen that failure before, but I think its the race with ReacceptWalletTransactions
+16:00:03 <BlueMatt> if nothing else that pr should be an improvement
+16:00:08 <BlueMatt> its crazy to have that race
+17:33:43 <sipa> off topic for at least 5 years: c++17 is now officia
+17:47:44 <spudowiar> sipa: With these new C++ standards I'll soon playing fast and loose with the word "know" when I say that I know C++
+17:47:48 <spudowiar> *soon be
+17:50:15 <sipa> haha
+18:18:28 <phantomcircuit> BlueMatt, wait doesn't WaitForShutdown wait in the kernel?
+18:20:03 <BlueMatt> phantomcircuit: because signal handlers cant do "things"
+18:20:26 <BlueMatt> so eg we cant do a cv notify in the SIGTERM signal handler
+18:20:32 <BlueMatt> which is what we'd prefer to do
+18:21:04 <BlueMatt> so *something* has to check for fShutdownRequested regularly
+19:14:23 <sipa> BlueMatt: did i do something wrong when merging #10773? All travis master builds since report 'HEAD was not signed with a trusted key!'
+19:14:25 <gribble> https://github.com/bitcoin/bitcoin/issues/10773 | Shell script cleanups by practicalswift · Pull Request #10773 · bitcoin/bitcoin · GitHub
+19:14:39 <BlueMatt> almost certainly, then
+19:14:40 <BlueMatt> :p     
+19:14:52 <BlueMatt> sipa: this is why you're supposed to use the verify-commits pre-push-hook :(
+19:15:54 <sipa> well where is the error?
+19:16:06 <sipa> it's signed with the same key as all my previous merges
+19:18:27 <sipa> BlueMatt: also, please document the pre-push things in developer-notes.md or so
+19:18:52 <BlueMatt> sipa: well the pre-push-hook is only for the committers...and I could have sworn I've yelled at all of y'all about it
+19:19:19 <sipa> then create a committers.md or so
+19:20:23 <BlueMatt> cp contrib/verify-commits/pre-push-hook.sh .git/hooks/pre-push
+19:20:43 <BlueMatt> or, if you prefer, echo 'cp contrib/verify-commits/pre-push-hook.sh .git/hooks/pre-push' > committers.md
+19:21:10 <sipa> please document it somewhere more permanently than IRC :)
+19:21:32 <sipa> haha
+19:21:53 <BlueMatt> as for travis, cant reproduce, so need to dig more, hold on
+19:24:34 <sipa> thanks!
+19:58:01 <aj> jnewbery: ping?
+19:58:12 <BlueMatt> sipa: did you extend your key's (or subkey's) expiry period?
+19:58:42 <BlueMatt> sipa: for some reason travis keeps getting a copy where the A636E97631F767E0 subkey expires on oct 19, 2017
+19:58:42 <sipa> BlueMatt: no
+19:58:47 <sipa> heh     
+19:59:07 <sipa> i can't remember changing that, at least
+20:17:30 <BlueMatt> sipa: lol, did you know POSIX echo is poorly-defined?
+20:17:44 <sipa> ?     
+20:18:01 <BlueMatt> sec     
+20:19:35 <aj> BlueMatt: "echo -e hi" ?
+20:19:57 <BlueMatt> aj: -e is implied for (some) \ things in dash, and you cant turn it off
+20:21:21 <aj> BlueMatt: yeah. use printf or printf "%s" "what you actually want to print" ...
+20:21:28 <spudowiar> BlueMatt: That is why I always use python -c "print(*__import__(\"sys\").argv[1:])" in my shell scripts
+20:21:29 <BlueMatt> yes     
+20:21:38 <BlueMatt> spudowiar: lolwat
+20:22:41 <spudowiar> BlueMatt: :)
+20:23:13 <spudowiar> I wonder if we should discuss #11833 here as it's turned into a conversation that might be easier to have on IRC :P
+20:23:14 <gribble> https://github.com/bitcoin/bitcoin/issues/11833 | [Net] WebSocket support · Issue #11833 · bitcoin/bitcoin · GitHub
+20:23:26 <bitcoin-git> [bitcoin] TheBlueMatt opened pull request #11834: [verify-commits] Fix gpg.sh's echoing for commits with '\n' (master...2017-12-verify-commits-fix) https://github.com/bitcoin/bitcoin/pull/11834
+20:27:06 <BlueMatt> spudowiar: lots of folks seem  like the "bitcoin has a p2p network, lets shove more features in it so that *everything* can use it!" approach, cause its easy, but it also doesnt scale....ultimately the bitcoin p2p network is full of garbage evil nodes anyway, its not magic...
+20:27:26 <bitcoin-git> [bitcoin] practicalswift opened pull request #11835: Add Travis check for unused Python imports (master...lint-python) https://github.com/bitcoin/bitcoin/pull/11835
+20:28:43 <spudowiar> BlueMatt: Awww, but I was trying to run bitcoind in the browser though :P
+20:29:30 <BlueMatt> spudowiar: please build second network of servers which provide blockchain data, it'd be useful to have redundancy for bitcoind to sync from them, even
+20:29:46 <BlueMatt> (or...whats the wallet for that again? electrum?)
+20:30:23 <spudowiar> huh?
+20:32:06 <spudowiar> Does --with-sysroot= work with Bitcoin Core?
+20:32:14 <achow101> spudowiar: why the hell would you want to run bitcoind in the browser
+20:32:23 <spudowiar> achow101: Because I can, I guess?
+20:32:30 <spudowiar> I'm a weird guy
+20:33:05 <sipa> do you mean... compile with emscripten?
+20:34:03 <spudowiar> sipa: Yeah, I'm using Emscripten and I have Bitcoin-Qt mostly working (except networking is disabled)
+20:34:07 <spudowiar> And some graphics are acting wierd
+20:34:10 <spudowiar> *weird
+20:34:23 <instagibbs> neveraskedifheshould.gif
+20:34:46 <sipa> spudowiar: that's pretty cool :)
+20:43:02 <jonasschnelli> BlueMatt: https://github.com/bitcoin/bitcoin/pull/11740/commits/f9cc6dcc65a9cd9ce72c7fbb6bde9d2efb71a8f7#r154686982
+20:43:09 <jonasschnelli> can you elaborate? Can't follow
+20:44:16 <BlueMatt> jonasschnelli: the buffer comment?
+20:44:20 <jonasschnelli> Yeah
+20:44:46 <jonasschnelli> So accepting blocks up to NODE_NETWORK_LIMITED_MIN_BLOCKS(288)+2?`
+20:45:08 <BlueMatt> yea, that
+20:47:08 <jonasschnelli> BlueMatt: current impl.: if you tip is 1000 and someone requests height 713, you will disconnect because (1000-713 == 289)
+20:47:23 <jonasschnelli> But you want disconnect 712 (==288 == within the treshold)
+20:47:35 <jonasschnelli> BlueMatt: I don't see whats wrong with it
+20:48:21 <jonasschnelli> BlueMatt: We already have a buffer of 144 (we have 144 additional blocks for the reorg buffer)
+20:48:44 <jonasschnelli> (goal is 144 [one day], +144 reorg buffer = 288)
+20:48:45 <BlueMatt> the service bit seems to imply that you can/will serve the top 288 blocks, but if you request a block, and then they get a new block before they respond to you, you get disconnected
+20:48:49 <BlueMatt> even though you didnt violate the bip
+20:49:42 <jonasschnelli> I guess if a client detects that he will request at the very bottom of NODE_NETWORK_LIMITED_MIN_BLOCKS he needs to expect a disconnect
+20:50:01 <BlueMatt> I'd call the current implementation a violation of the BIP
+20:50:04 <jonasschnelli> BlueMatt: what you propose would essentially increase the 144 block buffer leading to a similar event just two blocks higher?
+20:50:07 <BlueMatt> "If signaled, the peer MUST be capable of serving at least the last 288 blocks "
+20:50:14 <BlueMatt> the current implementation is clearly not capable of doign so
+20:50:37 <jonasschnelli> BlueMatt: hmm? why? I can serve the last 288 blocks?
+20:50:40 <BlueMatt> if I request block at 288 deep, I do not expect to get disconnected for it, even if there is a race and you get another block at that same time
+20:50:59 <jonasschnelli> hmm..
+20:51:17 <BlueMatt> while we're on the bip (cause I just pulled it up): "A safety buffer of additional 144 blocks to handle chain reorganizations SHOULD be taken into account when connecting to a peer signaling the NODE_NETWORK_LIMITED service bit." <-- I have absolutely no idea what in the hell that means
+20:51:26 <jonasschnelli> https://github.com/bitcoin/bips/blob/master/bip-0159.mediawiki#counter-measures-for-peer-fingerprinting
+20:51:41 <jonasschnelli> Okay... your right. Got your point!
+20:52:05 <BlueMatt> I mean you're not *really* serving deeper, maybe one or two, but its certainly not a fingerprinting attack if everyone does it
+20:52:05 <jonasschnelli> Though...
+20:52:28 <jonasschnelli> But what if we use two blocks and other implementation would use a single block as additional buffer?
+20:52:41 <jonasschnelli> But... meh,.. doesn't matter
+20:52:47 <BlueMatt> then they'd already be fingerprintable because they have a different subver :p
+20:52:48 <jonasschnelli> let me just add two blocks
+20:52:53 <jonasschnelli> BlueMatt: indeed
+20:53:10 <BlueMatt> I'm still confused as to what you meant by that sentence in the BIP
+20:53:18 <BlueMatt> "A safety buffer of additional 144 blocks to handle chain reorganizations SHOULD be taken into account when connecting to a peer signaling the NODE_NETWORK_LIMITED service bit."
+20:53:23 <BlueMatt> I have no idea what that means
+20:53:45 <gmaxwell> 144? I thought that was supposted to advise 12.
+20:53:46 <sipa> i think it means you should only connect out to a LIMITED peer if you don't think you need more than 144 blocks (rather than 288)
+20:53:47 <jonasschnelli> BlueMatt: assume you are a light client and what to fetch a block within the last 144
+20:54:01 <jonasschnelli> what sipa said
+20:54:25 <BlueMatt> sipa: elaborate? I'm still lost...
+20:54:31 <BlueMatt> gmaxwell: wat?
+20:54:39 <gmaxwell> oh jesus people.
+20:54:57 <sipa> BlueMatt: i think it means that you should only signal LIMITED if you keep the last 288 blocks, but only fetch from a peer if you think you don't need more than 144
+20:55:16 <BlueMatt> sipa: yea, sorry, that half I got, the *why* part I'm still missing...
+20:55:25 <sipa> i don't know!
+20:55:25 <BlueMatt> gmaxwell: what'd we blow up?
+20:56:05 <jonasschnelli> BlueMatt: It's a kindly reminder for a reorg buffer...
+20:56:30 <jonasschnelli> BlueMatt: if you have a light client app, you need tip-150, don't connect to LIMITED
+20:56:37 <gmaxwell> BlueMatt: please read the prior discussions.
+20:56:44 <jonasschnelli> BlueMatt: but do if you need block TIP-144
+20:57:03 <jonasschnelli> (it's pure informative)
+20:57:12 <sipa> it shouldn't be just informative
+20:57:18 <jonasschnelli> Technically, it's always 288
+20:57:25 <gmaxwell> gah     
+20:57:52 <sipa> gmaxwell: i vaguely remember discussions about shorter windows, but i wouldn't know where to find them
+20:57:55 <gmaxwell> look, the BIP requires you keep your last 288.  Thats it, the rest is advice.
+20:58:02 <jonasschnelli> "A safety buffer of additional 144 blocks to handle chain reorganizations SHOULD be taken into account when connecting to a peer signaling the NODE_NETWORK_LIMITED service bit."
+20:58:10 <jonasschnelli> Is purely advice... you can't set a MUST there IMO
+20:58:23 <sipa> it can be a SHOULD
+20:58:53 <gmaxwell> If a client _guesses_ it's going to need blocks 285 ago, then a LIMITED peer is quite possibly useless to it: one, it's estimate of how many it will need will not be accurate (there could have been more blocks) and even it if is, they could be on a fork from where the peer is.
+20:59:22 <BlueMatt> yes, that much I get, I'm just really confused as to where the N/2 came from there
+20:59:35 <BlueMatt> why does the buffer need to be 2x what you want?
+20:59:57 <gmaxwell> The actual correct behavior is complicated; if you're estimating your need based on nothing but time you should be pretty conservative (n/2 for example).  If you have headers and know what you need, that doesn't exist.
+21:00:27 <BlueMatt> ok, it just seemed to be weird to be so specific...
+21:02:36 <gmaxwell> I think the 144 number comes more out of "if we want to be able to reliably serve 144, then our target will need to be higher, e.g. 288)
+21:03:52 <BlueMatt> ok, fair
+21:06:33 <BlueMatt> it just reads funny, was my point :p
+21:06:57 <BlueMatt> jonasschnelli: wanna just squash and I'll ack
+21:07:19 <jonasschnelli> BlueMatt: Yeah. Just squashing (had to rebase anyways)
+21:07:23 <jonasschnelli> Give me a min
+21:11:46 <BlueMatt> suresure
+21:21:36 <jonasschnelli> BlueMatt: done
+21:26:00 <BlueMatt> lol, how's this for an idea: try to load libsensors and if it loads write cpu temperateure to debug.log on a regular basis
+21:33:10 <bitcoin-git> [bitcoin] sipa pushed 2 new commits to master: https://github.com/bitcoin/bitcoin/compare/91eeaa03354b...5bea05bc1d17
+21:33:10 <bitcoin-git> bitcoin/master a38686c Matt Corallo: [verify-commits] Fix gpg.sh's echoing for commits with '\n'
+21:33:10 <bitcoin-git> bitcoin/master 5bea05b Pieter Wuille: Merge #11834: [verify-commits] Fix gpg.sh's echoing for commits with '\n'...
+21:33:45 <bitcoin-git> [bitcoin] sipa closed pull request #11834: [verify-commits] Fix gpg.sh's echoing for commits with '\n' (master...2017-12-verify-commits-fix) https://github.com/bitcoin/bitcoin/pull/11834
+21:34:02 <gmaxwell> BlueMatt: oh no, moar dependencies.
+21:34:13 <jimpo> Is there a preferred implementation of union/variant types? I know about boost::variant, but I've heard Core is trying to use boost less.
+21:34:22 <BlueMatt> gmaxwell: well you could do a if-you-cant-find-dep-dont-print-temp
+21:34:48 <BlueMatt> gmaxwell: but it'd be so nice in debugging peoples' rejecting-chain issues to see debug.log entries that say "WARNING: My hardware is overheating garbage, dont trust output"
+21:34:50 <sipa> jimpo: std::variant in c++17 ? :)
+21:35:06 <jimpo> Oh, is C++17 allowed/enabled?
+21:35:11 <BlueMatt> lol no
+21:35:16 <jimpo> derp
+21:35:16 <sipa> no     
+21:35:28 <sipa> it was just officially published... today
+21:35:31 <BlueMatt> is it even in debian-testing?
+21:35:42 <BlueMatt> i think clang supports it
+21:35:45 <sipa> needs GCC 7
+21:36:23 <sipa> and Clang 5
+21:36:30 <jimpo> Ah, that explains why std::variant came up in searches today and I didn't see it a month ago
+21:37:02 <sipa> to be fair, the last month or so was just formally for ISO to publish it
+21:37:11 <sipa> it was exactly known what the spec would be
+21:37:17 <jimpo> So is a ghetto struct with an enum + union preferred to boost::variant?
+21:38:27 <sipa> i think you can use boost::variant, as we're already using it anyway
+21:38:32 <jimpo> k     
+21:38:48 <BlueMatt> if you can keep it in a cpp, use boost::variant, if its in an infection header....ugh, but maybe ok
+22:37:32 <luke-jr> jimpo: boost is fine outside of libconsensus I think
+22:38:54 <GAit> patches to get core to build with the ndk (working on android shell with no deps or glibc/LD_LIBRARY_PATH hacks) if anyone is interested can be reviewed at https://github.com/greenaddress/bitcoin_ndk  - warning, just like abcore, these patches are also very alpha and currently I don't think there's anything worth making an upstream PR for. and fwiw later ndk releases seem to fail.
+22:40:12 <GAit> mostly deals with setting up the toolchain and patching some different headers or things missing in android (ifaddrs for example)
+23:10:44 <TD-Linux> BlueMatt, I think a built-in memtest would be a better use of time :)
+23:11:08 <BlueMatt> TD-Linux: that is almost certainly true
+23:28:24 <phantomcircuit> iirc there are user space memtest utilities but i dont see how they can actually be effective unless they use all available memory
+23:30:21 <phantomcircuit> BlueMatt, ^
+23:31:18 <BlueMatt> I think, or at least have a suspicion, that half our user-memory-corruption errors are due to cpu overheating and writing garbage
+23:31:57 <BlueMatt> but that isnt based on much and may be very bogus
+23:32:19 <phantomcircuit> hmm     
+23:32:31 <phantomcircuit> indeed that would be caught with a pretty simple test
+23:32:47 <phantomcircuit> just load some test vectors and check siphash results
+23:33:36 <BlueMatt> yea, I mean its a shame we have assumevalid now...otherwise I'd suggest just busywaiting one or two of the script check threads with something like that
+23:56:02 <gmaxwell> we could make block validation fails sleep for a second then try again... and log&crash if successful the second time.

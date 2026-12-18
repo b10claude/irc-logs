@@ -1,0 +1,86 @@
+08:07 <darosior> Upgrading to 12.2 from 11.0, it seems the compiler is now significantly slower?
+09:09 <darosior> My descriptors unit tests in Liana went from running in 5s to running in >4m
+09:37 <futurechimp> andytoshi I have tried putting an `after + 1` into the locktime (no joy). The forking idea is a good one, I'll have a crack at that
+10:18 <futurechimp> Aha. The match at the `_satisfy` step is `Witness::Impossible`.
+10:18 <futurechimp> Aha. The match at the `_satisfy` step is `Witness::Impossible`
+10:19 <futurechimp> The input in question is:
+10:19 <futurechimp> ```
+10:19 <futurechimp> Input { non_witness_utxo: None, witness_utxo: Some(TxOut { value: 1000 SAT, script_pubkey: Script(OP_0 OP_PUSHBYTES_32 71474071e942320344bbcf8dda02343fbf1b9f93735b067d7c489fe2df966934) }), partial_sigs: {PublicKey { compressed: true, inner:
+10:19 <futurechimp> PublicKey(f85b14f5e0819da95cf1aa6bfea7ab9e9cf83756ba3f23ffc7bd5aa6d32fc6e7e2144494e3906bcef95dc2796b6f7174b192ac4a85e95bcd51c59581a8f2b360) }: Signature { signature: 3044022022585027585d35be0f7924c12b681f80e0a6033f2e3fe1eaeb7bbc01dfa28d340220665aa2815a0857eb6e31d36610ed7bf6fc3c04069850f9cff2e5dab21bc3eb03, sighash_type: All }}, sighash_type: None,
+10:19 <futurechimp> redeem_script: None, witness_script: Some(Script(OP_PUSHBYTES_33 02e7c62fd3a65abdc7ff233fba5637f89c9eaba7fe6baaf15ca99d81e0f5145bf8 OP_CHECKSIGVERIFY OP_PUSHBYTES_3 e80114 OP_CLTV)), bip32_derivation: {PublicKey(f85b14f5e0819da95cf1aa6bfea7ab9e9cf83756ba3f23ffc7bd5aa6d32fc6e7e2144494e3906bcef95dc2796b6f7174b192ac4a85e95bcd51c59581a8f2b360):
+10:19 <futurechimp> (d5b22af2, )}, final_script_sig: None, final_script_witness: None, ripemd160_preimages: {}, sha256_preimages: {}, hash160_preimages: {}, hash256_preimages: {}, tap_key_sig: None, tap_script_sigs: {}, tap_scripts: {}, tap_key_origins: {}, tap_internal_key: None, tap_merkle_root: None, proprietary: {}, unknown: {} }```
+10:19 <futurechimp> ```
+10:19 <futurechimp> Input { non_witness_utxo: None, witness_utxo: Some(TxOut { value: 1000 SAT, script_pubkey: Script(OP_0 OP_PUSHBYTES_32 71474071e942320344bbcf8dda02343fbf1b9f93735b067d7c489fe2df966934) }), partial_sigs: {PublicKey { compressed: true, inner:
+10:19 <futurechimp> PublicKey(f85b14f5e0819da95cf1aa6bfea7ab9e9cf83756ba3f23ffc7bd5aa6d32fc6e7e2144494e3906bcef95dc2796b6f7174b192ac4a85e95bcd51c59581a8f2b360) }: Signature { signature: 3044022022585027585d35be0f7924c12b681f80e0a6033f2e3fe1eaeb7bbc01dfa28d340220665aa2815a0857eb6e31d36610ed7bf6fc3c04069850f9cff2e5dab21bc3eb03, sighash_type: All }}, sighash_type: None,
+10:19 <futurechimp> redeem_script: None, witness_script: Some(Script(OP_PUSHBYTES_33 02e7c62fd3a65abdc7ff233fba5637f89c9eaba7fe6baaf15ca99d81e0f5145bf8 OP_CHECKSIGVERIFY OP_PUSHBYTES_3 e80114 OP_CLTV)), bip32_derivation: {PublicKey(f85b14f5e0819da95cf1aa6bfea7ab9e9cf83756ba3f23ffc7bd5aa6d32fc6e7e2144494e3906bcef95dc2796b6f7174b192ac4a85e95bcd51c59581a8f2b360):
+10:19 <futurechimp> (d5b22af2, )}, final_script_sig: None, final_script_witness: None, ripemd160_preimages: {}, sha256_preimages: {}, hash160_preimages: {}, hash256_preimages: {}, tap_key_sig: None, tap_script_sigs: {}, tap_scripts: {}, tap_key_origins: {}, tap_internal_key: None, tap_merkle_root: None, proprietary: {}, unknown: {} }
+10:19 <futurechimp> ```
+10:20 <futurechimp> Whoops, a bit out of practice with IRC, sorry. I need to re-install xchat I think :)
+10:27 <futurechimp> So, `Witness::Impossible` has the docs string `No third party can produce a satisfaction without private key` , `Witness Impossible`
+11:21 <futurechimp> https://github.com/rust-bitcoin/rust-miniscript/blob/master/src/miniscript/satisfy.rs#L1271 is where the `Impossible` gets returned.
+11:50 <futurechimp> Tracing the problem through.
+11:50 <futurechimp> I am attempting to satisfy an expression which has a timelock. In miniscript's internals, this comes out as: `after(AbsLockTime(1311208 blocks))`
+11:50 <futurechimp> That gets evaluated inside the match at https://github.com/rust-bitcoin/rust-miniscript/blob/master/src/miniscript/satisfy.rs#L1271
+11:50 <futurechimp> ```
+11:50 <futurechimp> Terminal::After(t) => {
+11:51 <futurechimp>                 let (stack, absolute_timelock) = if stfr.check_after(t.into()) {
+11:51 <futurechimp>                     (Witness::empty(), Some(t))
+11:51 <futurechimp>                 } else if root_has_sig {
+11:51 <futurechimp>                     // If the root terminal has signature, the
+11:51 <futurechimp>                     // signature covers the nLockTime and nSequence
+11:51 <futurechimp>                     // values. The sender of the transaction should
+11:51 <futurechimp>                     // take care that it signs the value such that the
+11:51 <futurechimp>                     // timelock is not met
+11:51 <futurechimp>                     (Witness::Impossible, None)
+11:51 <futurechimp>                 } else {
+11:51 <futurechimp>                     (Witness::Unavailable, None)
+11:51 <futurechimp>                 };
+11:51 <futurechimp>                 Satisfaction { stack, has_sig: false, relative_timelock: None, absolute_timelock }
+11:51 <futurechimp> ```
+11:51 <futurechimp>     /// `true` if satisfactions cannot be created by any 3rd party
+11:51 <futurechimp>     /// who has not yet seen a satisfaction. (Hash preimages and
+11:51 <futurechimp>     /// signature checks are safe; timelocks are not.) Affects
+11:51 <futurechimp>     /// malleability.
+11:51 <futurechimp> ```
+11:55 <futurechimp> So the malleability is `safe` because the root of the transaction is signed and has a timelock (?) And this causes `Witness::Impossible` to be returned?
+11:56 <futurechimp> I have a feeling that I have signed something wrongly in some dumb way, but I am not too sure how.
+12:06 <futurechimp> Thinking about transaction malleability, and (if I'm right) the fact that OP_CLTV transactions are resistance against malleability problems wrt segwit (which this one is), my speculation is that `safe` is a way for miniscript to keep track of the fact that this particular transaction is `safe`, because it is (a) signed and (b) not a legacy
+12:06 <futurechimp> transaction.
+12:07 <futurechimp> What I don't understand is why my "safe" transaction is always then marked `Witness::Impossible`.
+12:17 <futurechimp> What is also strange is that it says "timelocks are not [safe]" in those comments. So why is my timelock marked "safe"?
+12:20 <futurechimp> The comment on `else if root_has_sig` seems to suggest (maybe?) that signing the root terminal is a bad idea?
+12:20 <futurechimp> "If the root terminal has signature, the signature covers the nLockTime and nSequence values. The sender of the transaction should take care that it signs the value such that the timelock is not met."
+12:21 <futurechimp> I think the root of my problem is that I don't understand what the second sentence means.
+12:26 <futurechimp> I'm signing using Miniscript's `psbt.sighash_msg()` and the `bitcoin 0.32` crate's `SighashCache`: https://gist.github.com/futurechimp/d799a2279ff87772e0bdf3ade6cd71af#file-main-rs-L131
+13:03 <andytoshi> futurechimp: can you print the descriptor (the output from policy.compile)
+13:03 <andytoshi> the rules for and(pk,after) should be really simple and you shouldn't need to think about "safe" branches or anything
+13:05 <andytoshi> in the first line that you posted `let (stack, absolute_timelock) = if stfr.check_after(t.into())` ... that if should come out to `true` 
+13:05 <andytoshi> and then the function will return `(Witness::empty(), Some(t))` and you don't need to think about this
+13:35 <futurechimp> I seem to have disconnected, hopefully that went through, but just in case: `compiled_vault_policy: and_v(v:pk(02e7c62fd3a65abdc7ff233fba5637f89c9eaba7fe6baaf15ca99d81e0f5145bf8),after(1311208))`
+13:36 <futurechimp> Good point about that `let (stack, absolute_timelock)`, let me see what's in `stfr.check_after(t.into())`
+13:39 <futurechimp> `t: 1311208`
+13:39 <futurechimp> `stfr.check_after(t.into()): false`
+13:40 <futurechimp> Ah yes I ran across this earlier, this seemed weird to me:
+13:40 <futurechimp> ```
+13:40 <futurechimp>     /// Assert whether an absolute locktime is satisfied
+13:40 <futurechimp>     fn check_after(&self, _: absolute::LockTime) -> bool {
+13:40 <futurechimp>         false
+13:40 <futurechimp>     }
+13:40 <futurechimp> ```
+13:41 <futurechimp> Is `check_after` really supposed to be hardcoded to `false`?
+13:42 <futurechimp> I'm at 12.0.0 tag in my rust-miniscript
+13:42 <futurechimp> the head of `master` is the same
+13:53 <futurechimp> It is the same (hardcoded to `false`) in 11.0.0, doesn't exist in 10.0.0 as there was no `plan` module in that version.
+13:58 <futurechimp> Actually the `check_after` in 10.0.0 is also hardcoded to `false`, but it is in satisfy.rs
+14:21 <futurechimp> whoops, that might just be the default trait implementation, which the editor takes me to
+14:22 * futurechimp goes into the penalty box and feels shame
+14:28 <futurechimp> The actual `check_after` in use fails here:
+14:28 <futurechimp> `if !self.psbt.unsigned_tx.input[self.index].enables_lock_time() { return false;}`
+14:29 <futurechimp> Where `pub fn enables_lock_time(&self) -> bool { self.sequence != Sequence::MAX }`
+14:29 <futurechimp> `
+22:40 <andytoshi> futurechimp: yes, any satisfiers that don't know about locktimes hardcode the checks to "false"
+22:40 <andytoshi> you are supposed to use one that's locktime-aware (as you are, in PSBT) if you want locktimes to work
+22:41 <andytoshi> futurechimp: oh, there you go. it looks like your transaction is disabling locktimes by setting the sequence number to 0xffffffff. see BIP 65 https://github.com/bitcoin/bips/blob/master/bip-0065.mediawiki
+22:42 <andytoshi> futurechimp: this is totally "your fault", but could you file an issue about this? we really should figure out how to return useful error information here
+22:42 <andytoshi> because there is no way in hell anyone can be expected to get from "could not satisfy" to "the sequence number was set to disable locktimes"
+22:43 <andytoshi> I think that in our satisfaction errors we should have some sort of hinting mechanism

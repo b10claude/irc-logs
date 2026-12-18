@@ -1,0 +1,64 @@
+16:54 <sipa> Hmm, a bit of a dilemma around that PR. It only does the (CS CSA ... CSA NUMEQUAL) construction, but that is suboptimal for n-of-n multisig, where a (CSV ... CSV CS) would be slightly better.
+16:56 <sipa> The latter can already be represented in miniscript, but not in a convenient way (it needs deeply nested and_v). What do people think about either supporting and_v with more than 2 argument, or even having a shorthand multi_v(k1,k2,...,kn) = and_v(v:pk(k1),v:pk(k2),...,pk(kn)) ?
+17:28 <andytoshi> sanket1729: maybe i'm being dumb but i don't understand the multi_a construction in your rust-miniscript PR
+17:28 <andytoshi> it looks ilke <pk> CHECKSIG <pk2> CHECKSIGADD ... <pkn> CHECKSIGADD <k> NUMEQUAL
+17:28 <andytoshi> why is the first checksig not a checksigadd?
+17:28 <sipa> That would be unspendable.
+17:29 <andytoshi> oh never mind i am an idiot
+17:29 <andytoshi> checksigadd expects there to be an accumulator value, which on the first key there is not
+17:30 <andytoshi> you could do 0 <pk1> CHECKSIGADD <pk2> CHECKSIGADD ..., and that would wokr
+17:30 <andytoshi> but be pointlessly wasteful
+17:31 <andytoshi> sipa: actually, worse than unspendable(?), i think it would be stealable
+17:31 <sipa> also, 1-of-n could be more efficiently written as <pk> CS <pk> CSA ... <pk> CSA 0NOTEQUAL.
+17:31 <sipa> Avoiding the <k> push.
+17:31 <andytoshi> oo neat
+17:32 <sipa> And n-of-n needs <pk> CSV <pk> CSV ... <pk> CSV <pk> CS, which is yet one opcode shorter.
+17:32 <andytoshi> so, it would be a bit of a chore to add this to miniscript as we already have a n: modifier which suffixes 0NOTEQUAL
+17:32 <andytoshi> and we'd need to distinguish that in the parer
+17:32 <sipa> Hmm.
+17:33 <andytoshi> the n-of-n construction i believe is already part of miniscirpt
+17:33 <sipa> The parser is the least of my concern; just the proliferation of fragments needed to encode all this is worrisome.
+17:33 <andytoshi> as and_v(and_v(...))
+17:33 <andytoshi> sipa: yeah, that's fair
+17:33 <andytoshi> tbh i don't think 1-of-n is going to be a very common case for n>2
+17:33 <andytoshi> and for n=2 i think our existing or constructions should be sufficient
+17:33 <andytoshi> even without csa
+17:34 <sipa> andytoshi: Yes, please scroll up, I just talked about the and_v nesting.
+17:34 <andytoshi> sipa: sorry, i think i got netsplit or something, i don't see anything from >12 hours ago
+17:34 <sipa> Hmm, a bit of a dilemma around that PR. It only does the (CS CSA ... CSA NUMEQUAL) construction, but that is suboptimal for n-of-n multisig, where a (CSV ... CSV CS) would be slightly better.
+17:34 <sipa> The latter can already be represented in miniscript, but not in a convenient way (it needs deeply nested and_v). What do people think about either supporting and_v with more than 2 argument, or even having a shorthand multi_v(k1,k2,...,kn) = and_v(v:pk(k1),v:pk(k2),...,pk(kn)) ?
+17:34 <darosior> andytoshi: there are the logs at gnusha
+17:35 <darosior> https://gnusha.org/miniscript/
+17:35 <andytoshi> thanks darosior 
+17:36 <andytoshi> sipa: concept ACK supporting n-ary and_v
+17:36 <andytoshi> and maybe and_b as well
+17:37 <andytoshi> and or_b
+17:37 <sipa> Making and_v n-ary would actually simplify the script parser, I think.
+17:37 <andytoshi> i think we've avoided doing this in the past because we wanted to make everything n-ary, but that's basically an open research problem, or because it'd complicate the compiler if some binary fragments were n-ary and others were only 2-ary
+17:38 <andytoshi> or something liek that
+17:38 <andytoshi> sipa: i think you're right
+17:38 <sipa> I thought the earlier discussion was about n-ary things in the policy language, not miniscript.
+17:38 <andytoshi> yes, but the situation in miniscript has bearing on that
+17:39 <andytoshi> because if the policy language had n-ary and and or, and these needed to be mapped to a tree of 2-ary miniscript fragments, that's a hard optimization problem
+17:39 <sipa> Is it? I think this is purely a notational thing.
+17:39 <andytoshi> i might be conflating multiple discussions, it's been a while
+17:39 <andytoshi> in any case -- if we wanted to support n-ary and_v, and_b, or_b, directly in miniscript, i am in favor of that
+17:40 <sipa> Supporting n-ary stuff in the policy language definitely complicates the compiler.
+17:40 <sipa> But I think making and_v etc n-ary is just syntactic sugar. The internal data structure for miniscript can remain exactly the same.
+17:41 <andytoshi> ah yep
+17:41 <sipa> Like e.g. the l: modifier is actually an or_i(0,X)
+17:41 <andytoshi> right
+17:41 <sipa> wrapper
+17:41 <andytoshi> although it may be, for efficiency reasons, that we would want to change the data structures to actually have a higher branching factor
+17:41 <andytoshi> (i guess that's totally independent of the syntax, we could even do that now)
+17:41 <sipa> Yeah, that's a reasonable implementation choice I think,  but not a necessity.
+17:43 <sipa> The C++ code is almost entirely recursion free now (only signing still is, and there is a PR open to change that), so I'm not too concerned about keeping things in nested form really.
+17:44 <andytoshi> very nice
+17:44 <andytoshi> i think rust-miniscript still has a lot of recursion, but that was something of a deliberate decision on our part, to save ourselves the effort while script lengths were bounded anyway
+17:44 <andytoshi> but i guess post-taproot we've gotta address that
+17:46 <sipa> https://github.com/sipa/miniscript/blob/master/bitcoin/script/miniscript.h#L352L432 may be useful
+17:47 <sipa> It's a generic "apply recursive algorithm over the tree, without explicit recursion" algorithm.
+17:48 <andytoshi> oo slick
+17:48 <andytoshi> yeah something like that would be awesome, our concern was that our non-recursive code would be much harder to maintain
+17:49 <andytoshi> but this would let it more-or-less keep its recursive form
+17:49 <sipa> Yeah, indeed, the refactor for ToString/ToScript to use this approach was pretty mechanical: https://github.com/sipa/miniscript/pull/83

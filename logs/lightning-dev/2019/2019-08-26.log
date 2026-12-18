@@ -1,0 +1,63 @@
+00:15:47 <rusty> Since we have a user who complained about their bandwidth usage (over 4G!) I am overhauling c-lightning's gossip.  One thing I'm considering is making gossip_queries support compulsory, but TBH I could just ignore nodes which don't have it.
+00:16:13 <rusty> (For those curious about my rough plans: https://github.com/ElementsProject/lightning/projects/3 )
+20:02:53 <niftynei> i spy a minisketch
+20:03:02 <niftynei> O.o
+20:48:52 <bitconner> sip, don't gulp 😂
+22:03:29 <roasbeef> i wonder how minisketch will translate though, in bitcoin land there's a more regular access pattern due to ongoing transaction broadcast, so you can use that to make a sort of estimate of the diff size, while in lightning ideally long term we just stop optimistically propagating these fee updates and they're more rare, at steady state also things can be more bursty (say a big node does all their updates), etc 
+22:04:35 <roasbeef> i think just moving to inv in the short term will give us a lot, then at that point, we'd need to see emperically empirically how much savings we get, and if that's worth the additional protocol complexity (it adds a good bit more round trips, wehich may be less attractive on mobile, and afaik minisketch as design more with full nodes in mind which are always active so have a good way to estimatte teh size diff) 
+22:12:01 <gleb> Have you seen my comment on Rusty’s GitHub issue?
+22:17:36 <roasbeef> gleb: yeh 
+22:18:09 <roasbeef> it'll also become the most complex part of the protocol in a sense as well if we went all the day w/ it fwiw, when we can have fairly large gains by just moving to invs 
+22:18:18 <roasbeef> it's also a very diff data model, there's two things we want to sync: new channels and updates 
+22:18:33 <roasbeef> new channels are a linear series in time, as you can ask for channels in a particualr block range 
+22:18:55 <roasbeef> while updates can be generated more or less for free as is now, compared to bitcoin where you need to attach a relay fee and there's only a certain allotment for "penny" transactions, etc 
+22:32:48 <gleb> Regarding round-trips, I think based on the deployment minisketch might either be same round-trips as INVs, or +1 extra round-trip.
+22:36:22 <roasbeef> gotcha 
+22:36:51 <roasbeef> but yeh the domain is also diff, as having better tx propagation in bitcoin means blocks can propagate more quickly via compact blcoks or w/e, and may also aide with miner profitability 
+22:37:10 <roasbeef> while in LN, if you don't have a channel update, it isn't critical, as you can try that path then receive the authenticated update back in a failure message 
+22:37:30 <roasbeef> so there're only first order benefits in terms of bandwidth savings (maybe, depending on one's role) 
+22:38:07 <roasbeef> in bitcoin, it also isn't the case that light clients come up and want to sync the mempopol (ignoring BIP 37 for a second), while "light" LN clients _may_ want the past updates in order to reduce payment latency due to out of date updates 
+22:38:40 <roasbeef> a useful piece of data (which I think pierre has somewhat), would be how many of these channel updates are actually "useless", meaning they just update the timestamp and nothing more 
+22:40:10 <gleb> Carla was collecting some data like that over summer, but we were also busy with other things so it's not finished now.
+22:40:22 <gleb> And it's not clear how it would change with Lightning.
+22:40:56 <roasbeef> yeh, i think many have diff views on this, but imo all channel updates are basically useful and superflous 
+22:41:13 <roasbeef> as a routing node, you don't really need them, as you're just forwarding payments, and can use node/chan ann information to make decisions as to where to open channels 
+22:41:28 <roasbeef> clients need them, but it isn't critical, as they can obtain them on demand 
+22:42:02 <roasbeef> also of the 35k or so channels, the avg clients likely uses less than a hundred of them ona daily basis, just due to how most of the popular services are interconected and also lack of proper channel management (atm) 
+22:42:18 <gleb> Comparing to INVs, the most bandwidth savings you can *theoretically* get is (connectivity - 1) / connectivity (theory people would argue a bit but that's close enough). In Bitcoin with 8 conns it's 87.5% savings on average across the network. Minisketch allows to achieve that bound, and Erlay does something like 80% due to little overhead. 
+22:42:21 <roasbeef> we could remove channel update ruomouring as is today, and things wouldn't be afected that much 
+22:42:47 <roasbeef> yeh that's the other thing, connections on bitcoin are a bit more structured, givnen the addrmgr heuristics and the default settings (8 conns, 125 conns, etc) 
+22:43:02 <roasbeef> while larger routing nodes in LN have upwards of 1k connections (inbound+outbound) at a given moment 
+22:43:08 <gleb> The question is (a) whether that is a big deal in a grand scheme of things — do you actually spend bandwidth there and (b) how to deploy it so that you can get that optimal bandwidth gain, is it even possible to get close
+22:43:18 <roasbeef> as these connections are critical to operation, compred to the more ephemeral connections in bitcoin (just gimmie the blocks, etc) 
+22:44:17 <roasbeef> gleb: if the bandwidth is a big deal in the grand scheme? 
+22:44:45 <gleb> Well, in Bitcoin announcing transactions is 10GB/month, while total bandwidth a node consumes is 20GB/month
+22:45:18 <gleb> So it's noticeable. But in lightning if, as you say, there will be no channel updates — perhaps it's not worth adding the complexity
+22:46:52 <gleb> There is no point in optimizing 40MB/month, that's what i'm saying. And I don't have a sense in which direction the lightning network is moving.
+22:50:35 <gleb> Regarding different domains: latency is not minisketches' business, it is a high-level protocol thing (Erlay). Having no requirements for latency might help to make difference estimation better, so that's cool, but nothing would change fundamentally, it's really just a formula.
+22:51:17 <roasbeef> oh yeh by latency I mean that if the client doesn't have all the state that it needs, then it obtains it fater a failed payment, so the tradeoff there is a bit more latency from teh client's PoV 
+22:51:36 <roasbeef> which imo is ok, as many times ppl open their LN app or w/e, they may just be checking on the state of their wallet or chanenls, and not actually send a payment
+22:51:49 <roasbeef> so it isn't worth it to attempt to sync all that state on demand, as it's likely just a waste 
+23:01:12 <gleb> What's a regular mode of operation you're thinking? A mobile wallet (represents a node) comes online, and tells its' 4 lightning peer nodes that it needs updates from block X? 
+23:01:56 <roasbeef> so first there's a new bootstrapping node: it comes online, connects to peers, then asks (in order of block height) for channels, it can control how far back this range goes, this is to get enoguh information to either be able to route (client) or to be able to make deicisons about where to open channels (routing node) 
+23:02:28 <roasbeef> then for a mobile client: it comes online every now n then, and can either say "give me all the updates in the past N seconds" (the way it is right now), and then also say "give me all the new channels beyond block XXX" 
+23:03:02 <roasbeef> a routing node that restarts may also want to hear of all the updates since it was down (or not, imo they don't need to) 
+23:03:25 <roasbeef> "updates" here are routing policies on channels that may impact path finding (new features, fees, lock time, etc) 
+23:03:37 <roasbeef> but as a client, if I try w/ your old fees, and you have a new fee, then I 
+23:03:40 <roasbeef> i
+23:03:41 <roasbeef> ll
+23:03:47 <roasbeef> get back the new on in the error packet 
+23:03:50 <gleb> Does a mobile client have p2p functionality? Are there expectations for relaying updates to other peers? Or it's just a crypto library connected to a real node.
+23:04:09 <roasbeef> yeh it has all the p2p functionality, it isn't required to relay updates to other peers 
+23:04:20 <roasbeef> it'll send out information of _new_ channels, but not _updates_, since it isn't really routing 
+23:04:41 <roasbeef> the chanenls are static data, they'll be there until the channel is closed or forgotten, while the updates are more real-time data 
+23:04:49 <roasbeef> also the first time it hears about a channel, it gets that update 
+23:05:26 <roasbeef> many impls will also send out "hear beat updates", so say like every 2 weeks or so, just to remind impls that the channel is still active, as soem will prune after a period of inactivity 
+23:06:07 <roasbeef> one thing which we don't care about too much atm, but will in the near future are also node updates, which (atm) give connection/addr info and also what features they support whihc may affect routing (like say new channel types or HTLC types)
+23:06:24 <roasbeef> however some of this feature signalling info may be compied over into channel anns and updates themselves as well
+23:07:09 <roasbeef> on a higher level, it isn't yet clear how _often_ these updates shoudl happen (do you really need to ajdust your fees multiple times an hour? or can you update, then when ppl don't have the latest, just send it to them)
+23:07:27 <roasbeef> in that eaxmple, also notice that I can save the network more bandwidth as a whole, by jsut sending the updates to those that need them 
+23:08:01 <gleb> I probably should go to the Lightning conf of some sort sometime to brainstorm this, although I'm not sure you're at the point where you actually wanna invest time here guys. 
+23:08:38 <roasbeef> you should come to the conf either way, it's gonna be dope :) 
+23:13:45 <gleb> I'll see! Also if you have similar research problems on mind, let me know, there will be MIT thing in october to discuss blockchain research and help academics find topics 
+23:13:58 <roasbeef> cool, def

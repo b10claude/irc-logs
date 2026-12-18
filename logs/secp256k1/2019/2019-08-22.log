@@ -1,0 +1,82 @@
+01:22 <elichai2> Opened a draft PR with current numbers in case anyone want to give early feedback, tomorrow i'll pass in the pubkeys and see what will be the performance in that case.
+02:04 <roconnor> Great work.  I'm personally not too worried about the added complexity.  Even with my previously optimistic outlook, we would probably still want the orginal code path for n-of-n, and if so I don't see the big deal if the threshold to change algorithms lies below k=n-1.  OTOH I don't get to decide this sort of thing either. :)
+02:06 <roconnor> I was under the impression that key recovery was almost as fast as signature verification, but that seems to only be the case when you have the bits telling you which specific key to recover.  It does seem like the cost of key recovery is closer to 1.5*k work in terms of signature verification units of work.
+02:59 <elichai2> Yeah, without the recid you can't batch ecmult so it's a significant increase, although batching inverses can be a good countermeasure (batching the r inverse gave extra 10us for none gmp)
+03:01 <elichai2> And thanks :)
+13:27 <elichai2> So it looks like without gmp mod inverse of 0 pass correctly and with gmp it aborts.
+13:40 <elichai2> The `VERIFY_CHECK(gn == 1);`is what makes it abort. i'm not sure if this is an ok behavior (I don't think so because it diverges gmp/non-gmp) and if not should this verify check be changed or should I just add an if that if it's zero just set the result to zero and return
+13:41 <elichai2> (clarification, this is only a problem in the variable time inverses, as they're the only ones that use gmp, the non variable and without gmp are inversing 0 to 0 just fine)
+13:47 <elichai2> FYI, AFAICT this is not a real problem because all high level api does a `if (secp256k1_scalar_is_zero(sigr) || secp256k1_scalar_is_zero(sigs)) { return 0; }` check so it doesn't try to inverse a 0. this is only a problem for `secp256k1_fe_inv_all_var` and my `secp256k1_scalar_inv_all_var` because in a list it's a bit harder to check for zeros and move them. easier to check after the inverse, when you actually are
+13:47 <elichai2> using them (but in practice these function currently aren't used outside of tests)
+15:41 <elichai2> thoughts? should I PR to add this check to the `secp256k1_*_inv_all_var` functions?
+15:41 <elichai2> *(not all, the regular `inv_var`)
+15:43 <sipa> elichai2: aborting when called in an incorrect way does not need to be consistent
+15:44 <sipa> it's just an assertion
+15:44 <elichai2> is it incorrect to inverse a zero? hmm
+15:44 <sipa> yes
+15:44 <sipa> it's not defined
+15:45 <sipa> if that's not clear from the code you can document it instead
+15:49 <elichai2> you're right it's mathmatically wrong. my mistake. for some reason I remembered that 0^-1 mod p = 0 mod p. but I was wrong. i'll need to sort out the zero r's before i'm inverting anything
+15:49 <elichai2> (that's too bad, it makes the code less elegant but can't change math lol)
+15:50 <sipa> r cannot be 0 in a valid signature
+15:51 <sipa> and z cannot be 0 in a non-infinity gej
+15:52 <elichai2> yeah z==0 is even worse(devision by zero). the thing if a signature'
+15:53 <elichai2> *signature's r is zero I want to skip that verification but do the rest, which makes it hard to track the right index if I'm using `secp256k1_scalar_inv_all_var` to inverse the r's (because then i need to keep a list of the non-zero r's and a list of which signatures does these r's *actually represent*)
+15:55 <sipa> you can just immediately return failure in that case
+15:55 <sipa> as there can be no points for that sig
+15:56 <elichai2> yes but only for that signature
+15:56 <elichai2> I still need to check the rest
+15:56 <elichai2> but if I batch the r inversions I'll now have list of r's whos indexs don't match the indexs of the signatures
+15:58 <sipa> if not all signatures have at least one point, the CMS is definitely invalid
+15:59 <real_or_random> let me remind everybody that we're not sure about patents ^^
+16:00 <elichai2> real_or_random: patents of what?
+16:01 <real_or_random> there is at least one patent that claims pubkey recovery for ECDSA
+16:03 <elichai2> sipa: really? because it just checks how many are valid it doesn't care what's the reason it's not valid: https://github.com/bitcoin/bitcoin/blob/master/src/script/interpreter.cpp#L1016 (But I might be misunderstanding the code here, the interperter.cpp code isn't too fun and explanatory)
+16:03 <elichai2> real_or_random: really? lol, it's in the SEC
+16:03 <sipa> elichai2: CMS gets k sigs and n pubkeys
+16:03 <elichai2> damn it "The reader’s attention is called to the possibility that compliance with this document may require use of an invention covered by patent rights."
+16:03 <sipa> to implement k-of-n
+16:04 <elichai2> sipa: so even if one fails that's it. gotcha
+16:04 <sipa> elichai2: if one of those k is invalid, the k of n can never be reached
+16:05 <andytoshi> sipa: yes, iirc certicom has a patent on recovery
+16:05 <elichai2> so why doesn't it fail on the first falsy `fOk`?
+16:05 <andytoshi> "maybe"
+16:06 <andytoshi> my opinion was that if they ever bothered trying to ligigate about it, they'd go after ethereum first because they use it -everywhere- in critical places
+16:06 <sipa> elichai2: ask satoshi
+16:06 <andytoshi> whereas if they complained at us we'd shrug, disable signmessage and this optimization, and go on with our lives
+16:06 <elichai2> sipa: :)
+16:06 <andytoshi> but gmax felt this was reckless
+16:06 <andytoshi> and e.g. complained at me for enabling the recovery module in rust-secp by default
+16:07 <sipa> elichai2: it would be much cleaner if the secp code worked correctly with sigs that have no valid pubkeys, but if that's hard, don't sweat it
+16:08 <sipa> please don't discuss legal stuff in here
+18:29 <real_or_random> gleb: where do you get this?
+18:29 <gleb> yeah so i'm running unit tests on a freshly built bitcoin node
+18:29 <gleb> And they all horribly fail
+18:30 <gleb> test_bitcoin: key.cpp:344: void ECC_Start(): Assertion `secp256k1_context_sign == nullptr' failed.
+18:31 <gleb> by freshly built I mean "make -j4" and all that
+18:32 <sipa> that means you're calling ECC_Start 2 times in a row without a Stoo in between
+18:32 <real_or_random> right
+18:32 <real_or_random> which revision are you building?
+18:32 <gleb> Okay let me compile master to see for sure
+18:53 <elichai2> you're on 0.18 according to the lines in key.cpp
+18:56 <kanzure> "standards for efficient cryptography" you threw me for a loop
+19:02 <gleb> real_or_random: okay seems to be the issue with my new code, although I have no idea why and btw worked fine on macos :)
+19:15 <gleb> turned out to be totally my issue and nothing to do with operating system too.
+19:44 <real_or_random> gleb https://github.com/bitcoin/bitcoin/issues/16288
+19:45 <gleb> Might be relevant, thanks, although my issue is on all systems actually.
+19:47 <real_or_random> kk
+20:08 <gleb> Okay so the library I integrated had assert(false). I haven't noticed that log, but instead I noticed hundreds of ECC_Start bad logs :) Hope this knowledge will save somebody half an hour in future.
+20:21 <elichai2> gleb: what library is that?
+20:22 <gleb> My interpretation of pieter's python code for ip->asn mapping.
+20:25 <real_or_random> and how do you get these errors then? because assert(false) aborts the test case and then the next one is started?
+20:30 <gleb> Dunno, this code was used in 2 test cases really, but it seems like all the * following* test cases also produced the error.
+20:35 <real_or_random> right, that's what I meant
+20:36 <real_or_random> so the one test case was aborted without calling ECC_Stop()... and then every following test case asserts
+20:36 <real_or_random> I guess there could be a better error message
+20:54 <waxwing> i saw someone bring this up on the coincurve repo but i now realise it also interests me: what's the reason for using 01/02 here? https://github.com/bitcoin-core/secp256k1/blob/master/src/modules/ecdh/main_impl.h#L14
+20:55 <waxwing> iiuc you can pass custom hash functions anyway but still want to know
+20:56 <sipa> waxwing: it's using 02/03
+20:56 <sipa> encoding like compressed public keys usually are
+20:59 <waxwing> oh duh
+20:59 <real_or_random> (which doesn't save a lot in the end due the 64 bit block size of SHA256 ^^)
+21:01 <waxwing> thanks :)

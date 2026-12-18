@@ -1,0 +1,74 @@
+00:38 <sipa> darosior: that's perfectly possible
+00:39 <sipa> just think of the max input stack computation and the max exec stack computation as completely independent
+00:40 <sipa> the fact that both are in one struct does not mean that they originate from the same branch
+01:19 <sipa> darosior: the fact tbat or_i(X,Y) has netdiff 5 and exec 5 simply means that this fragment has *some* (set of) branches through it with netdiff 5, and *some* branches through it with exec 5; but those two are not necessarily the same branches
+01:20 <sipa> but we don't care about identifying actual branches with those properties - we just care about the highest possible netdiff (to compute initial stack size) for P2WSH, and the highest possible exec (to compute max stack size during execution) for p2tr
+01:20 <sipa> for the overall script
+10:27 <darosior> Yes but the exec depends on the netdiff
+10:28 <darosior> You can't think of both as being completely independent
+12:06 <sipa> darosior: yes, but exec depends on the value netdiff takes on at various points during execution
+12:07 <sipa> it doesn't only depend on the final one
+12:15 <sipa> darosior: let's try something else; given the + and | operator on SatInfo as they are defined, do you agree ((a | b) + c) is the same as ((a + c) | (b + c))
+12:15 <darosior> sipa: sure
+12:21 <sipa> so the final output is really ((op_a1 + op_a2 + ... op_an) | (op_b1 + op_b2 + ... + op_bn) | ...), where the op_a* and op_b* are all different execution traces through the overall script
+12:21 <sipa> with the individual op_* being the corresponding SI_ constants (except for thresh, where it's implemented by hand, but still equivalent)
+12:24 <sipa> makes sense?
+12:25 <darosior> Yes
+12:27 <sipa> ok, it's also true that (a + b + c) = ((a + b) + c) = (a + (b + c))
+12:27 <sipa> so this addition operator for SatInfos is associative
+12:28 <darosior> Yes
+12:28 <sipa> it's not true that a + b = b + a, though
+12:29 <sipa> e.g. "<1> DROP" and "DROP <1>" have the same netdiff, but different exec (1 vs 0, respectively)
+12:29 <darosior> Sorry, just give me a minute to think about it
+12:30 <darosior> About the associativeness too
+12:32 <sipa> so a way to see it is that (a + b + c) has a netdiff that's the sum of all 3 netdiffs, and exec is the maximum of the netdiffs of (nothing), of (c), of (b+c), and of (a+b+c)
+12:33 <sipa> and that holds regardless of whether you compute it as (a+b)+c or as a+(b+c)
+12:34 <darosior> Yes, ok
+12:34 <darosior> I'm good
+12:34 <sipa> ok!
+12:35 <darosior> I mean for the associativeness
+12:36 <sipa> so with that, our final output is an | of all execution traces through the script, and each trace computes (a) the overall netdiff for that trace through the script, and (b) the exec, which is the highest value that the netdiff reached through the script
+12:37 <sipa> and | between all those gives us (a) thr highest possible netdiff any trace through the script may have and (b) the highest possible netdiff any trace through the script may have reached (but not necessary the same trace as the one (a) originated from)
+12:37 <darosior> That makes a lot of sense.
+12:38 <darosior> Ok, i'll reflect on why my intuition was wrong. Thank you for taking the time to explain it to me step by step in another way
+12:40 <sipa> i struggled with this too, while i was writing it i was thinking "wait, this can't be always be correct"
+12:40 <sipa> but i think i've convinced myself now
+14:01 <sipa> darosior: i'm writing up a longer comment trying to explain this that can be pasted in the code
+14:02 <darosior> Sounds good
+15:16 <darosior> sipa: have you had the chance to go through the rest of the PR yet?
+15:17 <sipa> darosior: yeah, though i want to do the later ones in more detail still
+15:17 <darosior> Ok
+16:04 <sipa> darosior: see last commit of https://github.com/sipa/bitcoin/commits/tapminiscript
+16:14 <sipa> darosior: for GetStackSize and GetExecStackSize, we perhaps should only add 1 for B, K, or W expressions (but not for V expressions)
+16:15 <darosior> Right
+16:15 <darosior> I'll do this
+16:16 <sipa> i think without that, there is a tiny possibility of incorrectly rejecting a valid miniscript which has a V subexpression that just reaches the stack limit
+16:25 <darosior> How so? We only ever call `GetStackSize` on top-level which can't be V
+16:26 <sipa> Ah, indeed.
+16:26 <sipa> It's also called in FindInsaneSub, but that's only invoked if the toplevel is already insane
+16:27 <sipa> The compiler code (if we ever rebase it...) may also be invoking such checks at the individual expression level, to weed out excessive constructions early.
+16:28 <darosior> Ok. I'm less familiar with the compiler
+16:41 <darosior> Why do you call operator| the union while it actually chooses between one the two sets of execution, while i would have expected union would "merge" them so to speak
+16:41 <sipa> the union of two sets is just the set with all elements of both
+16:41 <sipa> it's not choosing between one or the other - it's computing statistics over a new bigger set
+16:42 <darosior> Ok
+16:42 <sipa> this distinction is especially relevant, because the netdiff and exec value don't necessarily originate from the same element of the set
+17:41 <darosior> Alright, pushed the latest cleanups. I'll soon be afk but will be back in a few hours, i'll address comments then if there is any.
+17:42 <sipa> i'll do more review while you're afk
+17:59 <darosior> Awesome, thanks
+19:59 <sipa> darosior, achow101: i haven't followed taproot/psbt, is there any interaction (needed) between the newly added SignatureData::tap_pubkeys
+19:59 <sipa> and PSBT fields
+20:00 <achow101> I don't think so, and I think it's tested
+20:01 <sipa> i'm not sure it can be tested fully, as the bitcoin core signer clearly wouldn't need such fields (it only signs when it has full descriptors for the outputs being spent)
+20:02 <sipa> but say an or_i(pkh(A), pk(B)) descriptor, with an updater that has access to pubkeys A and B, and a signer that only has privkey B
+20:02 <achow101> it looks like the pr has FillSignatureData put the keys into tap_pubkeys anyways
+20:04 <sipa> a non-bitcoin core signer, i mean
+20:05 <achow101> it should all work so long as the updater puts the keys into the tap_bip32_paths field
+20:06 <achow101> which it figures out by dummy signing
+20:07 <achow101> actually, i'm not totally convinced that tap_pubkeys is necessary
+20:11 <sipa> right, of course - it's the dummy signing that fills the psbt structures
+20:13 <sipa> achow101: i think it may work to put the corresponding even CPubKey into misc_pubkeys, as long as they're hashed in xonly form, but that's pretty ugly
+20:20 <achow101> oh right, pkh
+20:21 <achow101> i see that a test does fail if it is removed. and it needs to exist so that we can lookup the xonly pubkey given its hash
+20:22 <achow101> anyways, I think the only interaction that's necessary is what's been implemented
+20:41 <sipa> sounds good

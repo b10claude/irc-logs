@@ -1,0 +1,48 @@
+03:45 <jl2012> sipa: if either the size of R or S is > 32 bytes, the signature is transformed to R=0 and S=0 in ecdsa_signature_parse_der_lax?
+04:09 <gmaxwell> jl2012: that is a special value which is guarenteed to be rejected. (I believe the parse also returns an error)
+04:10 <jl2012> if R or S are 32 bytes but fail secp256k1_scalar_check_overflow, they are also transformed to 0 before passing to secp256k1_ecdsa_signature_normalize
+04:11 <jl2012> gmaxwell: I made some tests here: https://github.com/bitcoin/bitcoin/pull/8533/commits/4ed48ef0228abc5e3fd238f49c3321332565261f
+04:12 <jl2012> the S value in the last test is 1 above the secp256k1 order
+04:14 <jl2012> it is not considered as a HIGH_S. The signature is just "wrong", not invalid, so it pass the CHECKSIG NOT script
+04:28 <gmaxwell> You mean that it is one higher than the field rather than one higher than the group order?
+04:29 <jl2012> S = 0x00fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141 in the last test
+04:30 <jl2012> if S=fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364140, the test returns HIGH_S error (the second last test)
+04:30 <jl2012> if S = 0x00fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141, the test returns OK
+04:33 <jl2012> With my limited understanding of the code, I think the process for my last test is: 1. secp256k1_scalar_check_overflow finds S is above the upper limit; 2. ecdsa_signature_parse_der_lax transforms R and S to 0, and returns 1; 3. secp256k1_scalar_is_high (therefore secp256k1_ecdsa_signature_normalize) returns 0 because S is 0; 4. secp256k1_ecdsa_verify
+04:33 <jl2012> returns 0 because the signature is wrong
+07:40 <jl2012> tests in #8533 are updated. If R is out-of-range, the LOW_S check should be bypassed
+09:36 <sipa> ok
+09:37 <sipa> we could just have a CPubKey::CheckLowS function that returns false in case of overflow
+09:39 <sipa> but i feel pretty unconfortable doing that at the last minute
+09:40 <jl2012> could we skip LOW_S and just do NULLDUMMY?
+09:40 <jl2012> LOW_S is less harmful than NULLDUMMY
+15:12 <andytoshi> ryan-c: so i think secp256k1_pubkey_combine will do what you want more efficiently
+15:13 <andytoshi> sipa: is that slated for removal or anything?
+15:13 <ryan-c> I was interested in doubling entirely because I was under the impression that it's faster than adding.
+15:14 <andytoshi> ah, i wonder if pubkey_combine is efficient about that.. lemme check
+15:14 <andytoshi> i'm no, it's constant-time
+15:14 <ryan-c> I maintain my own hacked up fork of secp256k1 already and use bits that are definitely not in the public API already anyway, so...
+15:15 <andytoshi> but also, it has to do a modular inversion after the double, i suspect that directly doubling on affine coordinates would be faster
+15:16 <andytoshi> ryan-c: in that case, if you don't care about constant-timeness then use `secp256k1_gej_double_var` in the internal API
+15:16 <ryan-c> I do not care about constant time.
+15:16 <andytoshi> and if you're doing something that seems generally useful, it might be worth the effort to put it into the src/modules directory and give it a config flag and a public API
+15:16 <ryan-c> (and i am aware of the security impact of not caring)
+15:23 <ryan-c> andytoshi: I've got some code that speeds up secp256k1_ecmult_gen by a factor of about 2.5x via a memory tradeoff, but I'd be somewhat surprised if there was desire to integrate that.
+15:24 <sipa> how large is the memory tradeoff? :)
+15:25 <sipa> andytoshi: i wish we could get rid of secp256k1_pubkey_combine after switching to the new delinearizing schnorr code
+15:26 <andytoshi> sipa: we have a use for it doing post-generation sanity checks on BIP32 addresses -- you sign with the tweak and use the difference of the child and parent keys as pubkey, and this gives some assurance that neither bitflipped on you
+15:27 <ryan-c> sipa: The 2.5x is with 16GB, but the code allows one to use an arbitrary amount of memory.
+15:28 <sipa> ryan-c: ha, 16 GB...
+15:30 <ryan-c> I built a 64GB table, but not really worth the diminishing returns at that point.
+15:31 <ryan-c> there are good speedups even with smaller table.
+15:31 <ryan-c> but i don't really think this is "generally useful"
+15:33 <ryan-c> as far as the doubling, I'm fooling around with some vanitygen type stuff
+15:34 <ryan-c> i'll see how secp256k1_gej_double_var does
+15:36 <ryan-c> is there also a function to double the scalar, or do i just need to do that the slow/obvious way?
+15:42 <andytoshi> ryan-c: there is a scalar_mul_int function (or something like that)
+15:43 <ryan-c> ah, perfect
+15:43 <sipa> scalar_add with itself may be faster
+15:43 <andytoshi> oops, sorry, maybe i'm thinking of fe_mul_int
+15:44 <andytoshi> yeah, sorry, scalars have set_int but not mul_int
+16:16 <ryan-c> sipa: noted, but less concerned about scalar stuff since it would only very rarely be called
+16:22 <ryan-c> if someone actually wants any of the terrible hacked up shit i've done to libsecp256k1, do let me know.

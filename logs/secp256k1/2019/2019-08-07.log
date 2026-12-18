@@ -1,0 +1,76 @@
+18:09 <elichai2> In the `secp256k1_context_preallocated_create` function docs it says ` The caller must provide a pointer to a rewritable contiguous block of memory of size at least secp256k1_context_preallocated_size(flags) bytes, suitably aligned to hold an object of any type.` what does `aligned to hold an object of any type` mean? what exactly should the pointer be aligned to?
+18:11 <sipa> sufficiently aligned for anything :)
+18:12 <elichai2> lol, is this pointer size? size_t size? something different :)
+18:12 <sipa> _all_ types
+18:14 <andytoshi> elichai2: neither rust nor C provide any way to get the alignment you need
+18:15 <andytoshi> although the return values from libc malloc() will be appropriately aligned
+18:15 <sipa> since C11 there is the alignof operator
+18:15 <andytoshi> libsecp hardcodes the value 16 which is likely to work on all platforms in use today
+18:15 <andytoshi> can you write alignof(anything) though?
+18:16 <sipa> ah, no
+18:17 <elichai2> really? malloc returns pointers that are aligned for all types? hu
+18:17 <sipa> yes
+18:17 <andytoshi> yes, because it has to be able to allocate anything :P
+18:18 <sipa> i think we could (for now) provide better guarantees though; e.g. we never store anything but char/pointers and ints up to 64 bits in the preallocated area
+18:18 <sipa> and alignment is never more than the size of the data itself, so i think that on <=64-bit platforms, you never need an alignment above 8 bytes
+18:18 <andytoshi> in rust, this would guarantee that the alignment of the whole struct was the max of those things' alignment
+18:18 <andytoshi> is that true in C?
+18:19 <andytoshi> at most the max*
+18:19 <sipa> yes
+18:19 <sipa> alignments are always powers of 2
+18:19 <sipa> so the larger of any two alignments is always valid for both
+18:20 <sipa> oh!
+18:20 <sipa> C11 has max_align_t
+18:20 <sipa> which is the largest-alignment fundamental data type
+18:21 <roconnor> andytoshi: you can write alignof(max_align_t) as "max_align_t is a type whose alignment requirement is at least as strict (as large) as that of every scalar type. "
+18:21 <sipa> roconnor: in C11.
+18:21 <roconnor> oops too slow.
+18:21 <sipa> libsecp256k1 is C89 :)
+18:22 <andytoshi> fwiw elichai2 cares about this for the purpose of the rust bindings
+18:22 <roconnor> Maybe the one calling libsecp256k1 is using C11? :D
+18:22 <andytoshi> so if we can find a way to do it in rust that'll suffice
+18:23 <elichai2> we could even be conservative and use alignment 16 as max alignment, afaik in rust there's no max alignment: https://play.rust-lang.org/?gist=43f8b0c0726a646f171186e605ef2ec8
+18:24 <andytoshi> lol
+18:24 <andytoshi> but yeah, that's also my understanding, even for builtin types .. in particular the rust docs won't commit to any alignment for fat pointers or unsized types (neither of which C has)
+18:24 <andytoshi> https://doc.rust-lang.org/reference/type-layout.html is mum
+18:28 <elichai2> andytoshi: the nice thing is that whatever alignment we chose we could easily type safely enforce it: https://play.rust-lang.org/?gist=615a6726e5c6d55ddcb674387a816ae6
+18:29 <andytoshi> so, i don't believe that either of your asserts are guaranteed to pass
+18:29 <andytoshi> but we could certainly take a `*mut [A]` rather than `*mut [u8]`
+18:30 <andytoshi> actually, https://doc.rust-lang.org/reference/type-layout.html does claim that alignment of n means "the address will be a multiple of n", though it doesn't say what that actually means
+18:31 <andytoshi> and ISTR in C the win32 API would do stuff like using the low bits of pointers to store flag data
+18:31 <roconnor> Is there any way to test alignment of a pointer in C?  AFAIK the best you can do is trust that malloc has given you a well alligned pointer can manually count the offset from there.
+18:32 <andytoshi> it may be that this was just technically UB, and ms could do that because they controlled the compiler chain
+18:32 <sipa> andytoshi: ocaml stores integers and pointers in the same internal datatype, with integers encoded as (2*X + 1)
+18:33 <sipa> so that their garbage collector can recognize pointers
+18:33 <elichai2> why wouldn't those asserts always pass? a pointer to a array/slice of type A should be aligned as A is, I think
+18:33 <elichai2> `The alignment of &[T] is the word size.`
+18:33 <andytoshi> elichai2: because arithmetic on pointers is meaningless and i don't understand why a cast to usize should translate pointer guarantees into arithmetic guarantees
+18:34 <andytoshi> unless someone can give me C&V describing the semantics of a pointer cast to usize
+18:34 <andytoshi> iirc the only guarantee is that you can cast back and you'll get the same pointer
+18:34 <sipa> C&V?
+18:34 <andytoshi> heh, sorry. chapter and verse
+18:34 <andytoshi> that's what poeple would say on comp.lang.c
+18:34 <sipa> ah
+18:34 <elichai2> andytoshi: that's why I also added the second assert https://doc.rust-lang.org/std/primitive.pointer.html#method.align_offset
+18:34 <andytoshi> when asking for a C standard reference
+18:35 <andytoshi> if one assert fails a second assert won't help you :P
+18:36 <elichai2> lol, it was just an example, I think the first place I saw people casting pointers to usize to check alignment is in: https://github.com/rust-lang/hashbrown/blob/master/src/raw/sse2.r
+18:36 <elichai2> *.rs
+18:37 <andytoshi> ok, but those are debug_asserts, where i think it's reasonable to get false negatives in theory
+18:37 <andytoshi> or on esoteric arches
+18:39 <elichai2> yeah, I'm not trying to prove that it's correct. on rust 1.36^ we have the `align_offset` for us i'll try to see if there's any defined good way to do assertions. until then we first need to even define what alignment do we plan to enforce heh
+18:43 <andytoshi> let's just use 16 like upstream does
+18:43 <andytoshi> i commented on https://github.com/rust-bitcoin/rust-secp256k1/issues/138 to this effect
+19:55 <real_or_random> yeah, you can't check if a pointer is aligned in C
+19:55 <real_or_random> which is somewhat stupid because alignment is required anywhere ^^
+19:57 <sipa> is having an unaligned pointer not UB in the first place?
+19:57 <real_or_random> no, just deferencing it is UB
+20:08 <real_or_random> (we could also let rust compile the C code in C11 mode. but yes, using 16 is more reasonable...)
+20:10 <andytoshi> rust doesn't compile the C
+20:10 <andytoshi> just links with it
+20:11 <andytoshi> well, i mean, we do have a build script in the rust library, and we could modify that to force C11
+20:11 <andytoshi> but it's just calling out to the system C compiler
+20:12 <real_or_random> sure
+20:13 <andytoshi> and generally the more we try to do weird things, the more we regret it :). we have travis tests on windows and actual users targeting wasm
+20:13 <andytoshi> so who knows what options are available
+20:25 <real_or_random> yes, I was not suggesting this seriously

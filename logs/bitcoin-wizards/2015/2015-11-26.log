@@ -1,0 +1,310 @@
+00:00 <nsh> privkey is leaked through committing to the nonce of the transaction somehow - variation of anduck's/tonych's proposals, but i don't understand the`doctor HTLC or lightning channel stuff in general
+00:01 <nsh> or making the nonce derived from the privkey
+00:01 <amiller_> yeah but how do you enforce anything about the nonce
+00:10 <sipa> nsh: I have an ECDSA private key a with associated public key A. Can you construct a scriptPubKey (given A) that I can spend, but only by revealing a.
+00:11 <sipa> (Is my interpretation of the problem, and I don't know the solution, so mayne I missed something in the way the question was formulated)
+00:11 <amiller_> maybe you can do something with the sighash flags, where you get a signature on an "empty" transaction, and then you provide the actual money payload with a new input, that you construct after seeing the first signature, and the script basically says "SIG has to be valid under this public key, and it has to be different than SIG' which i saw previously"
+00:12 <sipa> amiller_: signing the hash 1 is possible, but the signer chooses the flags
+00:12 <amiller_> oh
+00:14 <amiller_> well, maybe you can just require the first signature to have the right flag before constructing the second scriptPubkey input with the actual money
+00:14 <sipa> the substr opcode was disabled
+00:14 <sipa> otherwise i could just require a signature whose r value was a fixed constant with known nonce
+01:58 <andytoshi> i think i see how to do the signature thing
+01:58 <andytoshi> pretty nasty
+02:00 <andytoshi> oh, no, my idea reveals the keys. i'll shut up :)
+02:01 <gmaxwell> the goal is to reveal the key!
+02:02 <gmaxwell> what did you think the goal was?!
+02:02 <sipa> gmaxwell: i guess he means his trick would reveal the key before spending?
+02:03 <andytoshi> yes, that's what i mean sipa  :P
+02:03 <andytoshi> oh, wait, before even spending once?
+02:04 <sipa> andytoshi: eh, perhaps you better explain what you think the goal was, and how you failed it
+02:05 <andytoshi> sipa: i had thought the goal was to create a sig such that if you produce two of them with the same key, the key is revealed. but not if you only produce one.
+02:05 <andytoshi> but now i see that the goal is weaker than that
+02:05 <andytoshi> it's ok that if a single bitcoin signature is published, the key is exposed
+02:05 <andytoshi> just that it should be possible to publish an out-of-band signature with same key, and that does not expose anything
+02:06 <gmaxwell> yea, the goal is that at the end of the protocol, the final signature means the other party learns the private key.
+02:06 <gmaxwell> You can have setup before that.
+02:06 <gmaxwell> So, e.g. a single show signature would work; but it doesn't need to be one.
+02:07 <andytoshi> ok, my thing is still broken because it reveals the key to everyone (so miners can steal). it might be salvagable tho
+02:07 <gmaxwell> it's okay if it reveals it to everyone.
+02:07 <gmaxwell> the last step can do normal key && leaked key (via bitcoin script.)
+02:07 <andytoshi> ok, that's a good point
+02:07 <andytoshi> then if my thing works at all (i'm 80% sure..) it's a win :P
+02:08 <andytoshi> but how is that different than a hash preimage?
+02:08 <gmaxwell> because the other party generates a new ephemeral pubkey P, and you pay to P+{pubkey whos discrete log you're gonna leak}.
+02:09 <gmaxwell> and the two transactions are unlikable by the public (which doesn't know P)
+02:09 <andytoshi> oh, right!
+02:09 <andytoshi> sorry, i'm very tired :)
+02:09 <gmaxwell> eat.
+02:11 <andytoshi> oh, shit, good call
+04:02 <bramc> Taek, Is there any technical protocol documentation which starts with the per-connection state machine?
+04:10 <tulip> bramc: that's about the extent of it, beyond looking at the source.
+04:10 <bramc> tulip: What *is* the state machine of a connection? There must be one, even if it's implicit and only understood by a priestly few.
+04:11 <phantomcircuit> bramc, there aren't docs about it but it's very simple really
+04:11 <phantomcircuit> vesion/verack before anything else
+04:11 <phantomcircuit> connecting peer sends version
+04:12 <bramc> phantomcircuit, Yeah yeah let's just skip all that handshake stuff for now
+04:12 <phantomcircuit> then take a look at the getheaders stuff there's a hack there to signal to the other peer that they should request more
+04:12 <phantomcircuit> otherwise everything is async
+04:12 <phantomcircuit> currently we only respond to messages in order but well...
+04:13 <bramc> When I think about a connection state machine it starts with you always having an idea of what my current longest chain is
+04:13 <tulip> basically after the handshake the only thing you need to do is respond to ping messages, and not send anything invalid, everything else is optional as far as connections are concerned.
+04:14 <bramc> *sigh*
+04:14 <bramc> Some day I should really write a document about how to design network protocols.
+04:15 <tulip> bit late for this one.
+04:16 <tulip> it's simple but lots of things are weird in ways they shouldn't be. the "alert" message type somehow manages to be more complex than all of the other ones combined, even though it is never used and all of the fields in it are irrelevant.
+04:17 <bramc> If we're syncing with each other, the logic should fundamentally be that you and I announce to each other what our current greatest work factor chain is. Then whoever has a shorter one asks for stuff from the peer who has a taller one until we're back in sync
+04:17 <bramc> The main subtlety should be whether we proactively send whole pieces of data to the peer or wait for them to be requested
+04:18 <bramc> That's another thing which I have no idea how Bitcoin currently does it.
+04:19 <kanzure> btw, have you been lurking #bitcoin-core-dev
+04:19 <bramc> No I have not
+04:20 <tulip> bramc: it works something like that at the moment. nodes can use 'getheaders' commands to build up the tree of block headers and verify the PoW before wasting time downloading the actual binaries. once it has the headers it can download them out of order.
+04:20 <bramc> At the back of my mind I have this implicit assumption that everybody is familiar with BitTorrent's original wire protocol state machine and the improved one with the fast extensions and understands the philosophical implications for this for protocol design generally. This is probably a ridiculous assumption...
+04:22 <bramc> tulip, Right, so it's pull-based rather than push-based, at least as far as the blockchain is concerned (mempool is a different subject). That makes sense. How is a new highest block announced?
+04:22 <tulip> newly received objects can be announced to peers using the 'inv' message, which contains the hash of the new transaction or block. if the node doesn't have it and is interested, it requests the binary from the peer using 'getdata'.
+04:23 <bramc> Does inv specific whether it's talking about a transaction or block? And if it's talking about a block, does it include work factor?
+04:24 <tulip> just the type, hash of the object. there's discussion about pushing the entire header instead for blocks, which isn't a whole lot larger.
+04:25 <bramc> Or I should say, work factor and height, and if it includes height is there a way to request the last n block hashes so you don't have to walk the linked list one at a time?
+04:25 <tulip> the block header doesn't contain the height unfortunately.
+04:26 <bramc> This protocol is... distinctly suboptimal when you're catching up.
+04:26 <tulip> the coinbase transaction does however as part of BIP30, it's used as a salt to stop duplicate transaction IDs. you can include a block header and markle path to the coinbase transaction in a few hundred bytes.
+04:26 <bramc> I assume peers also have a policy of not announcing that they have anything which they themselves haven't validated, and not announcing orphaned blocks?
+04:27 <tulip> announcing invalid objects is a violation of the protocol and causes a disconnection and ban of that peer.
+04:27 <bramc> You don't need blocks to contain heights for the peer protocol to report them
+04:28 <tulip> it's not that inefficient now for catching up with the chain, it used to be.
+04:28 <bramc> An object can be valid but not validated, for example I can be in the process of downloading a block from a peer but I haven't finished validating it yet because I don't have all of the blocks below it yet. For me to announce that I have that object to my own peers would be very bad behavior.
+04:30 <bramc> Well you're stuck not being able to pipeline the block headers with this protocol. That shouldn't be *too* bad as long as you can pipeline the actual transactions though. How does it handle those? Are the intermediary positions in the hash tree treated as separate objects?
+04:31 <tulip> the merkle tree isn't stored in the block format, it's literally just a concatenation of [block header] [num of transactions] [transaction binary]. the node rebuilds it as part of the validation.
+04:32 <bramc> So the transaction binary has to be transferred as a complete blob before it can be validated?
+04:33 <tulip> yes. there's an alternate protocol which in a round about way lets you build the merkle tree from transactions you've already seen on the network, the remote peer pre-emptively sending you any transaction binaries it knows you have missed.
+04:35 <bramc> Also, dumb question: If I restart my node after it's been asleep for a while, what does it do with everything in its mempool? Presumably most of what's in there is now garbage, does it throw it away, waste a bunch of bandwidth trying to send it around immediately, or something else?
+04:35 <tulip> the memory pool is not retained in any capacity.
+04:35 <bramc> That's an unfortunate but pragmatic policy
+04:35 <tulip> wait, asleep.
+04:36 <tulip> if the process is just paused, the transactions in the mempool will probably have been confirmed in newly incoming blocks, once they've been confirmed they'll be removed.
+04:37 <bramc> By 'asleep' I mean 'paused for long enough that the old connections all time out and new ones have to be formed'
+04:37 <tulip> it'll be retained in that case.
+04:37 <bramc> Presumably whenever you form a new connection, even if it's with a peer you had a connection to before, you have to rework your whole connection state
+04:38 <tulip> that'll just be the new headers though.
+04:39 <tulip> nodes that have been restarted are significantly slower than ones that have kept running for a while, most of the reason the network hasn't collapsed already is that Bitcoin Core uses caching of transaction validity. with the caching turned down things really start to get slow.
+04:40 <bramc> By the way, in the blockchain format, does it form the merkle root by hashing the hashes of transactions, or is it really and truly the hash of the complete blob?
+04:40 <bramc> I'm not sure what you mean by 'caching of transaction validity'
+04:42 <tulip> say we see an unconfirmed transaction, we can cache the ECDSA signature verification, if we see it in a block later we can skip that slow business entirely. this is slightly problematic because the network speed relies on miners not packing blocks with unknown transactions.
+04:45 <bramc> Right signature validations should of course be cached
+04:48 <tulip> it's not an ideal solution though, it opens you up to attacks where certain nodes can have a cache eviction attack performed against them to intentionally slow their accepting of new blocks.
+04:48 <bramc> Maybe I should explain how I'd go about designing Bitcoin peer protocol from scratch, because we're speaking somewhat different languages here. When I design a protocol the first question is 'what is the state which peers present to each other, and how should peers respond appropriately to achieve eventual consistency?' Most network protocols are centered around 'what does the current code do in response to particular me
+04:48 <bramc> ssages?' with the state being implicit and somewhat busted
+04:49 <bramc> What sort of cache eviction attack are you thinking of?
+04:50 <tulip> say my node only stores 50MB of validated signatures in its cache. you flood me with 51MB of useless transactions and cause relevant ones to be evicted, when a new block comes around I've no useful pre-validation remaining and have to do all of the work again.
+04:52 <bramc> Define 'useless transactions'. There's a limit of the number of transactions you can make, based on the number of utxos you have
+04:54 <tulip> that's not a meaningful limit to the number of them, there's 32642787 unspent outputs. you can also do tricks with miner participation, like making reasonable transactions and then re-signing them for their block contents causing the cache to be useless.
+04:55 <bramc> To my mind there are two different and tangentially related things which connections do: transmit blocks and transmit uncommitted transactions
+04:55 <tulip> one thing to remember is that when the p2p network was designed, there were more purposes than that. only 2 of the commands dealt with transactions and blocks.
+04:56 <bramc> You can keep that under control by only allowing a single replacement of each input per block
+04:57 <tulip> how do you mean?
+04:57 <bramc> I have a working idea in my mind of a set of policies which do a decent job of deciding what in the mempool to forward, but it only works with rbf and I have little motivation to figure out how to hack things in not the right way.
+04:58 <tulip> (other commands included 'review', 'product', and 'table', 'submitorder')
+04:58 <bramc> If you send me a transaction which validates, then you send me another transaction for the same utxo, I ignore it until a block has passed, without even trying to validate.
+04:59 <bramc> Right, there's some weird stuff about bitcoin peer protocol having plans for a marketplace, all of which has been abandoned.
+04:59 <bramc> It's the borscht belt.
+04:59 <tulip> and a poker game.
+05:01 <tulip> I haven't followed RBF concepts so I can't really comment on that in comparison to any other.
+05:01 <bramc> There are two situations to take seriously: (a) You join with nothing and are downloading since genesis, and (b) there are two different long chains which are neck and neck trying to outrace each other and swapping who's in first
+05:02 <tulip> if the latter is happening you've got other troubles.
+05:05 <bramc> With regards to rbf and all that, the high level abstract point is that transactions go into three buckets: dead, tbd, and accepted. Which bucket they go in is based on their fees, what you already had when you received them, what else is in your mempool, and of course whether they passed validation. Sometimes after a block passes you move stuff from tbd to accepted. What accepted means is that you proactively push it on
+05:05 <bramc>  all your peers. The only way a transaction can get out of dead is if the block height it became dead in gets rewound.
+05:06 <bramc> Yes case (b) sucks big donkey nuts. All the more reason why peers should try to handle it rather than spontaneously melting.
+05:06 <bramc> Note also that (a) and (b) can happen at the same time.
+05:09 <tulip> I don't think the software can handle (b), long reorganisations cause the nodes to catch fire essentially.
+05:10 <tulip> all of your peers drop you due to the pings timing out, for example.
+05:11 <bramc> For the purposes of (b) it's very important that peers announce what their current highest block is and be able to answer questions about its linear history as a whole
+05:12 <bramc> Yes catching on fire in the event of a long reorg is what I'd expect in the case of a hacked together protocol. It isn't inherent to the blockchain though.
+05:14 <tulip> the problems with the p2p protocol are a bit wider than this discussion though. the transaction flooding system is quite leaky, there's an incentive for companies to attempt to connect massively to every peer they can in order to gain timing information. what that means ultimately is that huge portion of the capacity is wasted.
+05:15 <bramc> The details of exactly how the current protocol catches on fire in that situation is something I'd only want to know out of morbid rather than academic curiosity
+05:17 <bramc> Well, good behavior is to either (a) spam every peer you're connected to with every transaction you accept (which like I said before isn't all of them immediately, especially with real fees and rbf) (b) spam all your peers with just the hashes of transactions you've accepted and let them request them, (c) immediately spam a subset of your peers with either of those two and wait a bit to see if you get equivalent notifica
+05:17 <bramc> tions from other peers before spamming the rest
+05:19 <bramc> https://imgflip.com/i/ur6ga
+05:20 <bramc> Fundamentally when two peers connect to each other for each item in the mempool something will have to be sent between them for them to both know they've gotten it. The only short circuit is for the transaction to already be in an accepted block. Unless you have weak blocks. Weak blocks are a good idea.
+05:23 <tulip> we do (b) today basically.
+05:24 <tulip> (c) is problematic because it assumes on some level that your peers are sane.
+05:24 <bramc> That is a pragmatic default. I wouldn't advocate for anything else.
+05:58 <gmaxwell> No more entries in the key disclosing signature contest?
+06:14 <gmaxwell> andytoshi came up with the same approach aj came up with.
+06:14 <gmaxwell> (which I think also works, but is less efficient than mine.)
+06:23 <rusty> gmaxwell: OK, spill...
+06:27 <gmaxwell> okay lets pretend then that someone started doing it and the scriptpubkeys showed up on the network.
+06:28 <gmaxwell> The scriptPubkey that forces you to reveal a private key is   OP_SIZE 57 OP_LESSTHANOREQUAL OP_VERIFY <P> OP_CHECKSIGVERIFY
+06:29 <gmaxwell> (57 could be modified slightly, as there is a signing time, security tradeoff.)
+06:29 * gmaxwell stands back while all the people say "WTF?"
+06:34 <bramc> gmaxwell, Sadly I can't read Bitcoin script. Is the challenge to make a scriptsubkey which can only be opened by revealing the private key to a specific public key which is presented as a challenge?
+06:35 <gmaxwell> yes
+06:35 <gmaxwell> in the existing Bitcoin network today; it's not hard to do with minor soft-fork additions.
+06:38 <petertodd> gmaxwell: oh, you're just forcing me to make a signature that allows some math to be used to recover the private key, probably using the sighash_single bug
+06:38 <rusty> OK, so they have to have provided an unusually small signature.  With DER encoding + sig type, that means the <= 57 bytes check here implies length of S + length of R <= 50 bytes?
+06:38 <gmaxwell> petertodd: nope. :)
+06:38 <gmaxwell> rusty: yes.
+06:39 <gmaxwell> I'll give the rest away:  There exists a point with known discrete log which begins with 90 bits of zeros.
+06:40 <gmaxwell> For reasons unknown to us when G was selected for secp256k1 they took a 166 bit number of unknown origin coerced it to a point and doubled it.
+06:40 <petertodd> gmaxwell: ok, so the first part of my guess was right :P
+06:40 <gmaxwell> So that point has a discrete log of 1/2 F(n).
+06:41 <petertodd> gmaxwell: "For reasons unknown to us" <- that sounds sketchy
+06:42 <gmaxwell> petertodd: nah, not really-- it's pretty easy to prove that the selection of the generator is irrelevant. Thats why no specs bother to disclose how they came up with them. (I had to harass DJB to spec it for his curves.)
+06:42 <gmaxwell> For lots of curves they're sha1s of random stuff or ascii text or other random stuff.
+06:42 <petertodd> gmaxwell: good; irrelevant except for crazy tricks like this?
+06:43 <gmaxwell> Well irrelevent for "elliptic curve security" which doesn't mean entirely irrelevant.
+06:44 <rusty> gmaxwell: so, the only other (known) way to get a sig that small is brute force?
+06:44 <gmaxwell> (if you have a magic generator Q that you can solve discrete logs with respect to it,  solve the discrete log of G with respect to it.. Now any disrectly log problem with respect to G reduces to one with respect to Q just by multiplying the point in question by the inverse of the DL of G wrt Q.)
+06:44 <gmaxwell> rusty: Yes.
+06:45 <gmaxwell> The 90 bit reduction is a bit weak because you could grid R then grind S,  so what my script actually requires is smaller than you'd get with that special R.
+06:45 <gmaxwell> You're required to grind S some too.
+06:46 <bramc> For a given modulus aren't all generators isomorphic, and you pick one which allows an efficient implementation?
+06:48 <gmaxwell> bramc: assuming that there are no subgroups (there aren't for secp256k1); for EC the choice of the generator doesn't really have performance implementations, not like it does for Zp discrete-log.
+06:49 <rusty> Damn, gtg.  Will digest on ride home...
+06:49 <bramc> Ah, I was thinking of GF(2^n) where they're all exactly the same and it's all about which one has the most efficient implementation
+07:17 <bramc> Back on the subject of a long back and forth fork: Only a small amount of miner self-interestedness could easily result in two competing forks between miners which could take quite a while sort itself out. Eventually it inevitably would, but oh what a mess.
+07:21 <bramc> One of those 'wouldn't this be fun' scenarios which works on paper. Miners could even start adding bribes to their own losing chain to pull in other miners, resulting in a Democrats vs Republicans sort of scenario
+07:35 <bramc> A netsplit. I feel like it's 1995.
+07:38 <Taek42> lol @ the number of users spiking while everyone gets shifted to their alt handles
+07:38 <bramc> A majority of mining power could successfully conspire to reliably win forks. A significant minority could make it worth their own while to mine them.
+07:39 <Taek42> I've been thinking about a potential schelling point where the biggest miners only forward blocks they find to the other biggest miners and nobody else
+07:40 <Taek42> as long as blocks are getting to a majority of the hashpower, the minority will experience higher orphan rates
+07:40 <gmaxwell> Taek42: really you would prefer only about 33% of the hashpower gets your blocks quickly.
+07:40 <gmaxwell> (same reason as the selfish mining results)
+07:46 <bramc> gmaxwell, What's the reasoning behind 1/3 getting blocks quickly?
+07:46 <Taek42> bramc: http://arxiv.org/pdf/1311.0243v5.pdf
+07:47 <bramc> Thanks I'll read through that later
+07:48 <Taek42> when 33% of the hashpower is 1 block ahead, the remaining 66% needs to mine 2 blocks to win the fork-race
+07:48 <Taek42> each side of the fork has a 50% chance of winning
+07:49 <bramc> Mining being heavily centralized really doesn't help
+07:49 <gmaxwell> bramc: no shit.
+07:49 <gmaxwell> Unfortunately, bitcoin users have been in excuse mode for so long, getting traction about improving that is not easy.
+07:50 <bramc> gmaxwell, I'm not sure what can be done to improve it. Other than explaining to people that joining mining pools just because isn't such a hot idea I mean.
+07:50 <bramc> Not that mining decentralization actually fixes the problem, but at least it helps.
+07:52 <gmaxwell> Oh there are lots of things that can be done both technical and socially.  E.g. a lot would be improved to just fix the race misunderstanding; though thats harder when propagation effects make it somewhat true.
+09:02 <bramc> Is bitcoin-ng specifically meant to solve all this miner conspiracy forkage stuff?
+09:09 <gmaxwell> no, though it decouples size related propagation latency from the mastership race.
+09:43 <gmaxwell> What you can do is multiply once,  then double many times (cheper than an add when j-invariant=0), then do a batch modular inversion. Then use the efficient endomorphism to get thre point from every point for the cost of just a FE multiply.
+09:43 <gmaxwell> The result is something on the order of 15 million per second.
+09:43 <gmaxwell> aj_: which is why I was able to get ones with 4-5 bytes of fixed space.
+09:43 <aj_> gmaxwell: so 15 zero bytes means 4 zero bytes in s using g/2; which means 4GH when signing normally, which means it doesn't work well with CPUs?
+09:46 <sipa> gmaxwell: i considered restricting the size of the signature, but dismissed it as too slow to be usable
+09:46 <aj_> gmaxwell: i was thinking even 3 zero bytes in s, at 16MH was a bit worrying if you want to do this with a client running on a phone or similar...
+09:46 <gmaxwell> aj_: well, I was assuming around 2^30 work-- the time is all the hash the field operations are free by comparison. It can be fundged a bit.
+09:47 <gmaxwell> aj_: in theory it works without any S restriction, but I wasn't happy with the security parameter due to splitting the cost between R and S being possible..
+09:47 <aj_> gmaxwell: though i guess since you're revealing P anyway, you could just outsource the whole problem anyway
+09:48 <gmaxwell> sipa: in particular the fact that we know the discrete log of a point that as 11 bytes of zeros is actually useful for something!
+09:48 <sipa> gmaxwell: very true...
+09:48 <sipa> i hadn't considered using that point
+09:49 <gmaxwell> aj_: if you assume an equal split (perhaps not rational because of the computational cost) then you get half the bits of security, so my figures give about 60 bit security.
+09:52 <gmaxwell> aj: actually I think the R grinding is cheaper than the S grinding.   group_double_var: 0.199us + 3* fe_mul 0.0310us = 3 points. or .0766/point.. about 8x faster than sha256^2 for my laptop.
+09:53 <sipa> gmaxwell: security against what?
+09:54 <gmaxwell> sipa: the attack is that someone who doesn't want to reveal grids a lot of R values to find an unusually small one, then takes the best and grinds S values (by changing the transaction and hashing)
+09:55 <gmaxwell> E.g. if we only required it to be the smallest you get from R, the attacker can actually grind that: 90 bits smaller is hard, but 2x 40 bits much better.
+09:55 <sipa> i'm missing something
+09:55 <sipa> we don't want people to not reveal
+09:56 <gmaxwell> sipa: my forced reveal scriptpubkey is   OP_SIZE 57 OP_LESSTHENOREQAL OP_VERIFY <P> OP_CHECKSIGVERIFY. To get that size you'd use the special R and do 2^30 hashing work to get S small enough.
+09:57 <sipa> ah, you mean that someone is able to satisfy the signature without it being revealing
+09:57 <gmaxwell> If instead I required <=61 instead, which is the size you get from the special R and a random S then an attacker can do 2^40 work to get a small but not heroically small R; then 2^40 work to get a small S.
+09:57 <gmaxwell> right.
+09:57 <sipa> i assumed the size was chosen small enough to make that impossible
+09:57 <aj> gmaxwell: 2**32 hashing work no? you still have to have 4*8=32 zero bits to drop 8 bytes, then another zero bit to not add a zero byte back to avoid it being a negative number?
+09:58 <sipa> gmaxwell: 60-bit of antisecurity :)
+09:59 <gmaxwell> aj: freeking der encoding. :P  well you save one bit of hashing work becaues of the low-s flip.
+09:59 <gmaxwell> (if your result is in the upper half you flip and it's still a valid signature.)
+10:00 <gmaxwell> aj: you and andytoshi should writeup your solution to; which you both independantly came up with. (I gave up on that approach too early when sighash flags frustrated me)
+10:01 <sipa> so size 57... that means 50 bytes of actual r+s data
+10:02 <sipa> or 199 bits in r and s on average
+10:04 <sipa> gmaxwell: you can require two different small signatures, for a public key and a related one
+10:05 <sipa> oh, that just doubles the amount of s work
+10:06 <gmaxwell> oh thats interesting actually I think there might be something to combining the two approaches.
+10:07 <gmaxwell> oh darn nah, bitcoin screws us.
+10:08 <gmaxwell> well I guess but it's more gross.
+10:08 <sipa> i was thinking along the line of requiring two identical signatires, one for the real public key and one for a public key you choose to reveal
+10:08 <gmaxwell> You compute P's reveal signature for a message of 1. And give me the hash of it.
+10:08 <sipa> but that's something someone without the private key can do too
+10:09 <aj> gmaxwell: https://gist.github.com/ajtowns/3fd596af4f81042ef6ac  updated with hopefully better numbers, and andytoshi/my approach
+10:09 <gmaxwell> sipa: identical signature constraints is what aj and andytoshi came up with.
+10:09 <gmaxwell> there is a non-smallness related solution via that but it gets ugly to handle due to sighash flags.
+10:10 <aj> gmaxwell, sipa: i think if you require 5 small signatures, you get forced to do a squared amount of work, no matter how clever you are with different sighash options
+10:10 <sipa> what is sqrt(G).x ?
+10:10 <sipa> or (G/2).x ?
+10:11 <sipa> (specifically: is its high bit set?)
+10:15 <gmaxwell> 00000000000000000000003b78ce563f89a0ed9414f5aa28ad0d96d6795f9c63
+10:15 <gmaxwell> so 3.
+10:16 <gmaxwell> "no" so you get the padding.
+10:19 <sipa> so: 7 bytes overhead, 21 bytes r, leaves 29 bytes for s
+10:19 <sipa> which is 2^24 work
+10:19 <sipa> (2^25, but you get one bit from flipping)
+10:19 <gmaxwell> yea, I'd missed the padding and intended to be more work than that.
+10:20 <gmaxwell> but as I said; sercurity level here is a bit squishy.
+10:20 <sipa> less, i hope?
+10:21 <sipa> 2^24 work to produce a signature seems painful
+10:21 <gmaxwell> it's like 11 seconds.
+10:21 <sipa> on a desktop
+10:22 <gmaxwell> on a single core, in fact. Yes, on mobile that would be obnoxious, though it could be delegated.
+10:22 <gmaxwell> longer term we'll of course get substr back, and have this sanely. (or via a xG test)
+10:23 <gmaxwell> You see the other solution?
+10:24 <sipa> gmaxwell: r does not need padding
+10:24 <sipa> gmaxwell: just started reading
+10:25 <gmaxwell> oh because it doesn't start with a zero _byte_, sorry, 3am.
+10:28 <sipa> eh
+10:28 <sipa> no
+10:28 <sipa> because it does start with a zero bit
+10:31 <gmaxwell> 3am
+10:31 <gmaxwell> I am sticking to this story.
+10:31 <gmaxwell> It is aided by the fact that I am saying it's 3am, while it's actually only 2:31.
+10:35 <sipa> i'm sute it's past 3am in some timezones
+10:35 <sipa> mine, specificallt, where it's already past 11am!
+19:34 <andytoshi> gmaxwell: hah! i'm torn as to whether i should've gotten that
+19:35 <andytoshi> (the only reason i would've is that i had the hint "gmaxwell figured this" which should've hinted at what tricks would be used; without that i'd be hopeless, this is insane)
+19:35 <aj> andytoshi: fwiw, http://lists.linuxfoundation.org/pipermail/lightning-dev/2015-November/000344.html
+19:38 <andytoshi> and thanks for writing up our solution aj :)
+19:38 <aj> andytoshi: don't suppose you went so far as to translate it to actual script?
+19:38 <sipa> happy to see you guys were thinking along the same lines as me
+19:38 <sipa> except you actually got somewhere :)
+19:39 <andytoshi> aj: no, not that far, though i was close
+19:39 <andytoshi> like, i came up with this while studying my script parser, so i was thinking in terms of opcodes anyway
+19:40 <andytoshi> but the stack-swapping and equality checking (or duplication) seemed like a lot of work :)
+19:44 <andytoshi> does the cost for renting hw go up if you try to rent a ton at once? aj's mail gives numbers like "grind for a week to steal" but you can't start grinding til you have an output to spend from, and once that exists the CLTV starts ticking
+19:44 <andytoshi> so you'll only have hours or so (right?)
+19:45 <sipa> andytoshi: that's pretty ugly still... those times may change significantly over time
+19:46 <aj> depends how long the locktime is? some of the handwavy numbers for lightning are relatively high (2 days per hop, 19 hops)
+19:47 <aj> (you've got to have a pretty strong pre-calculated r for that though)
+19:47 <andytoshi> oh, derp, i forgot r can be precalculated
+19:47 <andytoshi> so you have unlimited time in which to do that part
+19:48 <aj> yeah, and you also have to be careful not to use that r to reveal a secret someone else already knows, or to reveal the same secret twice
+19:49 <aj> err, "or to avoid revealing the same secret twice" rather
+19:49 <andytoshi> well, as soon as you use it everyone knows its discrete log, so then anybody can use it for their own stealing i think
+19:50 <andytoshi> i'm unsure what you mean by "revealing the same secret twice"
+19:50 <afdudley> interdependent secrets is how I read that.
+19:51 <aj> as in "what's the preimage for X?" "cheat with r=blah" then later, "what's the preimage for X?" cheat with the same r=blah, combine the two cheats lets you work out r and the preimage for X
+19:51 <aj> lets you work out N from r i mean
+19:51 <andytoshi> oh, right, i forgot that cheaters don't reveal anything :P
+19:52 <andytoshi> yes, you're right, the r is single-use only
+19:52 <aj> (once the log of your clever r is known it's no better than g/2)
+19:52 <andytoshi> yup
+19:52 <aj> r is okay to reuse for different secrets though afaict
+19:53 <andytoshi> yes, it is
+19:53 <andytoshi> (which is why yours and my solution required 3 sigs instead of 2, as i'd initially thought)
+19:53 <aj> haha, i got that wrong too :(
+19:54 <andytoshi> lol! sounds like we had exactly the same conversation with gmaxwell
+19:55 <andytoshi> so. a good thing about this is that the security is time-sensitive. like, i believe the posted benchmark numbers today but maybe not next year, but i can freely use the scheme today knowing that the window for cheating is limited by the CLTV period
+19:56 <andytoshi> secondly, a grinded r can only be used once. so it can only be used to cheat on a single lightning tx (which i think are limited to like $10 worth?)
+19:57 <aj> hmm? i thought we just agreed a grinded r can be reused on many transactions (as long as the secrets to be revealed are different) ?
+19:57 <andytoshi> oh ugh yes
+19:57 <aj> it's probably like $15 per tx now
+19:59 <aj> ("how do i cheat lightning txs?" "you just grind r" "oh, i'v already got that app!")
+19:59 <chmod755> what?
+19:59 <andytoshi> right aj
+20:00 <andytoshi> having a granularity of bytes rather than bits is nice
+20:00 <andytoshi> chmod755: the context of this conversation is https://lists.linuxfoundation.org/pipermail/lightning-dev/2015-November/000344.html
+20:02 <andytoshi> chmod755: the "SNARKless scheme" is https://lists.linuxfoundation.org/pipermail/lightning-dev/2015-November/000314.html i believe
+20:05 <andytoshi> chmod755: the goal is an atomic swap without revealing hash preimages, which are bad for privacy as they're trivially linkable
+20:17 <chmod755> andytoshi, are you working on that?
+21:23 <andytoshi> chmod755: not now. perhaps i will eventually :)
+21:24 <andytoshi> to this point i haven't done much of anything lightning-related
+22:44 <Traumzauberbaum> hi
+23:39 <ielo> gmaxwell,  http://i.imgur.com/yrXcosl.jpg well well well
+23:43 <kanzure> didn't we ban you
+23:45 <kanzure> hmm, was a different channel
+23:50 -!- ielo was kicked by sipa (ielo)

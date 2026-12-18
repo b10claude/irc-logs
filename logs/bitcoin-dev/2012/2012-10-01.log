@@ -1,0 +1,460 @@
+00:22:12 <jgarzik> heh, BFL ads on bitcoinwatch.com
+00:22:19 <jgarzik> marketing blitz *= 2
+01:30:02 <jrmithdobbs> gmaxwell: oh i know there are ways, i just couldn't figure out what particular implementation was doing (the original conversation i had with him i was mostly pointing out that he was assuming a lot of things that you can't, and he didn't like that so took his ball and went home) ... he even explained comittments to me (poorly) before doing so after i had brought them up, ha
+02:15:14 <wizkid057> hmm... so, in the code it says that "this should never happen", yet I get a ton of " ERROR: mempool transaction missing input" in my debug log...
+02:15:20 <wizkid057> this normal? lol
+04:16:46 <jgarzik> amiller: ping
+04:16:56 <amiller> yo jgarzik
+04:16:56 <jgarzik> amiller: Do you agree that your pynode stuff is ready for pulling?
+04:17:58 <amiller> yes i think it's ready
+04:18:13 <amiller> i've had two of them up for a couple of days
+04:18:34 <jgarzik> amiller: OK
+04:19:02 <jgarzik> amiller: I'll pull locally, do one final test import, then push to pynode.git/master
+04:19:25 <jgarzik> amiller: so it should show up in $IBD_time_amount hours :)
+04:24:54 <amiller> hm, i think i just figured out how to make IBD go fast as hell
+04:25:02 <amiller> specifically, it's IBD without any seeking
+04:25:37 <jgarzik> amiller: if things are cached, it should be pretty fast
+04:25:40 <jgarzik> amiller: but... do tell :)
+04:25:44 <amiller> the trick is to do two passes
+04:26:00 <amiller> where the first pass is used to create a large file with all the data in order
+04:26:24 <amiller> this file will include the data for each transaction output twice, once when the block is created, and second when the transaction output is spent
+04:27:12 <amiller> you will still need to store a UTXO set in memory, but it will not need any data, just keys
+04:36:30 <jgarzik> amiller: flat block file + per-block undo log (for reorgs) seemed like it had promise
+04:37:37 <amiller> hm, is the per-block undo log also a flat file that can be processed in order
+04:39:03 <jgarzik> amiller: what is the purpose of gevent.sleep() at the top of got_message in node.py?
+04:39:53 <jgarzik> c.f. my comment days ago, about models needing odd fixes in unexpected locations, because the model (simulated blocking, on top of non-blocking) emulated does not match the underlying OS syscall usage...
+04:40:14 <amiller> right, i'll try to justify it here
+04:40:48 <amiller> that's the gevent cooperative yield, by putting it at the top of each get message it allows 'messages' to be the granularity of execution
+04:41:33 <jgarzik> amiller: so, necessary but unnatural ;p
+04:41:40 <amiller> actually hm that probably isn't quite true
+04:41:59 <amiller> let me push a concern on the conversation stack, which is that we need to look at what happens if two messages are processed interleaved, is there a race condition there
+04:42:16 <amiller> but the only reason that sleep is needed is that the rpc call sometimes processses a sequence of messages at once
+04:42:38 <amiller> and if there is no yield in between those messages then it will starve the other connections
+04:46:12 <jgarzik> amiller: it is the nature of async single process networking that you service things one-at-a-time, ultimately
+04:46:26 <jgarzik> amiller: no matter what illusions the model provides
+04:46:54 <amiller> i should remove gevent's monkey.patch_all, that's an inappropriate hack here, so i've introduced a race condition that wasn't there in asyncore :p
+04:47:26 <amiller> by patching all, i've allowed execution control to switch at any of the IO operations, including writing to the log file (but probably excluding leveldb)
+04:47:43 <jgarzik> amiller: I liked the multi-process setup of:  1 network, 1 database, N workers.  Typically it is just network<->database, but network can offload difficult work like "handle new block message" to the worker processes
+04:48:59 <jgarzik> amiller: (continuing review) shouldn't puttxidx call batch.Put() and not .db.Put()?
+04:49:54 <jgarzik> amiller: i.e. we make many tx index updates when importing a block, and would want to gather all connect-block operations into a single large batch write, it would seem.
+04:50:54 <amiller> ah yes it should, that's probably an important optimization
+04:52:01 <jgarzik> amiller: optimization, yes, but I was thinking more about atomicity of connect-block operation
+04:52:28 <jgarzik> amiller: die in the middle of the operation leaves you with a consistent database... but inconsistent data
+04:53:52 <jgarzik> amiller: the raw block file needs a header, a la bitcoind
+04:54:17 <jgarzik> amiller: a stream of CBlock's is perfectly fine... as long as our index remains 100% intact
+04:54:42 <jgarzik> still, no worse off than with gdbm, admittedly
+04:55:46 <amiller> it's true that a die in the middle of connect_block would result in an inconsistency
+04:55:59 <amiller> there's a log message for that, "TxIndex failed" etc.
+04:57:32 <amiller> there's no more validation to be done at that point, so only an exception  (as opposed to invalid network data) would cause it
+04:58:09 <jgarzik> amiller: or disk error (out of space etc)
+04:58:19 <jgarzik> guess that falls under exception
+04:58:37 <amiller> is rolling that transaction back sufficient to solve the problem and leave you in a consistent state?
+04:59:48 <jgarzik> amiller: if one part of connect-block operation fails, the entire operation fails, and should leave no trace in the database
+04:59:52 <amiller> the only other state modification in that function is removing transactions from self.mempool, does that harm consistency?
+05:00:08 <jgarzik> amiller: previous pynode was vulnerable to this as well, so it is not a merge-blocker
+05:00:16 <jgarzik> amiller: gdbm is not transactional
+05:00:48 <jgarzik> amiller: for the moment, no
+05:01:00 <jgarzik> amiller: but if a wallet is attached, getting mempool right is much more important
+05:05:36 <jgarzik> amiller: in any case, putting the entire connect-block in one big batch should make the import quite a bit faster
+05:06:42 <amiller> jgarzik, i pushed a commit with two changes, one removes the race condition i introduced by over-geventing, the other is a writebatch for everything in connect block, simulating an IBD now
+05:08:35 <amiller> i'm going to think about how we can unittest for concurrency issues
+05:09:46 <jgarzik> amiller: pretty fast so far...  height zero to 162501 in 10 minutes
+05:11:16 <jgarzik> amiller: any tests welcome
+05:11:29 <amiller> okay so now i can answer your original question a little bit more reasonably
+05:11:50 <amiller> the concurrency with gevent is modeled by having the tasks switch contexts only at special points
+05:12:12 <amiller> these are the gevent.sleep() at the beginning of get_message, and in any of the calls to gevent.socket.Socket recv and send
+05:16:24 <jgarzik> amiller: what is the leveldb default sync policy, I wonder?  We could drop .flush() for IBD, then re-enable for normal network
+05:18:30 <amiller> i am using the default sync policy, which is not to sync
+05:19:12 <amiller> so if the process is killed, some writes may not have been committed and the dat file may be inconsistent with the db
+05:22:07 <amiller> it might not be that bad, since i flush the file before executing the transaction, so the worst case might be that there is some extra data in blocks.dat
+05:23:07 <jgarzik> height 190001 after 22 minutes
+05:26:17 <jgarzik> yep, just hit the "wall" at height 193000, where script verification kicks in
+05:27:20 <amiller> jgarzik, it seems like to analyze concurrency we only need to focus on connect_block and disconnect_block, does that sound right to you?
+05:27:41 <jgarzik> amiller: yes
+05:28:27 <jgarzik> amiller: BTW, for post-IBD operation, we need a signature cache a la bitcoind
+05:28:40 <jgarzik> amiller: as transactions trickle in, you verify their signatures and cache the result
+05:28:51 <jgarzik> amiller: when a block arrives, the vast majority of transactions are already verified
+05:33:21 <amiller> jgarzik, i hereby claim that pynode is safely concurrent, given the semantics of leveldb and file io
+05:33:32 <amiller> disconnect_block and connect_block now use exactly one leveldb write
+05:35:50 <amiller> blocks.dat is only written to and flushed in one place, which is prior to inserting the file position into the leveldb
+05:36:24 <amiller> so even if the process is interrupted in between flushing the file and committing the new index information, the result would be redundant blocks in the file
+05:37:31 <jgarzik> amiller: great!
+05:37:43 <jgarzik> amiller: the next bottleneck is per-sig (or per-tx) concurrency
+05:43:29 <jgarzik> amiller: another BTW: you will note that the entire IBD is an ugly hack.  part of that is the fault of the bitcoin protocol, with its special 'inv'-to-continue behavior (noted in node.py)
+05:44:06 <jgarzik> amiller: but in particular, pynode requests the first 500 blocks... and then pauses until some message -- any message -- is received from the network, before downloading blocks 500-200000
+05:44:24 <sipa> jgarzik: per-sig is very hard, per-txin is doable
+05:44:45 <jgarzik> amiller: this send_getblocks logic is due to asyncore's shite, lack of a real timer/timeout facility
+05:45:41 <jgarzik> sipa: per-txin probably the closest we can get to per-sig, agreed
+05:45:49 <amiller> sipa, now that i've announced that i think pynode is concurrent, would you consider reviewing our leveldb/flatfile write patterns
+05:46:40 <sipa> amiller: i haven't ever looked at pynode's code...
+05:46:59 <jgarzik> amiller: heh, a bit premature still...
+05:47:06 <sipa> also, i don't know python
+05:47:21 <jgarzik> amiller: "pynode is concurrent" is a tough claim for a single-threaded process, too
+05:47:40 <sipa> well, i did write some patches for poclbm
+05:48:09 <jgarzik> amiller: just pulled your update, b1a1f3e
+05:48:59 <amiller> sipa, hm, is there an easy way i could document for you just the sequence of leveldb and file interactions, as well as the task-switch points?
+05:49:17 <amiller> i suppose the best answer is that i should model it in haskell if i were seriously concerned about getting it right
+05:52:29 <jgarzik> height 160001 at 10 minutes
+05:52:52 <jgarzik> a time shade slower than the last minute, which was pre-one-big-batch
+05:52:58 <jgarzik> s/minute/time/
+05:53:21 <jgarzik> not concerned -- atomicity is more important
+05:53:50 <amiller> take my commit c1d6a20363
+05:53:57 <amiller> i did the same thing for disconnect_block as i did for connect_block
+06:09:42 <knotwork> With deterministic addresses, it is possible to create a determinastic sequence of addresses for someone without knowing their private key?
+06:10:29 <sipa> knotwork: yes, search the forum for type-2 determinstic addresses, or look at BIP 32 which exploits them
+06:10:48 <knotwork> So for example you could compute different addresses for the same recipient which could be mapped to block numbers, such as if I mean block 240,001 I use your 240,001st address from the sequence?
+06:11:31 <knotwork> So to specify a future block against which I wish a specific deposit to apply I could know an address of yours that by a convention will mean I intend that block?
+06:11:55 <jgarzik> sipa: do you have code for the append-only wallet format anywhere public?
+06:12:09 <sipa> jgarzik: in my logdb branch, but it's not up to date
+06:12:31 <knotwork> so I could say please specify strike price as last digits after the decimal and amount wagered by the whole coins sent and the settlement block number by the address you send to?
+06:12:33 <sipa> knotwork: that's possible
+06:12:57 <jgarzik> tnx
+06:13:16 * sipa -> first work day
+06:13:46 <jgarzik> sipa: does logdb keep the keys in RAM?
+06:13:50 <jgarzik> sipa: woo!  congrats :)
+06:14:20 <knotwork> is there yet any tool an end user could use that he can tell it an address and the how many'th address from that one in sequence he wants?
+06:14:53 <amiller> have fun sipa :o
+06:17:06 <jgarzik> real	34m36.259s
+06:17:06 <jgarzik> user	32m37.669s
+06:17:06 <jgarzik> sys	0m56.698s
+06:17:16 <jgarzik> amiller: full import, nosig=1
+06:17:18 <jgarzik> nice
+06:18:59 <jgarzik> amiller: pushed out
+06:19:07 <jgarzik> amiller: can you please rebase your last commit?
+06:19:25 <jgarzik> amiller: I had to fix all the broken whitespace
+06:24:36 <amiller> jgarzik, although you said you pulled my second-to-last update b1a1,  your latest merge (e689) already contains my latest commit c1d6
+06:24:40 <amiller> so we're currently in sync
+06:26:44 <jgarzik> amiller: so it does
+06:57:54 <jgarzik> amiller: updated pybond.git to match pynode's greenlet/rpc changes
+07:04:07 <amiller> jgarzik, you should also remove monkey.patch_all(), from line 12 on node.py
+07:11:42 <jgarzik> amiller: good catch
+07:57:55 <sipa> jgarzik: yes, it keeps everything in RAM
+07:58:26 <sipa> jgarzik: though you could just keep key->pos
+16:37:55 <BlueMatt> TD: I decided against removing length caching entirely - its too big a rebase for me to tackle right now, so I just fixed up some of the issues with the length caching that I found, this look a bit better?
+16:37:56 <BlueMatt> https://code.google.com/r/bluemattme-bitcoinj/source/detail?r=c082d809d6bc975d3bd5c5b98eb04b1aeda626a8&name=newscripts
+16:45:29 <edcba_> luissuarez: it's not a channel for btc trading
+16:45:34 <edcba_> stop pv spamming
+16:55:57 <isis1> @kjj_ didn't see that one for some reason.
+16:57:33 <isis1> Actually just looked, that one only tells us if a tx is mine.  I've got a bitcoin address and I want to see if it's one of mine or not.
+17:04:55 <gavinandresen> isis1: wallet is derived from keystore, and there is a CKeyStore::HaveKey() method
+17:08:14 <isis1> So I've got an arbitrary string I've converted into a CAddress object (to validate it actually is an address).  pwalletMain->HaveKey(addr); is going to let me know that I have that address?
+17:09:42 <isis1> Well  pwalletMain->HaveKey(addr.GetKeyID());  anyways
+17:09:43 <gavinandresen> addr.GetKeyId() I think
+17:10:06 <isis1> Cool that saves me a lot of looping.
+17:10:18 <isis1> Thanks Gavin
+17:10:28 <gavinandresen> If it is a pay-to-script-hash address then the right call is ->HaveCScript()
+17:11:00 <isis1> No this is a bit different.
+17:11:30 <gavinandresen> ok, carry on then.
+17:11:32 <isis1> Remember I'm repurposing the alerts to create a method for requesting bitcoins.
+17:11:50 <isis1> I'm using the comment field to store a bitcoin address.
+17:12:01 <gavinandresen> oh, that's probably the wrong way to do it.
+17:12:17 <isis1> If that address is one of mine when I recieve it then we know to display it to the user.
+17:12:23 <luissuarez> anyone buying at 12usd pm me
+17:12:49 <isis1> Ok gavin, I'm all ears.
+17:12:58 <gavinandresen> bitcoin addresses are really a GUI thing... if you're creating  a payment protocol it should be "Please pay to this CScript"
+17:13:17 <isis1> Yes and that will be in the message body
+17:13:44 <gavinandresen> I see, you're using bitcoin addresses as identifiers?  hmmm.....
+17:13:45 <isis1> This is using the bitcoin address a bit like a phone number.
+17:13:53 <gavinandresen> that doesn't feel right, either.
+17:13:54 <isis1> Yes
+17:14:18 <isis1> I know, but the alternative was to try and implement a new message type.
+17:14:30 <isis1> Could just as easily use a publickey I guess.
+17:14:55 <isis1> Here let me start at the beginning so you have a feeling for how this would work.
+17:15:52 <isis1> I would enroll a secret that lets me identify myself to my bitcoin client.  This secret could be anything but for our purposes let's say it's a payment card of some type....
+17:16:35 <isis1> Once I'm enrolled, that secret is converted to a private/public keypair and stored in my client (I'm using the wallet for convience but it could be anywhere).
+17:16:48 <TD> gavinandresen: actually, it should be more than that
+17:16:54 <TD> gavinandresen: it should be "please pay to this list of scripts"
+17:17:19 <gavinandresen> TD: ... where list of scripts is (script,amount) ?
+17:17:19 <TD> in future for privacy most single payments will probably end up as set of independent transactions to a set of independent addresess, divided up such that it makes blockchain analysis hard
+17:17:20 <luissuarez> ANYONE WONNA BUY BTC AT 12USD VIA PP PM ME
+17:17:23 <TD> yeah sorry
+17:17:27 <TD> "pay to this list of outputs
+17:17:40 <jgarzik> a new bitcoin client appears...
+17:17:42 <jgarzik> http://ufasoft.com/files/ufasoft_coin-0.33.tar.xz
+17:17:53 <TD> ufasoft coin was around for a while, iirc, but it's proprietary?
+17:17:55 <TD> or it was
+17:18:30 <isis1> Now I go to a merchant.  I hand over my secret (payment card) to the merchants POS gateway.  The gateway generates an alert, and I know the alert is intended for my client because it uses the bitcoin address generated from the secret, in it's comment field.
+17:18:57 <isis1> After I have the alert, then I post it to a new screen on the client and allow the user to approve or decline the request.
+17:19:40 <jgarzik> TD: that's the ufasoft-coin source code
+17:19:45 <TD> ah ok
+17:20:00 <isis1> If the user approves then a new tx is created as per whatever the requesting merchant asked for.
+17:20:14 <TD> jgarzik: xz?
+17:20:17 <TD> what is xz?
+17:20:31 <jgarzik> TD: the "new gzip"
+17:20:36 <jgarzik> TD: lzma, standardized
+17:20:39 <TD> ah
+17:20:50 <TD> well, crap. i love LZMA but i suspect my tar doesn't know how to uncompress it
+17:21:00 <jgarzik> TD: Fedora and other distros are defaulting to xz compression in rpms.  kernel.org is using .xz, etc.
+17:21:03 <TD>  lzmadec ufasoft_coin-0.33.tar.xz
+17:21:04 <TD> lzmadec: ufasoft_coin-0.33.tar.xz: File format not recognized
+17:21:08 * TD sighs
+17:21:12 <jgarzik> TD: "J" argument to tar
+17:21:25 <jgarzik> tar xvfJ $FILE
+17:21:28 <TD> maybe if i upgrade macos it'll learn how to deal with these :)
+17:21:29 <Eliel> isis1: what's the benefit of this system over just remote controlling the node at home directly from your mobile device?
+17:21:31 <TD> or i can do it on my server
+17:22:28 <gavinandresen> isis1: uhh... too busy right now to figure out if your payment protocol is secure.  But "generates a bitcoin address from the secret" seems like the wrong thing to do, I think you want to broadcast a signature not an address.
+17:23:10 <TD> wow
+17:23:11 <isis1> @Gavin, we still have a signature, just haven't discussed it because it's in the alert body and not the alert comment.
+17:23:16 <TD> seems like ufasoft coin is a pretty huge project
+17:23:37 <isis1> ufasoft is a good wallet, it's multicurrency though.
+17:23:41 <Luke-Jr> Ufasoft made a client?
+17:23:41 <gavinandresen> isis1: and I also think you'll probably save yourself time "doing it right" with a new message type rather than using alert comments....
+17:23:46 <TD> it's a full node?
+17:24:07 <isis1> ufasoft will slow your computer down dramatically though.
+17:24:24 <TD> this isn't the miner
+17:24:53 <TD> seems like some of the code was copy/pasted from satoshis
+17:24:55 <isis1> @gavin, in the long run you're probably right.  However I wasn't sure of the entrance point for a new message type and Alert has all the fields I require.
+17:24:59 <TD> yikes.
+17:25:07 <TD> i hope people don't start mining on this ....
+17:25:38 <Eliel> isis1: could you please explain what benefits the system you're planning provides over what we have now?
+17:25:40 <TD> isis1: i'd suggest studying the code more then. it's not that complicated - just check out PushMessage and the main loop in main.cpp (search for "alert" if you want to find how alert messages are processed
+17:25:48 <isis1> Since I'm only passing these particular type of alerts between clients identifying themselves as OpenPay enabled, I think it will be alright.
+17:26:32 <isis1> I know how alert messages are processed,I'm in the section of code you're talking about right now.
+17:27:13 <L8> does any one have some pdf that I can learn from zero about how bitcoin works?
+17:27:37 <helo> L8: [PDF]
+17:27:37 <helo> Bitcoin: A Peer-to-Peer Electronic Cash System
+17:27:38 <helo> bitcoin.org/bitcoin.pdf
+17:27:39 <isis1> @Eliel, its using a paradigm that would be more comfortable for end users and merchants.  When I'm done there will be a home version, plus an android wallet version, both will be capable of doing it this way.
+17:27:47 <helo> oops, sorry for the sloppy paste
+17:27:59 <L8> thanks :)
+17:28:02 <jgarzik> gah, PM spam starting again
+17:28:07 <jgarzik> what is the IRC magic to block it?
+17:28:12 <jgarzik>  /mode +R something something?
+17:28:13 <isis1> I use /ignore
+17:28:28 <helo> maybe /umode +R
+17:28:29 <jgarzik> isis1: doesn't work if they keep switching hosts, which they do
+17:28:48 <Eliel> isis1: you want to mimic the user interface of paying with a credit card?
+17:28:54 <isis1> True, well at least he's not selling viagra
+17:29:05 <isis1> @Eliel, yes
+17:30:18 <isis1> Software capable of doing it is one piece of the puzzle.  There are some other steps involved as well.  But eventually my goal is to create a payment card network using bitcoins for the funds transfer component.
+17:30:35 <gavinandresen> isis1: So how are merchants and users identified?
+17:30:38 <Eliel> isis1: doing it this way sounds overcomplicated to me.
+17:31:54 <isis1> Merchant is running a bitcoind with a custom RPC command to generate the payment request with information gathered from their CC gateway software.
+17:32:24 <gavinandresen> isis1: right, but my question is "If I get a payment request, how do I know it is from Merchant X and not man-in-the-middle-Y ?"
+17:32:26 <Eliel> isis1: why use bitcoin network at all for this? why not just have the merchant system connect directly with HTTP or such?
+17:32:56 <isis1> I'll explain in a minute Eliel, let me finish with Gavin first...
+17:33:23 <isis1> @Gavin, the request itself is signed.
+17:34:04 <gavinandresen> isis1: ok, so how are merchants identified?  Certificate authority built into your client or something?
+17:34:34 <isis1> That's a possibility in the future but not relevant to how I'm doing it at this time...
+17:34:57 <isis1> A signature can only be generated with the private key right?
+17:35:09 <isis1> Well a valid signature anyways.
+17:35:43 <gavinandresen> what private key?  is there one master private key that all the merchants get and use to sign payment requests?
+17:36:00 <Eliel> you show your own private key at the shop that you have configured as acceptable? and the shop uses that to make the signature?
+17:36:09 <isis1> Yep!
+17:36:14 <isis1> Thanks for saving me some typing.
+17:36:21 <gavinandresen> oh. What stops the shop from stealing that private key?
+17:36:30 <Eliel> (I got tired of waiting you say that :P)
+17:36:36 <isis1> Nothing, which is why it's revokable
+17:37:03 <isis1> Also it's not automatic.  The request comes through but you still have to click "approve"
+17:37:11 <runeks> I'm trying to create a private key in base58 format. I have successfully encoded the private key itself as base58, but the checksum bytes are wrong. aren't the checksum bytes simply SHA256(SHA256(0x80+<32_byte_address>))?
+17:37:18 <L8> if I forgot my passpharse
+17:37:23 <L8> and I have nothing in my wallet
+17:37:27 <L8> can I get a new user?
+17:37:59 <Eliel> runeks: that "address" word gives me a feeling you're doing something unnecessary there.
+17:38:34 <Eliel> runeks: please describe in more detail what this "32_byte_address" means.
+17:38:40 <runeks> oh. i mean 32_byte_key
+17:39:33 <runeks> the 32 byte key must be right, because the first part of the private key corresponds to what brainwallet.org says it should be. so I figure it must be the checksumming step I've gotten wrong (since it's only the last characters in the resulting base58-encoded private key that are wrong)
+17:40:07 <runeks> *first part of private key _in base58 encoding_
+17:40:09 <Eliel> runeks: how many characters are wrong?
+17:40:19 <runeks> it's 5KJvsngHeMpm884wtkJNzQGaCErckhHJBGFsvd3VyK5qMTWmw7V
+17:40:39 <runeks> should be 5KJvsngHeMpm884wtkJNzQGaCErckhHJBGFsvd3VyK5qMZXj3hS
+17:40:51 <isis1> Almost forgot to mention...  The secret to generate the key isn't just the payment card.  It's the payment card+pin.  This allows you to set spending limits for times you are AFK, don't have your smartphone handy or whatever.\
+17:41:14 <runeks> Eliel: so 6 characters
+17:41:26 <Joric> runeks, looks like sha256('correct horse battery staple')
+17:41:46 <isis1> Ideally you would configure all of that with a service provider.
+17:41:56 <runeks> isis1: yep. that's the private key.
+17:42:02 <runeks> don't tell anyone!
+17:43:01 <isis1> In the future I plan to move the signing function to an EMV compatible card and keep the private key truly private.
+17:43:06 <Joric> runeks, try double sha256-ng bytes not hex strings
+17:43:34 <Joric> oh you got 00000000 as checksum i just checked
+17:43:43 <Joric> something went wrong on your side
+17:43:54 <isis1> I just need to figure out how to quickly get a list of unspent txouts for a given address.  That's the ONLY reason I'm going with the alert system now.
+17:44:08 <runeks> i'm writing it in C so it is bytes. I'm using the exact same function to add the "version byte" in front of the data and the checksum to the data as I'm using for the (public key) address, and the address comes out fine.
+17:44:13 <kjj_> isis1: wait, what?
+17:44:21 <Joric> runeks, 5KJvsngHeMpm884wtkJNzQGaCErckhHJBGFsvd3VyK5qMTWmw7V -> 80c4bbcb1fbec99d65bf59d85c8cb62ee2db963f0fe106f483d9afa73bd4e39a8a00000000
+17:44:45 <runeks> Joric: hmm.
+17:45:01 <Eliel> isis1: ... then add an RPC call to do that. There might be a patch for one already.
+17:45:07 <gavinandresen> isis1: OK.  Well, if you trust that the merchant isn't hacked or dishonest and that the merchant->gateway communication is secure, then having the gateway generate a signature from the private key and broadcasting that signature is the right thing to do.  Then your clients just look for messages signed with their keys.
+17:45:13 <Eliel> the shop's bitcoind can do that perfectly well.
+17:45:57 <isis1> Ok let me elaborate on that last one a bit.  Right now as far as I can tell, there is no way to get a list of unspent txout's for an address that is not currently sitting in my wallet.  Thus signing has to be done by an external wallet application.
+17:45:58 <gavinandresen> isis1: you still have the problem of how to combat denial-of-service attacks by somebody flooding your network with bogus signatures, but you could have a master key/signature, too.
+17:46:59 <Eliel> isis1: then fix that by adding that feature, no need to require the user to run a bitcoind with public access to it.
+17:47:44 <jgarzik> bleh
+17:47:45 <isis1> The ideal would be to have an application that says for any given addresses(s) what are then unspent's that total n amount?
+17:47:51 <jgarzik> pondered doing a bitcoin router in C
+17:47:56 <jgarzik> to make block shovelling really fast
+17:48:02 <jgarzik> looks like CBitcoin is quite useless
+17:48:20 <jgarzik> so time for Yet Another Bitcoin Implementation
+17:48:52 <isis1> This way the merchant or his service provider could ask the card for a list of public bitcoin addresses that the card can sign then craft the transaction and hand it to the card.
+17:49:01 <isis1> At which point the card would sign it.
+17:49:04 <Eliel> isis1: it should be reasonably easy to extend bitcoind so it keeps a database of unspent txouts for every address in existence that has any.
+17:49:25 <kjj_> heh.  everything is reasonably easy when you don't have to do it yourself
+17:49:34 <gavinandresen> jgarzik: does language matter?  Seems like pynode running on a box with lots of memory so all blocks are in ram would be plenty fast enough
+17:49:38 <Eliel> kjj_: certainly easier than this alert hack.
+17:49:43 <isis1> @Eliel, unfortunately at the moment that is beyond my ability to do in C.
+17:50:21 <Eliel> didn't someone alraedy write a patch to do this some time ago?
+17:50:32 <gavinandresen> jgarzik: ... or maybe 11 pynodes, with the blocks stored in memcached ....
+17:50:53 <isis1> As far as I know it only returns unspenttx for addresses currently in your wallet.
+17:51:09 <isis1> I'd love to figure out how blockchain explorer does it.
+17:51:17 <runeks> Joric: now it works for me. was messing up wrt. to buffer sizes. thanks! :)
+17:51:21 <Eliel> isis1: checkout bitcoin-abe
+17:51:22 <gavinandresen> isis1: yes, there is no index of arbitrary address to outpoints in the reference implementation.
+17:52:29 <runeks> jgarzik: what do you mean with "block shovelling".
+17:53:40 <isis1> @Eliel that's great, but my requirement is for C or Java.  That's a business requirement from the folks paying the bills on this one.
+17:53:59 <isis1> bitcoin-abe is python
+17:54:43 <isis1> @Gavin, what would be involved in creating an index like that?
+17:54:59 <Eliel> isis1: should be reasonably easy to write a C or Java version of the critical functions.
+17:55:33 <Eliel> isis1: bitcoin-abe is an example of how to do it.
+17:56:06 <Eliel> not a great example, mind you, but it works.
+17:56:26 <isis1> If gavin thinks it's easy and can point me in the direction to get started I'll go that route instead.  But at the moment, everyone I've talked to so far says it's going to require more computing power than we have at our disposal.
+17:56:50 <jgarzik> gavinandresen: pynode script verification is just too slow
+17:57:02 <isis1> Easy =< 40 hours to get a prototype going for a moderately competent programmer.
+17:57:16 <jgarzik> gavinandresen: SignatureHash() requires copying CTransaction to modify
+17:57:52 <jgarzik> for fast block relaying, I would want balls-out fastest implementation  :)
+17:57:58 <jgarzik> C makes the "sendfile block" trick a lot easier
+17:58:10 <kjj_> isis1: get a database package, write a schema, and start reading the block files
+17:58:59 <jgarzik> even if the ref client were willing to change the block file format to match that of the "block" message, it is still a mess to plug sendfile'd data into the current scheme
+17:59:36 <jgarzik> alternatively, you could leave the block file format the same, but send out the header with MSG_MORE.  still very messy for the current ref client.
+17:59:39 <isis1> @kjj_ seems like most of what I need is here, otherwise transactions couldn't validate.  Just wish I could find an entrance point.
+18:00:08 <isis1> How long does it take to scan the blockchain currently for an unspenttx, for instance during the privkeyimport?
+18:00:46 <gavinandresen> jgarzik: oh, 'shovelling blocks' includes signature verification?
+18:00:50 <kjj_> isis1: you can borrow the bitcoin code, but the index you want isn't there, and adding it to the node is probably more work than writing something totally different
+18:01:09 <kjj_> isis1: usually, several minutes to scan the blocks for a new key
+18:01:23 <jgarzik> gavinandresen: if you want to turn around a block, verified
+18:01:30 <isis1> Ideally I'
+18:01:41 <jgarzik> gavinandresen: it is even faster to relay the block without script verification, I grant
+18:02:03 <kjj_> lol.  if you believe the foundation trolls on the forums, there are like 90 people on the board
+18:02:10 <Eliel> isis1: one solution that is hacky and gets slower with big wallets is to temporarily add the addresses in question to the wallet and rescan.
+18:02:27 <jgarzik> another option is a hybrid:  script verify memory pool TX's, and cache the result (signature cache)
+18:02:30 <Eliel> isis1: but I suspect that won't really fly long term.
+18:02:39 <jgarzik> and then DON'T verify any TX scripts not cached
+18:02:49 <jgarzik> that would verify -most- TX's, while resulting in small turnaround time
+18:05:52 <isis1> @kjj_ I'm not sure what the schema would look like on something like that.  Guess I could talk to a data modeler.  We have multiple tx_in's mapping to multiple tx_out's with arbitrary script telling us whether or not is has been spent.
+18:07:01 <isis1> However I guess it wouldn't have been included in a block if it was invalid.  But only looking at blocks and not just tx's leaves us open to a potential double spend since the spend may have occured but not been included in a block yet.
+18:09:02 <isis1> @Eliel, thats a good idea but problematic because it could mix funds if several people were doing it at once.  You would have to create a seperate & temporary wallet, import the keys, scan the block chain, return the unspent tx's and then delete the wallet.
+18:09:44 <Eliel> isis1: look at the schema bitcoin-abe uses. It stores the data into a database.
+18:10:06 <isis1> Remember the ideal for payment processing when you're standing in line is 30 seconds or less.  2 minutes tops, but by then the cashier has probably had you swipe the card 5 times ;)
+18:12:26 <Eliel> isis1: sipa's ultraprune implementation could be a good starting point actually. It only stores unspent txout data. you'd only need to add an index that maps bitcoin-address -> list of txouts
+18:14:08 <isis1> Hmm thats something i never thought of before.
+18:14:15 <isis1> I'll look into it.  Have a link?
+18:14:24 <Eliel> isis1: ultraprune is an optimization that's most likely going into bitcoind 0.8. Improves both disk usage as well as synchronization speed.
+18:14:44 <Eliel> I expect it's in sipa's github repo. I lack a link though
+18:14:53 <jgarzik> and scalability
+18:15:05 <isis1> I'll take a look.
+18:16:25 <isis1> Searched and saw no reference to ultraprune @ github.com/sipa
+18:17:03 <jgarzik> isis1: https://github.com/bitcoin/bitcoin/pull/1677
+18:17:29 <molecular> https://github.com/sipa/bitcoin/tree/ultraprune
+18:19:26 <isis1> TYVM
+18:25:41 <isis1> Dang I wish there was a source map.  I'm trying to follow   uiInterface.NotifyAlertChanged(GetHash(), CT_NEW) so i can do something else with the alert, but it disappears into a black hole at that point.
+18:25:51 <kjj_> grep
+18:26:30 <Eliel> isis1: if you cloned the git repo, use git grep
+18:26:39 <Eliel> isis1: it'll automatically grip all files.
+18:26:43 <Eliel> umm grep
+18:30:33 <TD> jgarzik: you mean like a load balancing proxy type thing? shads was implementing one of those in bitcoinj before he disappeared
+18:30:37 <TD> he did a bunch of optimizations for it
+18:31:23 <jgarzik> TD: a C program that is the bitcoin analogue of a "core / border router"
+18:32:00 <jgarzik> TD: reference client serves this purpose reasonably well, but I think it can be done better with a wallet-free implementation focused purely on tx/block serving
+18:32:03 <TD> what i'd like to see is a program that basically handles relaying of blocks and transactions but doesn't do any processing itself. it'd use a bitcoin node on the backend to ensure it only relays valid stuff
+18:32:06 <TD> yes
+18:32:07 <TD> indeed
+18:32:15 <TD> i wanted to write one. never got around to it
+18:32:38 <jgarzik> TD: well, I would want my beast to verify
+18:32:46 <jgarzik> TD: a signature cache gets you 75% there
+18:32:52 <TD> then how is it different to a regular full node
+18:33:08 <jgarzik> TD: no wallet, several optimizations to increase relay speed
+18:33:16 <TD> why does no wallet make a difference?
+18:33:37 <jgarzik> TD: there are wallet checks in the ref client
+18:33:44 <jgarzik> TD: core router doesn't need those
+18:33:52 <TD> yeah, but i doubt they impact performance much if the wallet is empty
+18:34:55 <jgarzik> of course, I could always strip down the C++ client to bare bones, and change the block file format
+18:35:04 <jgarzik> but it's more fun to write from scratch ;p
+19:03:28 <kjj_> jgarzik: I think you are wrong on the forums.  Clearly, becase one bounty worked, all bountys everywhere for every thing must also work.  QED.
+19:04:01 <jgarzik> ;-)
+19:04:01 <ThomasV> kjj_: someone is wrong on the internet?
+19:04:21 <Diablo-D3> kjj_: best logic ever
+19:05:08 <kjj_> also, I'm surprised that it took several days for them to get around to the "if we aren't right, why is everyone calling us trolls?" argument
+19:07:24 <isis1> OMG what is implementing uiInterface.NotifyAlertChanged ?  This is seriously starting to turn into a rabbit hole for me.
+19:07:25 <gmaxwell> hah
+19:07:40 <gmaxwell> kjj_: more of the foundation thread?
+19:07:47 <kjj_> isis1: qt/clientmodel.cpp
+19:08:29 <kjj_> gmaxwell: totally.  I'm thinking of posting a link to:  http://www.youtube.com/watch?v=dOOTKA0aGI0
+19:08:56 <isis1> Thanks was losing my mind there for a min.  I somehow thought that was only for the GUI client.
+19:09:06 <kjj_> heh.  it is only for the GUI client
+19:20:15 <jgarzik> ultimately the BF furor boils down to "how dare you declare yourselves the spokesman of Anonymous?  Anonymous has no spokesperson, that's the whole point!"
+19:20:31 <kjj_> jgarzik: heh, exactly
+19:20:31 <jgarzik> it's not the bogeyman, but only time and action will prove or disprove that
+19:28:57 <sipa> kjj_, isis1: yes and no, it's also implemented in noui.cpp
+19:31:09 <kjj_> sipa: I don't see it in noui.cpp.  Don't see much of anything in there, really
+19:31:35 <TD> gavinandresen: i'm wondering if you have any estimates on when the pull request backlog might get cleared, if you're going to be able to focus on development full time post-foundation-launch
+19:33:27 <gavinandresen> TD: haven't had time to estimate.  And yes, I should be able to focus on development after a couple of post-foundation-launch technical items get done
+19:34:27 <gavinandresen> TD: there seems to be consensus that a 0.7.1 release should happen soon, to get the URI bug fix released
+19:34:39 <Luke-Jr> gavinandresen: are you doing that or am I?
+19:34:56 <gavinandresen> "We" will do that in mainline
+19:35:09 <Luke-Jr> thanks
+19:36:32 <TD> ok, great
+19:37:24 <kinlo> are there any cpu statum miners?
+19:42:45 * stamit says hello to the high-quality people.
+19:51:30 * helo frowns at his low quality abdomen
+19:58:04 <stamit> first class, second class, third class...
+19:58:24 <stamit> why is it always like that?
+19:58:31 <sipa> how about i'th class?
+19:58:40 <sipa> like the square root of -1
+20:01:34 <stamit> you look like a person of high class, sipa
+20:02:21 <sipa> no no, imaginary class
+20:02:35 <maaku> jgarzik amiller: I pushed a refactoring of the 'bitcoin' sub package of pynode to https://github.com/monetizeio/python-bitcoin
+20:03:29 <maaku> the idea is to separate p2p node and filesystem/database stuff from the basic bitcoin types and protocol logic
+20:04:07 <stamit> sipa: i like those charts, btw. i've looked at them probably hundreds of times
+20:04:08 <maaku> and to refactor it to be a bit more pythonic, rather than a direct port of Satoshi API
+20:05:03 <sipa> stamit: i think they are very useful for the few hours they cost to set up :)
+20:10:10 <TD> hmm
+20:10:17 <TD> speed has been rising steadily since july
+20:10:21 <TD> FPGA upgrades kicking into gear, perhaps
+20:10:22 <gmaxwell> sipa: I still want to see ones for testnet3. :P
+20:11:08 <gmaxwell> TD: even gpu mining is pretty profitable now— would even be profitable at half, so who knows what people have been adding. Used GPUs still sell well on ebay.
+20:11:20 <TD> hmpmh
+20:11:29 <TD> mining isn't supposed to be very profitable :)
+20:11:48 <TD> but yeah i guess it still has to climb to match the doubling of the exchange rate
+20:12:01 <gmaxwell> TD: well thus the increasing hashrate— it's trying for equlibrium...
+20:12:57 <gmaxwell> right, it was unprofitable to gpu mine for just about anyone paying for power at $3 a few months back.. but at $12 it's a little different.
+20:13:38 <gmaxwell> I expect uncertanty about the introduction of ASIC is slowing convergance to unprofitablity.
+20:14:35 <denisx> the rise of the asics are the reason why alot of people do not buy fpgas right now
+20:14:55 <denisx> is the reason
+20:14:57 <sipa> TD, gmaxwell: mining tends to an equilibrium where electricity + hardware costs equal income
+20:15:11 <sipa> but those hardware costs are hard to observe
+20:15:44 <sipa> gmaxwell: right, testnet hashrate
+20:16:42 <sipa> not sure my current algorithm is stable enough for that
+20:18:30 <gmaxwell> sipa: :P thats a little bit why I was suggesting doing it.
+20:18:33 <BlueMatt> TD: so I pushed new copies of the first few commits to a newscripts branch, I havent gotten into the FullPrunedBlockStore stuff yet
+20:19:42 <TD> thanks
+20:20:17 <TD> will take a look in the next few days
+20:20:29 <BlueMatt> sure
+20:21:03 <sipa> gmaxwell: i once did may a version that had a simulated perfectly constant & known hashrate
+20:21:57 <sipa> gmaxwell: bitcoin.sipa.be/simulation
+20:22:01 <sipa> it's outdated though
+20:23:35 <jgarzik> maaku: sigh
+20:24:01 <jgarzik> maaku: it would have been nicer if you would have coordinated a bit more
+20:24:39 <jgarzik> maaku: the clear intention was always to build python-bitcoin -- but you don't build a library with 1000+ gadgets, none of which have an immediate user outside of tests
+20:25:12 <jgarzik> maaku: I would have been more than happy to split out python-bitcoin and take pull requests
+20:28:35 <maaku> jgarzik: this is what i need for my own projects and no ambition beyond that
+20:56:22 <amiller> maaku, do you have a pynode branch that uses your python-bitcoin tools?
+20:56:47 <maaku> yes, but it's got proprietary stuff mixed in with it, so it's not public
+21:01:14 <maaku> i hope to factor that out on its own in the future so i can share it of course, but I've got a lot on my plate already : \
+21:27:12 <yellowhat> could someone be so kind to mine a few (6) blocks testnet3 for me?
+21:29:05 <lianj> yellowhat: maybe better use testnet in a box
+21:29:38 <yellowhat> its just a matter of laizness to be honest. i need my fauchet coins confirmed.
+21:29:49 <lianj> ah ok :D
+21:29:52 <kjj_> ha!
+21:30:01 <yellowhat> also the app i am testing cannot simply be pointed to a custom testnet that would be real work
+21:30:39 <lianj> testnet in a box isnt custom
+21:31:46 <gmaxwell> yellowhat: testnet3 is actively mined.
+21:32:26 <yellowhat> it is? well, going to sleep then did not get enough in the last days. maybe someone will mine while i sleep if its actively mined
+21:35:25 <gmaxwell> yellowhat: er, how many blocks do you see?
+21:35:38 <gmaxwell> 31715
+21:38:07 <yellowhat> im on height 31715 no blocks last 15 minutes at least
+21:43:50 <jgarzik> getheaders 42001 to 00000000000000000000
+21:43:52 <yellowhat> great a block :)
+21:43:58 <jgarzik> cool... somebody is actually using getheaders on mainnet
+21:45:59 <lianj> which useragent?
+21:46:52 <sipa> jgarzik: BitcoinJ does
+21:47:01 <sipa> for blocks before wallet creation

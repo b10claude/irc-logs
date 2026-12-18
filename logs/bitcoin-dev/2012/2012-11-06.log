@@ -1,0 +1,486 @@
+01:55:15 <etotheipi_> sipa, I don't know what you mean about "unbalanced tries"... a 256-fanout trie will require 32 hops to get to a leaf, no matter how the data is distributed... a PATRICIA or DlB or Hybrid tree will be considerably less (probably only a few hops), and the worst a mischievous person can do is require you do to more hops on some sub-branches ...
+01:56:02 <etotheipi_> sipa: but it would be a lot of work for them to take your runtimes on that branch into territory that you were already comfortable with... 32
+01:56:56 <etotheipi_> In reality, with a PATRICIA tree, you're probably doing 5-6 hops, maybe 7 or 8 if the UTXO space jumps up a copule orders of magnitude
+01:57:29 <etotheipi_> and those top 3 or 4 levels can be cached
+01:57:47 <etotheipi_> they won't change like a binary tree would (which can rebalance and shift your nodes around in and out of the cache)
+01:58:12 <amiller> you're thinking of this as a data structure in ram, and that's probably not going to be the case
+01:58:23 <etotheipi_> uh oh
+01:58:37 <etotheipi_> eto and amiller on the same IRC channel talking about data structures
+01:58:39 <etotheipi_> run!
+01:58:48 <amiller> it's a logical data structure, because we're just talking about what you have to do to compute and _validate_ the updated root hashes
+01:59:07 <etotheipi_> why can't patricia trees be disk-based?
+01:59:38 <amiller> well the thing is neither patricia tries nor binary trees are efficient on disk
+01:59:54 <etotheipi_> probably true, but probably unavoidable
+02:00:08 <amiller> if you want random access disk efficiency you'd want a b-tree, which is problematic because we'd have to pick one cache size for everyone
+02:00:27 <amiller> if you are a full validating light-client
+02:00:38 <amiller> you do not need to perform random accesses
+02:00:47 <etotheipi_> but at the very least, the top few levels of the Patricia tree can be cached into RAM
+02:00:51 <amiller> you can let the network feed you the right answers
+02:00:54 <etotheipi_> which would dramatically reduce random accesses
+02:01:13 <etotheipi_> if you're usually only making 5-6 hops but 3-4 are cached...
+02:01:38 <etotheipi_> (er... 4 is a bit much)
+02:02:43 <amiller> do you agree that a) after-the-fact validation and b) random access queries are two different algorithms / use cases and the ideal data structure for one may be worse for the other?
+02:02:49 <etotheipi_> but I'm sure the same cache optimization is still avialable for the binary trees
+02:03:32 <etotheipi_> no, I haven't seen that distinction... unless I misunderstood you
+02:04:03 <amiller> it's crucial, so let me try rephrasing it so that distinction comes across
+02:08:38 <amiller> uh, well lets just say that there are a variety of different size clients on the network
+02:08:47 <amiller> some of them may have enough memory to hold the UTXO set
+02:08:59 <amiller> but many of them may have a smaller size amount of memory
+02:09:24 <amiller> and in addition to having a finite amount of memory they may have various caches
+02:09:45 <wizkid057> how about a distributed hash table? :D
+02:10:03 <amiller> the whole point of doing this merkle tree commitment thing is that it becomes possible for a node with memory limit m < M (utxo set size) to perfectly validate each transaction
+02:10:33 <etotheipi_> amiller, correct (following you so far)
+02:10:33 <amiller> if you have less memory than the UTXO set, then you are going to rely on an untrusted service (like the distributed p2p network itself) to provide you with answers, but you're going to check them yourself
+02:11:20 <amiller> so if you only have memory m, and the utxo is size M, then you are definitely not going to store a binary tree with pointers
+02:11:45 <amiller> but what then is the optimal strategy to validate transactions?
+02:12:23 <etotheipi_> amiller, one of my points about PATRICIA trees was that those light nodes can easily store the small subtrees
+02:12:35 <etotheipi_> and only need to retrieve the hash information for each node that leads up to that subtree
+02:12:41 <etotheipi_> to do that validation
+02:13:16 <etotheipi_> in fact, one of my concerns with the binary tree, is that all subnodes of a given address may be distributed across multiple sub-branches
+02:13:16 <amiller> that validation involves computing a lot of hashes
+02:13:38 <etotheipi_> I don't know how you would even specify that, or communicate it... without specifying a lot of other information the node doesn't need
+02:14:27 <amiller> what i want to optimize is, for validation, and with memory size m, what's 1) the minimum number of hashes you have to recompute, 2) what's the least amount of network access you need to have, and 3) what's the fewest number of i/os you need
+02:14:40 <etotheipi_> well, let me state that a little better:  it's going to be complicated for one network node to communicate to another, that its address owns N UTXOs, and here's where they are on the tree
+02:16:33 <etotheipi_> amiller, by those metrics, I agree that trie-based structures are weaker (unless there was a good associative hashing algorithm available)
+02:16:36 <amiller> every chunk of blockchain is a linear sequence of insertions or deletions to the utxo, and validation means checking that each one is valid and that the root hash after every sequence is correct
+02:17:50 <etotheipi_> amiller, quick verification:  is this tree keyed only by address?  address||outpoint?
+02:18:13 <etotheipi_> I originally proposed keyed by address, and then that leaf would hold the hash value of a subtree
+02:18:42 <etotheipi_> if it's keyed by address||outpoint , then the nodes are sorted by address first, but the leaves are the UTXOs
+02:19:05 <etotheipi_> but yes, I understand your comments about validation
+02:19:09 <amiller> hm, no i definitely haven't been thinking of it that way, but i acknowledge that that was around from the beginning
+02:19:31 <amiller> i am tending to think of it keyed by txid|idx and that's all
+02:19:37 <amiller> except that i'm also interested in having arbitrary keys
+02:19:42 <amiller> in which case address could be one of them
+02:20:03 <etotheipi_> well, I didn't mean "address" literally, it would basically be "txout script"
+02:20:06 <amiller> so there would be two leaves for each utxo, one for txid|idx, and another for addr
+02:21:44 <etotheipi_> I just want to make sure we're on the same page in this regard
+02:22:07 <etotheipi_> I originally proposed a master tree that is keyed by address (script) and the leaves are addresses (scripts)
+02:22:17 <etotheipi_> and that those leaves contain the root hash of a sub tree
+02:22:45 <amiller> i don't think it makes any difference for my analysis so i'll try to switch to thinking about it in your terms
+02:22:54 <etotheipi_> I realized that with a trie-based tree... you could have addr|outpoint and then all outpoints for a given address would be nicely contained in the subtree
+02:22:56 <amiller> the most important thing is that the addresses are controlled by arbitrary users
+02:23:13 <etotheipi_> okay
+02:23:15 <amiller> so i am only really focusing on the master tree since i'm going to assume there's no address reuse
+02:23:30 <etotheipi_> why can you assume that?
+02:24:05 <amiller> well, by default because it's a worst-case and because it's under the control of users
+02:24:25 <etotheipi_> oh, I thought you were making a simplifying assumption...
+02:24:34 <etotheipi_> okay... well carry on
+02:25:31 <amiller> so if you have memory m < M  (M is the number of unique address in the master tree)
+02:25:39 <amiller> how to use that memory most efficiently?
+02:25:48 <amiller> well first of the root node is going to change with every single update, guaranteed
+02:25:59 <amiller> so you can avoid recomputing it twice
+02:26:25 <amiller> some times you branch left sometimes you branch right, suppose that in the worst case the modifications alternate
+02:27:11 <amiller> if you wanted to avoid recomputing that hash twice, you could just store it in memo table of already-computed node->hash(node) entries
+02:27:29 <amiller> so here's what i think is the best solution
+02:27:42 <amiller> when you ask the network for the validation data
+02:28:25 <amiller> it gives you a node, and (here's the fun part) a look ahead number that tells you when you're going to need to look at that data again!
+02:28:46 <amiller> you validate the data the first time by checking that it matches the hash you're expecting
+02:28:56 <amiller> then you insert it into a priority queue
+02:29:09 <etotheipi_> okay, now I lost you,
+02:29:15 <etotheipi_> let me ponder what you said for a minute
+02:30:01 <amiller> performing validation involves receiving a stream from an untrusted peer, as well as maintaining a priority queue of pre-validated nodes - and at each step you either read from the front of your priority queue, or from the next element in the stream
+02:31:00 <etotheipi_> you're talking about:  you have a root hash that you know is correct (because it was in the longest chain coinbase), and you have the hash of a node you want to confirm is part of that tree
+02:31:41 <amiller> uh it's slightly more than that let me rephrase the last part of what you said
+02:31:58 <etotheipi_> okay, I didn't start at the same place as you
+02:31:59 <etotheipi_> :)
+02:32:35 <amiller> you have the root hash you know is correct, and you also have an element to insert, and you want to determine the correct root hash that results from inserting that element
+02:33:43 <etotheipi_> I didn't think was a problem that needed to be solved
+02:33:57 <amiller> lets do it the other way then and maybe it will be clearly
+02:34:20 <amiller> you have a root hash you know is correct, and you have an element to remove, and you want to determine the correct root hash that results from removing that element (which includes checking that the element is in there)
+02:35:28 <etotheipi_> I guess I'm confused, because I didn't envision this to be a problem that was in our problem space:  if you're not storing the UTXO whole tree, then you're a lite node, and your goal is just to verify the "state" of the tree at a given block, not modify that tree
+02:35:46 <amiller> a block is a patch to the tree
+02:36:02 <amiller> it has a sequence of updates and a new root hash
+02:36:18 <amiller> and even the lite client needs to verify that the root hash matches the correct updates
+02:36:18 <etotheipi_> understood
+02:36:46 <etotheipi_> yes, it needs to verify correctness at a static moment in time (one particular block), but it doesn't need to predict the root hash for the next block
+02:37:42 <amiller> so verifying correctness involves effectively simulating the update
+02:37:43 <etotheipi_> it already has a mechanism for knowing that it has the correct subset of UTXOs (a verified root has for block N-3, and then 3 blocks of which each TX can be verified)
+02:38:23 <amiller> i don't know what you mean by subset of utxos
+02:38:45 <etotheipi_> the lite node cares about some subset of UTXOs (probably the ones relevant to its own wallet)
+02:39:26 <amiller> no the lite node needs to confirm that the new root hash is correct, given the previous root hash and the current sequence of updates
+02:39:42 <etotheipi_> I don't agree
+02:39:47 <amiller> even a lite node needs to be able to tell the difference between an invalid block and a valid block
+02:39:51 <amiller> otherwise it is unsafe to mine with
+02:39:58 <amiller> or to purchase mining power
+02:40:20 <etotheipi_> something is definitely awry here...
+02:40:27 <etotheipi_> perhaps a root of our disagreement
+02:40:54 <etotheipi_> a lite node does not need to compute/predict and then verify the next root hash
+02:41:36 <etotheipi_> it simply gets the verifiable, relevant branches for its wallet at block N, as a replacement for downloadimng the entire global blockchain history up until t that point
+02:41:46 <amiller> so it doesn't fully validate new blocks
+02:42:05 <etotheipi_> after that, it can carry on downloading new blocks as they come up
+02:42:13 <etotheipi_> and verify them against headers to know that they are legit
+02:43:14 <etotheipi_> it doesn't need to do the ECDSA validation, it only needs to know that the transactions in those blocks relevant to its wallet are valid
+02:43:22 <amiller> my definition for a "lite node" is a node that performs full validation but potentially has a very small amount of ram and disk
+02:43:50 <etotheipi_> that definitely was not my definition...
+02:43:56 <amiller> okay
+02:44:03 <etotheipi_> I figured if you're doing full validation, it's because you have enough disk space to hold the UTXO tree
+02:44:19 <amiller> my point is that's an unnecessary assumption
+02:44:21 <etotheipi_> well wait, what is "full validation"?
+02:44:31 <amiller> you can perform full validation even if you don't even have a disk at all
+02:44:34 <etotheipi_> validating every transaction, even ones that are not relevant to yoU?
+02:44:42 <amiller> yeah
+02:45:21 <etotheipi_> that doesn't sound very "lite"... how can you do that without having the whole the UTXO tree?
+02:45:33 <amiller> that's the whole point of a merkle tree!
+02:45:38 <amiller> let me explain this out
+02:45:49 <etotheipi_> okay, and I'll brb (like 3 min), keep talking
+02:46:29 <amiller> so lets just talk about a single insertion operation. the client knows the initial root hash, and the element to insert, and wants to compute the correct root hash
+02:46:47 <amiller> it receives a 'Validation Object', which is just a chunk of data from an untrusted peer
+02:47:25 <amiller> the validation object consists of the data you would visit if you traversed the tree in order, the root node first, followed by the either the left or right child, and so on - the branch down the tree to the end
+02:48:10 <amiller> you check that each piece of node data matches the hash - starting from the root hash, you're guaranteed to have the hash of the next piece of data you're expecitng
+02:48:27 <amiller> on the way down to the leaf, you put the node data in a stack because you're going to need it again on the way back up the tree
+02:49:01 <amiller> when you get to the leaf, you can check that you're not inserting a duplicate element, and you have all the data in your stack you need to compute the new root hash
+02:49:42 <etotheipi_> so you're talking about dynamically downloading from peers, the data you need to do full validation, as you find out you need it (as opposed to having it all on hand)
+02:49:43 <etotheipi_> ?
+02:50:17 <amiller> yes, that's what i call an O(1)-storage full validating client
+02:50:33 <amiller> but if you have m < M amount of memory, you sohuld store as much validation yourself as you can and make the best use of it
+02:51:10 <amiller> instead of just downloading a block from a peer, you download a block + a validation support kit
+02:51:57 <etotheipi_> okay, now your original thing about "identifying the next time a node owuld be updated"
+02:52:00 <etotheipi_> makes sense
+02:52:17 <etotheipi_> I just didn't realize this was a problem we were solving...
+02:52:28 <etotheipi_> it's a good problem to solve, I just had never thought about it
+02:52:40 <etotheipi_> you've clearly been thinking about this stuff a lot more than me :)
+02:52:47 <amiller> the best name for this problem is "batch transaction validation"
+02:53:01 <amiller> and it is _THE_ problem to solve (this is perhaps a good time to debate that though!)
+02:53:27 <amiller> batch transaction validation is what you need to do to catch up if you've been asleep for a while, it's what you need to do to catch up from a checkpoint in the distant past, including a backup you created for yourself
+02:53:33 <etotheipi_> to allow mining to continue by laymen even when UTXO tree gets too huge for most?
+02:53:49 <etotheipi_> err... full validation
+02:54:00 <amiller> yes precisely
+02:54:11 <amiller> it's also what you need to do to deal with a proposed fork
+02:54:36 <amiller> most of all, it's what's needed for responsible mining
+02:54:40 <amiller> imagine you're on gpu max
+02:54:44 <amiller> and you're just going to pay someone to mine on blocks for you
+02:54:50 <amiller> you must not pay them if they mine on an invalid block!
+02:54:52 <etotheipi_> btw, I don't know anything about gpu max
+02:55:01 <amiller> just say it's outsourced mining
+02:55:41 <amiller> you could have a big mining rack at a colocation and you can check up on it by doing full validation on your phone every night
+02:56:14 <amiller> but yeah, full validation for lite nodes
+02:57:09 <etotheipi_> ambitious, but good
+02:58:09 <etotheipi_> okay, so at least we're starting at the same place now
+02:58:14 <amiller> phew :D
+02:58:30 <etotheipi_> and just in time for me to leave for 20 min :-/
+02:58:32 <amiller> all these months, i had no idea that was where we were differed
+02:58:33 <amiller> :p
+02:59:12 <etotheipi_> well you were thinking much further ahead than me
+02:59:24 <etotheipi_> or bigger, rather
+03:00:03 <etotheipi_> I had only thought about "lite nodes that would like to get their state with the security of downloading the entire history, without actually downloading it", and "full-pruning nodes that maintain the whole tree"
+03:00:57 <etotheipi_> I didn't consider your thing even possible (but hadn't even tried to think about it)
+03:01:16 <etotheipi_> brb
+03:10:22 <da2ce7_d> I just wanted to check with the crypto experts here, is this idea sane: http://pastebin.com/rC3eAe4N
+03:12:31 <helo> could a bitcoin-backed currency be created by an organization by issuing btc-denominated bills with the backing bitcoin addresses, with people scanning the bills and checking the backing address's balance when accepting?
+03:13:37 <lianj> its not a bitcoin then, just bitcoin backed
+03:14:18 <helo> for every-day low-valued cash purchases, it seems like a good way to allow bitcoin to be used widely for everyday transactions without driving fees up
+03:14:32 <helo> with actual bitcoin transactions
+03:15:05 <xenland> helo: Very possible, already done, cassicus coins, Bitcoin checks, etc
+03:15:20 <maaku> helo: you mean like this: http://printcoins.com
+03:15:29 <xenland> http://www.youtube.com/watch?v=DR_zDrzhPgE
+03:15:42 <helo> hard to buy a hamburger with a cassicus
+03:15:47 <xenland> yep
+03:15:54 <helo> maaku: not like that, without the private key
+03:16:13 <helo> maaku: just a bitcoin address showing that the backing funds have no been moved
+03:16:19 <xenland> You need the privatekey, or its just pointless
+03:16:26 <maaku> helo: then what's the point?
+03:16:35 <helo> the issuing organization issues them and ensures they stay backed
+03:16:38 <xenland> Might as well use fiat
+03:16:58 <xenland> helo:Bitcoin block chain insures they are backed
+03:17:04 <xenland> hence privatekey is needed
+03:17:22 <maaku> helo: what's preventing counterfeiting?
+03:17:23 <helo> and makes money on small exchange fees when someone wants to exchange the bills for actual btc
+03:17:35 <lianj> he means a bitcoin backed token
+03:17:37 <helo> maaku: trust in the issuin organization
+03:17:42 <helo> issuing
+03:17:52 <helo> exactly like a gold-backed paper currency
+03:17:53 <xenland> Why exchange bills for actual btc when you have the privatekey to the BTC no need to exchange
+03:17:57 <helo> but bitcoin-backed
+03:20:04 <helo> generally i think bills like the one below is expected to becone a bitcoin transaction when it is claimed by the receiving party
+03:20:19 <helo> *the ones on printbitcoins.com
+03:22:38 <helo> we know bitcoin can't completely replace the transaction volumes of major financial institutions because of blockchain space
+03:24:50 <amiller> something that's been bugging me a lot very recently is that almost anything you can do with a bitcoin requires a lot of trust in the other party
+03:25:13 <xenland> amiller: Bitcoin needs a better Web of trust/rating system seriously
+03:25:22 <amiller> except for a face-to-face transaction where you wait an hour before disengaging, in any exchange some party has to go first
+03:25:23 <xenland> Invite only Web of trust dosen't work  hehe
+03:26:13 <amiller> bitcoin is digital money, in the style of gold
+03:26:28 <amiller> and any economist will tell you that money solves an efficiency problem with barter, specifically the "double coincidence of wants"
+03:26:38 <amiller> does digital money solve the same problem for digital barter?
+03:26:52 <amiller> the problem with digital barter isn't that its inefficient, it's that it's impossible or at least insecure
+03:28:13 <vazakl-> digibarter
+03:28:48 <amiller> the problem of associating reputation/trust with pseudonyms is more fundamental than the problem money solves, and it's also orthogonal since even perfect money doesn't solve it
+03:29:18 <vazakl-> true
+03:30:13 <vazakl-> trusting WoT ratings might have 0 benefit.. once someone gets enough rep theyre happy to cash it in for an epic scam (pir8)
+03:30:36 <vazakl-> or even a disadvantage (my rep is higher than yours, give me a discount or ill penalize your rating!)
+03:33:07 <amiller> i like the idea of a credit graph rather than a ratings graph, since i don't see any way that ratings can't be gamed, but then we're basically talking about ripple (or, effectively, colored coins)
+03:34:16 <xenland> a credit graph is a great idea in comaprison then a simple number
+05:14:52 <amiller> i wonder if proof-of-work can be used to straight-up solve prisoners dilemma
+05:15:29 <amiller> "we are a way for the cosmos to know itself"
+05:17:04 <amiller> the blockchain as a whole is a proof-of-work
+05:18:15 <amiller> but while individual blocks are embarrassingly parallel, a long chain of blocks isn't - that requires communication
+05:18:29 <amiller> communication isn't so hard, at least within a macine or a data center
+05:18:34 <amiller> but more than communication, it also requires cooperation
+05:19:28 <amiller> it's proof of work that could have been used for something else but wasn't, it's evidentially directed towards a self-reflective process
+05:48:39 <xenland> Or stop sending people to prison
+05:49:23 <xenland> 1 year of forced education usual outweighs locking someone up for a 1 year
+05:49:34 <xenland> problem solved hehe :P
+05:51:59 <senseless> i thought that's what electroshock therapy was for
+05:52:42 <xenland> heh
+05:52:54 <xenland> probubly quicker too
+06:08:27 <amiller> the southhampton strategy for iterated prisoners dilemma
+06:08:31 <amiller> involves a "self recognition" dance
+06:09:16 <amiller> which technically violates the assumption that the prisoners are not allowed to communicate with each other
+06:11:12 <andrew12> so when will bitcoin 1.0 release? when it is verified that all of its functions work (e.g. block reward halving)
+06:11:16 <andrew12> ?
+06:19:33 <xenland> I think Bitcoin is following the usual version number patterns
+06:20:09 <xenland> http://en.wikipedia.org/wiki/Software_versioning
+06:22:08 <xenland> based off the developers way of speech I think they will make it 1.0 when its ready for mainstream public fancial use, there is some issues stilll like huge block chain makes it harder and harder/longer and longer to verify things in bitcoin
+06:22:30 <xenland> well thats kind of fixed now but stuff like that
+06:25:08 <robbak> It seems to me to be a rather ugly crock to have two comlpetely different build systems for the qt gui and the CLI daemon. Am I alone there?
+06:26:00 <Luke-Jr> they're two different clients
+06:26:13 <Luke-Jr> just lacking a proper abstraction layer around the core/shared codebase
+06:28:01 <robbak> OK. It is less of an issue now that there is a console on the debug window to run commands on, anyway.
+06:40:41 <SupaDupa> something something in the month of may
+06:40:49 <SupaDupa> Bitcoiners like my ePenis cause it's REALLY big
+06:42:37 <Ssateneth> /popcorn
+06:42:51 <SupaDupa> Bitcoiners are only good for 3 things
+06:42:54 <SupaDupa> Scamming
+06:42:57 <SupaDupa> Thieving
+06:43:01 <SupaDupa> and Vaginas
+06:43:24 <xIsalty> really supa
+06:43:26 <xIsalty> this channel
+06:43:31 <xIsalty> back to #btc-e
+06:43:39 <SupaDupa> lol
+06:43:40 <xIsalty> Im watching
+06:43:49 <SupaDupa> Bitcoiners are stupid
+06:43:53 <SupaDupa> and I don't respect them
+06:43:55 <Ssateneth> like you
+06:43:57 <SupaDupa> I just scam them
+06:44:07 <SupaDupa> you're talking to me about stuff
+06:44:09 <SupaDupa> why?
+06:44:15 <SupaDupa> I'd much rather see the bitcoins
+06:44:29 <SupaDupa> that's right bitch
+06:44:32 <SupaDupa> now open your wallet
+06:44:37 <SupaDupa> and show me your bitcoins
+07:03:07 <phantomcircuit> jgarzik, plz2bansupadupa
+07:10:33 <SupaDupa> why for to make ban me?
+07:14:00 <Detritus> your trollfu is weak
+07:27:34 <SupaDupa> stfu and sell me bitcoins Detritus
+07:29:39 <SomeoneWeird> no u
+07:32:10 <SupaDupa> the fuck
+07:32:27 <SupaDupa> why would I want bitcoins if I had bitcoins to sell
+07:33:33 <SupaDupa> gtfo wizkid
+07:33:38 <SupaDupa> you arn't a dev
+07:33:46 <SupaDupa> ya fuckin right read error
+07:33:50 <SupaDupa> you are bad at reading
+07:34:07 * wizkid057 tries to kickban...
+07:34:56 <xIsalty> lol
+07:35:15 <SupaDupa> haha can't do
+07:35:17 <SupaDupa> muhahahha
+07:35:20 <SupaDupa> stupid non dev
+07:35:31 * SupaDupa points and laughs at wizkid057
+07:36:10 <xIsalty> I have a bet for bitcoin-devs, I bet that you cant build the gui version of bitcoin on windows, and if you can well done :-D.
+07:36:31 <wizkid057> isnt their already a windows GUI ? :P
+07:36:41 <SupaDupa> he means build from source
+07:36:47 <SupaDupa> you can't do cause you scrub
+07:36:47 <xIsalty> you cant build it yourself
+07:36:51 <SupaDupa> he's calling you one
+07:36:55 <xIsalty> its hard work
+07:37:09 <xIsalty> which is why the dev team gave up on it
+07:37:19 <xIsalty> uses nix from now
+08:26:52 <sipa> amiller, etotheipi_: can we schedule a point in time to discuss authenticated utxo sets, which doesn't require me to wake up at night? (i.e., before 1am cest)
+08:29:32 <sipa> oh, cet now
+08:31:59 <sipa> xIsalty: most important reason is that no core devs use windows, and gitian uses cross-compilation
+08:32:20 <xIsalty> is it easier
+08:32:52 <sipa> what easier than what?
+08:33:09 <xIsalty> building on windows
+08:33:29 <sipa> you haven't answered my question
+08:33:35 <xIsalty> oh sorry
+08:33:46 <xIsalty> is cross compilation easier than building on windows ?
+08:34:46 <sipa> well, since gitian only runs on ubuntu, there is no question of easier... it's just the only option for the release binaries
+08:35:26 <xIsalty> fair enough
+08:35:57 <sipa> and because of that, only the cross-compilation part is maintained
+09:18:05 <xenland> Whats the command to ping my Bitcoin node to send me X amount of blocks?
+09:31:03 <sipa> xenland: getblocks will make it reply with a list of blocks it knows
+09:31:21 <sipa> xenland: getdata is then issued for each that isn't known yet
+09:35:41 <xenland> sipa: thanks mate
+10:14:48 <abrkn> anyone know an escrower online?
+10:14:52 <abrkn> damn timezones
+12:06:13 <robbak> dev q: I've got a small change that I'd like to have looked at.
+12:06:35 <robbak> Where the make file tries to make leveldb, it hardcodes the make command line.
+12:06:53 <robbak> FreeBSD tries to use the stock make, which fails. It needs to run gmake.
+12:07:17 <robbak> This is all sorted out if you use $(MAKE) in the coded line.
+12:07:50 <robbak> If that will not cause problems for other un*cies, should it be done?
+12:17:41 <robbak> I've got a pull waiting for me to click on the send button, if it is worth it.
+12:19:04 <sipa> robbak: if you submit it, matt's pulltester will try building
+12:19:20 <sipa> if it doesn't break anything on supported platforms, i have no problem merging
+12:20:39 <robbak> OK, I'll give it a shot. Test build just finished happily, and the test program runs error free. Let's see what happens.
+15:09:05 <[MOFO]> ur fuckin gay
+15:09:09 <[MOFO]> jeff garzik
+15:14:49 <jgarzik> for SupaDupa
+18:51:34 <jgarzik> huh
+18:51:43 <jgarzik> my detect-incoming-payment code works after all
+18:51:47 <jgarzik> it was the test that was broken
+19:03:05 <maaku> beware: Virtual machine used to steal crypto keys from other VM on same server: http://arstechnica.com/security/2012/11/crypto-keys-stolen-from-virtual-machine/
+19:05:26 <drizztbsd> maaku: is kvm vulnerable?
+19:05:47 <_dr> 'in which attackers crack a private key by studying the electromagnetic emanations' whatnow?!
+19:06:19 <drizztbsd> like the xbox360 glitch hack :P
+19:07:09 <maaku> The paper used Xen, but unless KVM specifically protects against this, it'd be vulnerable too
+19:07:56 <_dr> i think it's a hoax
+19:08:31 <maaku> _dr: it's a published paper that passed peer review; do you have a reason to think it's a hoax or are you trolling
+19:09:10 <_dr> maaku: from this short synopsis i'd say its a hoax
+19:09:42 <_dr> how can you get 'fragments of the cryptographic(?) square and multiply function' just by looking at what cache lines get evicted from cache
+19:12:16 <maaku> Read the paper; there's a whole section on that: http://www.cs.unc.edu/~reiter/papers/2012/CCS.pdf
+19:12:20 <_dr> ok, it's kind of a xen bug
+19:12:24 <_dr> http://blog.cryptographyengineering.com/2012/10/attack-of-week-cross-vm-timing-attacks.html
+19:13:30 <maaku> It's not a bug, unless by bug you mean "xen doesn't automatically kill performance by clearing the cache on each process switch"
+19:13:56 <abrkn> anyone able to send some testnet btc?
+19:14:25 <abrkn> mwbQ9LRrWtW1gaXNyReKmdJ5M7FjzBHeKr
+19:14:29 <_dr> maaku: not that part. i mean the part where you can preempt other vcpus
+19:15:40 <_dr> but it's amazing they can determing which of their level1 instruction cache data has been preempted
+19:15:41 <abrkn> faucet is down...
+19:16:43 <maaku> _dr: it doesn't preempt other vcpus. it's just normal process scheduling
+19:17:20 <_dr> maaku: yes it does, they use a dedicated vpu that issues interrupts (which in turn makes xen give priority to their other vcpu)
+19:17:52 <_dr> because they have to regain the cpu pretty fast from the victims vcpu
+19:18:04 <abrkn> gentlemen... anyone able to send some testnet money?
+19:18:45 <maaku> that increases signal-to-noise, but the side-channel attack still exists
+19:19:28 <_dr> but kinda with p_success = 0
+19:20:11 <_dr> otherwise the other vcpu will preempt all instruction data from the level one instruction cache (which is about 32kb), then no attack is possible
+19:20:55 <_dr> doesn't change that fact that the attack is pretty ingenious :)
+19:21:49 <maaku> not necessarily--there's a long tail of situations where natural interrupts occur (incoming network packets, for example), and the attacking vm only has to keep priming the cache and waiting
+19:22:11 <drizztbsd> I can register to linode and sniff bitcoin keys :P
+19:22:42 <_dr> drizztbsd: the attack is pretty much tailored for elgamal
+19:23:10 <drizztbsd> but it's not impossible
+19:23:17 <maaku> and for high-use keys
+19:23:33 <maaku> you need to observe many signatures before you reconstruct
+19:23:56 <_dr> makes me wonder why such attacks haven't been done earlier
+19:24:14 <_dr> i assume you can just allocate huge chunks of memory and search them for 'high entropy'
+19:25:11 <drizztbsd> entropy used to generate the key
+19:25:19 <_dr> or do you guys memset with zero before free ;)
+19:25:49 <drizztbsd> lol maybe openssl does it
+19:36:36 <uvelol> Hi! I can't understand, who creates task for bitcoin miners?
+19:36:54 <_dr> does bitcoin? addresses should be easily detectable in memory
+19:37:29 <sipa> uvelol: in mining pools, the pools; otherwise typically a local bitcoind
+19:38:01 <uvelol> sipa: and who gives tasks to those pools?
+19:38:38 <sipa> nobody
+19:38:45 <uvelol> as far as I understand, bitcoin is global, but decentralised? Am I right?
+19:38:50 <sipa> yes
+19:39:21 <sipa> they choose their own work, basically
+19:39:31 <sipa> and cryptography is used to prove they did the work
+19:39:54 <uvelol> So, I can create my pool which will be solving travelling salesman problem?
+19:40:10 <sipa> no
+19:40:32 <sipa> the problem is "low hash resulting from double-sha256'ing contructed block header"
+19:42:38 <uvelol> http://blockexplorer.com/ and these are ALL the transactions of the whole bitcoin system listed?
+19:43:44 <uvelol> and >Total BTC means that someone has sent to another person 4145 bitcoins or 41450 dollars?
+19:45:59 <_dr> not neccessarily. it means that the last block records N transactions, in which 4145 bitcoins have changed addresses/'owners'
+19:46:00 <uvelol> And what if someone gets 500,000 bitcoins and then sinks his or her hard drive in acid?
+19:46:20 <_dr> then they're gone if he didn't back up his wallet
+19:46:33 <uvelol> _dr: But there is limited amount of bitcoins.
+19:47:02 <uvelol> Will that mean that there are now only 20.5 million bitcoins total possible?
+19:47:13 <_dr> yes
+19:50:39 <uvelol> uh, and what if two miners, one in UK, another in USA got the same task in different bitcoin pools and solved it simultaneously?
+19:54:16 <_dr> uvelol: see paragraph 4 https://en.bitcoin.it/wiki/Block_chain
+20:00:58 <uvelol> So, if I understand correctly, I can now about all payments that were made to some person P if I know his wallet number?
+20:06:54 <D34TH> whats the best pushpool right now
+20:07:12 <_dr> uvelol: a wallet has multiple addresses
+20:07:33 <_dr> basically, if i sell something to you, and you sent money to my address you know my address
+20:07:58 <_dr> but i can generate a new address, send my money there and you wouldn't know whom the new address belongs to
+20:10:07 <uvelol> _dr: but you will have to use your new address in future. and then I will be able to see where you've transfered that money that I've sent to you. Is it true?
+20:11:19 <_dr> uvelol: but how can you know that I own that new address? maybe i've bought something and the address belongs to someone else
+20:11:50 <_dr> all you can see is that the money you to my address is going to some new address
+20:17:37 <uvelol> _dr: so, if I owned some address A, and some FBI guys were interested in catching me, and I transfered Btc from wallet A to another wallet A1, then from A1 to A2, .... to An and then bought pizza delivery with my An wallet, than I would be caught?
+20:23:12 <helo> uvelol: yes, because they'd have a trojan installed on your machine, and would know all of your addresses
+20:23:40 <helo> or no, because they couldn't link the addresses to you
+20:24:07 <gavinandresen> is it illegal to buy pizza where you are?
+20:25:20 <uvelol> gavinandresen: no, I'm thinking about the problem when you have a public wallet, which is compromised and you have to convert your bitcoins to something real without being caught
+20:25:58 <gavinandresen> lots of people have thought about that problem; see all of the threads in the bitcointalk forums about 'washing' or 'laundering' bitcoins
+20:26:27 <gavinandresen> there are even some services that say they'll wash your coins for you.  Some of them are probably not even scams....
+20:27:12 <gavinandresen> And note that we don't claim that bitcoin is anonymous, just that you can get good privacy if you work really hard at it.
+20:48:02 <maaku> uvelol: if you want anonymity, you're better off not using the block chain; maybe use double-blinded untraceable tokens from Open-Transactions backed by bitcoins, or a multi-user online wallet that doesn't keep logs
+20:49:12 <D34TH> wow, i just wasted alot of work
+20:49:20 <D34TH> trying to setup poolserverj for testnet
+20:49:27 <D34TH> turns out getblocknumber doesnt exist
+20:53:02 <BlueMatt> gavinandresen: wait...when was the time for the meetings decided on...?
+21:07:15 <topace> from the api, is there a way to get the address that the coins came FROM? (eg, so i can send something back to the address? like satoshi dice does?)
+21:11:37 <uvelol> Is god able to solve the halting problem??
+21:12:48 <helo> he'll get back to you real soon now
+21:17:24 <uvelol> Well, and if the halting problem was solvable in linear time, then TDD would be the only approach to software developing.
+21:18:10 <gmaxwell> uvelol: the halting problem is often solvable in linear time. It's not always solvable at all.
+21:29:25 <uvelol> gmaxwell: But the most interesting cases are when it's not solvable at all. I just can't imagine how would the world change. But are there such theorems that won't be proved or refuted if the haltingproblem was solvable?
+21:29:34 <helo> #bitcoin question regarding a data-hungry peer
+21:32:44 <maaku> uvelol: not necessarily. there are few if any practical programs that cannot be re-factored into a form that are solvable in a reasonable amount of time
+21:33:13 <maaku> err, i mean halting problem can be solved in a reasonable amount of time
+21:34:06 <maaku> singularity/midori is moving in that direction, slowly
+21:35:14 <uvelol> maaku: how can midori/singularity help us in halting problem?
+21:36:36 <maaku> it's moving in the direction of the entire software stack from apps to OS/drivers is managed code with provable properties, of which a halting proof would be one example
+21:38:38 <maaku> in singularity an executable is required to present a set of proofs in order to run. right now those proofs only have to do with memory and type correctness, but a halting proof would fit in that model
+21:39:12 <uvelol> maaku: so how would I launch md5 bruteforcing in singularity?
+21:39:59 <uvelol> (if a halting proof is required)
+21:40:36 <copumpkin> types can capture all sorts of correctness
+21:40:40 <uvelol> like, if I launched a bruteforcer to seek for such a string that results into all zeroes md5 digest.
+21:40:49 <copumpkin> including termination
+21:42:50 <maaku> uvelol: you run a brute-forcer that tries a billion hashes and then terminates with error if a match hasn't been found
+21:43:05 <maaku> you can prove that terminates
+21:43:26 <uvelol> of course, but what if we don't know the limit?
+21:43:28 <maaku> not unlike the way bitcoin miners are actually structured
+21:43:59 <maaku> i don't understand the question--the os execution time limit would be well known
+21:44:42 <uvelol> I don't understand it either.
+21:45:58 <maaku> the requirement in a halting-proof is that program execution finishes--but that doesn't mean the program must terminate or a solution must be found
+21:48:20 <maaku> a program could be in an infinite loop waiting on a socket for new data as long as what it does with that data finishes in finite time, or you can batch something like checking for hash collisions so it finishes after X iterations whether it found something or not
+21:49:24 <helo> it's trivial to create an example of a program that does halt
+21:49:27 <maaku> An inability to prove that a program won't get stuck in an infinite loop somewhere is usually a sign of bad software design, or avoidable through good design. Having the OS enforce good software design is not a bad thing ;)
+21:49:58 <uvelol> yeah, I totally understand what you mean. But I wanted to understand how would people live if all theorems were checkable.
+21:50:31 <helo> if you didn't want to set an upper-bound on the number of iterations, your program i guess would refuse to run?
+21:51:42 <maaku> helo: the os would refuse to run your program, yes
+21:53:04 <jgarzik> wow
+21:53:07 <jgarzik> merkle branch stuff was easy
+21:55:58 <aurigae> can anybody tell me what "onion winners" is in stats.php on simplecoin
+21:57:56 <aurigae> https://github.com/simplecoin/simplecoin/blob/master/stats.php
+22:02:30 * jgarzik waits for gmaxwell to mock this thread, https://bitcointalk.org/index.php?topic=122632.0 "bitcoind security best practices?"
+22:02:35 <jgarzik> It's an honest question, though
+22:02:47 <jgarzik> A "bitcoin secure best practices" guide would be wonderful
+22:03:40 <uvelol> jgarzik: hey, I'm not very good at lurking in source code, but what are the root servers, from which bitcoin starts downloading data after clean install?
+22:03:53 <maaku> jgarzik: isn't that something the foundation is supposed to provide?
+22:04:02 <uvelol> and what if those root servers are down?
+22:04:22 <kjj_> there are no root servers, no
+22:04:32 <maaku> uvelol: there are no root servers, but you'll find a set of default peers in net.cpp
+22:06:26 <kjj_> do you mean the DNS seeds?
+22:06:52 <uvelol> maaku: bitcoin.sipa.be so this is one of the "root" servers?
+22:07:18 <kjj_> there are no root servers, none.
+22:07:23 <maaku> uvelol: there are no root servers!
+22:07:44 <maaku> `dig bitcoin.sipa.be` will return the IP address of a random bitcoin peer currently on the network
+22:07:47 <kjj_> there are some DNS servers in the code that a node can query to get some nodes to connect to if they have nothing else
+22:08:15 <maaku> kjj_: there's also a list of IP addresses that are tried as well, in case the DNS servers are down
+22:08:19 <kjj_> once you connect to a node, that node will tell you about other nodes
+22:09:56 <kjj_> it only does that if you disable dnsseeds, don't enable IRC seeds, and have never connected to anything ever
+22:12:13 <uvelol> kjj_: but why aren't there anyone on #bitcoinDD on irc.lfnet.org?
+22:12:26 <maaku> because IRC seeding is disabled by default
+22:18:16 <uvelol> maaku: But if these servers are down, the system won't be able to work.
+22:18:30 <uvelol> So it can't be called fully decentralized?
+22:18:44 <maaku> look up the --connect option
+22:18:54 <kjj_> well, there has to be SOME way to make an initial connection.
+22:18:57 <maaku> you can always seed it yourself if you know an IP
+22:19:28 <kjj_> you'll find that all p2p systems always have some way to bootstrapping new nodes
+22:19:42 <uvelol> kjj_: and netsukuku?
+22:21:18 <kjj_> what about it?
+22:22:00 <uvelol> don't know, is it an unsolvable problem to build a truly distributed network?
+22:22:25 <uvelol> Like a halting problem...
+22:23:05 <sipa> there are some theorms about that, yes
+22:23:11 <kjj_> looks like Netsukuku is about building a mesh of locally connected peers
+22:28:15 <maaku> uvelol: you could always try IP addresses at random
+22:28:56 <maaku> but practically speaking, it doesn't really matter
+22:29:26 <maaku> use an onion seed if you're worried about protocol suppression
+22:31:52 <uvelol> maaku: could you say, which states aren't reachable from your current state with time lapse of 10 seconds?
+22:32:28 <uvelol> for example, flying in the sky state isn't reachable because you won't be able to catch a heli or invent antigravity in 10 seconds
+22:33:15 <uvelol> Travelling to Mars is also doubtfull because of speed of light
+22:34:09 <uvelol> Well, I hope that after death I will see such a program that draws all possible traces of a human being.
+22:34:55 <uvelol> That's like uh.. halting problem?
+22:36:13 <midnightmagic> uh.
+22:36:20 <midnightmagic> anyone else have any issue with block 206679 ?
+22:36:43 <uvelol> midnightmagic: what's with block 206679?
+22:36:57 <midnightmagic> uvelol: I have no idea. "Displayed transactions may not be correct"
+22:37:41 <forrestv> midnightmagic, maybe your database is corrupt?
+22:38:35 <midnightmagic> forrestv: that's possible. But if someone else had a halting issue at that same block, then I figured perhaps I can just truncate the blk* files and rebuild the blk index.
+22:38:54 <midnightmagic> geh.. really not looking forward to a blk* rebuild again..
+22:54:48 <rdponticelli_> sipa: I'm pretty sure there's some bug on the transactions accepting logic on ultraprune
+22:55:18 <rdponticelli_> I keep seen lots of: 'ERROR: CTxMemPool::accept() : inputs already spent' on my ultraprune nodes
+22:58:13 <rdponticelli_> And none of that on the stable ones
+22:59:52 <rdponticelli> sipa: And the number of stored orphans on ultraprune is always way larger than on stable
+23:00:42 <rdponticelli> Most of the conflicting tx seems to be sdice's
+23:02:52 <rdponticelli> One of those transactions was accepted by my ultraprune node, and a couple of blocks after that was received again and stored
+23:04:17 <rdponticelli> On the stable one, it was accepted and never saw again

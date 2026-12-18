@@ -1,0 +1,77 @@
+02:24 <fiatjaf> will it cause some bad issues if I switch my MPP_TARGET_SIZE to 100 * 1000 * 1000 instead of 10 * 1000 * 1000?
+02:25 <zmnscpxj__> not at all
+02:25 <zmnscpxj__> Though see #3951
+02:25 <zmnscpxj__> which should lead to much smaller number of splits
+02:27 <zmnscpxj__> Also #3936
+02:32 <zmnscpxj__> One could argue as well that we can always optimistically try *one* unsplit payment first before presplit
+02:33 <fiatjaf> I think it's splitting too much
+02:33 <fiatjaf> I left a comment in one of these issues
+02:33 <fiatjaf> just now
+02:34 <fiatjaf> I don't know
+02:34 <fiatjaf> 100000 sat payments were always ok before MPP
+02:34 <zmnscpxj__> yes
+02:34 <zmnscpxj__> that is why I made #3951 and #3936
+02:35 <fiatjaf> I'm looking
+02:35 <fiatjaf> thank you
+02:35 <zmnscpxj__> more paymods next week
+02:35 <zmnscpxj__> I paused doing paymods last week a bit hahahahahaha
+02:37 <zmnscpxj__> some more paymod changes I am planning: shadow amount fuzzing should be based on whether a sub-payment equals the entire payment, not whether MPP is enabled (what if the payment is just one split?)
+02:38 <zmnscpxj__> add path diversity somehow (each sub-payment should, if possible, not use the same paths as other sub-payments in parallel)
+02:41 <zmnscpxj__> for path diversity, I am considering a module that, when `getroute` for a particular dest is called, also tries to exclude random nodes or channels in the returned route to see if there are alternate paths, and use those for subsequent attempts in parallel
+02:58 <fiatjaf> these are good things
+02:58 <fiatjaf> but one thing I'm thinking now is
+03:00 <fiatjaf> nevermind
+03:08 <zmnscpxj__> ?
+10:26 <cdecker> zmnscpxj__: can't find it anymore, but I'm sure I mentioned this somewhere. How about we snap the presplit to the closest multiple of 10000 * 16^n, where n is the smallest n such that the result is larger or equal to the amount being sent?
+10:27 <zmnscpxj__> https://github.com/ElementsProject/lightning/pull/3942#issuecomment-674510063
+10:27 <zmnscpxj__> I think fibonacci split is better, so I implemented that in #3951
+10:27 <cdecker> That'd limit the number of initial splits to 1 - 16 parts, while still bucketizing the part amounts into global buckets (i.e., not directly dependendent on the initial amount, only on the order of magnitude)
+10:28 <cdecker> I'm unclear as to what Fibonacci brings to the table, other than being yet another series that we can align to
+10:28 <zmnscpxj__> https://lists.linuxfoundation.org/pipermail/lightning-dev/2020-August/002778.html
+10:29 <cdecker> IMHO if we split into a fibonacci sequence it still is way easier to reconstruct the original amount rather than having global buckets
+10:30 <cdecker> No, strike that, it works as you describe, but the choice of fibonacci "because it grows quicker than simple power of two" seems obscure to me
+10:30 <zmnscpxj__> I conjecture that fibonacci lets us utilize the same capacity on channels with fewer splits, than if we were always dividing by 2
+10:30 <cdecker> That divisor is hell to work with on a binary system, when we could just use other powers of two
+10:31 <zmnscpxj__> i.e. given a random channel capacity, it is more likely that a fibonacci schedule will require fewer splits to utilize the same % of that capacity
+10:31 <cdecker> Any literature that could be used to prove that conjecture?
+10:31 <zmnscpxj__> just that post
+10:31 <zmnscpxj__> as well as the use of generalized fibonacci sequences in memory allocation
+10:32 <cdecker> Ok, I'll have to read up on that then
+10:33 <zmnscpxj__> I can implement the 16^n thing as well if you wish, but tomorrow.  For now I am packing on PSBT-based PRs, since you are supposedly on vacation
+10:33 <cdecker> Just want to make sure I understand the advantage of using a fibonacci sequence before locking that choice in (since that'll pretty much be the buckets we'll align on globally for the foreseeable future to improve privacy)
+10:34 <cdecker> No hurry, I think you're onto something with fibonacci, but want to make sure it's the right choice first :-)
+10:36 <zmnscpxj__> more intuitively: if a channel is failing to forward because of channel capacity, then if we split by fibonacci and try the larger split first, if the first fails to fit, we can retry with the second, smaller split
+10:37 <zmnscpxj__> whereas if we split the payment in half, if the first split fails to fit, the second (which is approximately equal to that) is also very likely not going to fit
+10:38 <zmnscpxj__> so it seems to me that splitting in half is actually the worst possible thing to try
+10:39 <zmnscpxj__> so the splitting point has to be something a little *off* half, but not so large that you would be wasting all your time trying slightly-smaller splits
+10:39 <cdecker> That expects sequential attempts though, doesn't it?
+10:40 <zmnscpxj__> yes, but our `getroute` impl is sequential anyway :P
+10:40 <zmnscpxj__> might be useful to add some kind of sequentialization where we try to getroute one split first and then  the other split
+10:42 <zmnscpxj__> On the other hand, even if the smaller split enters the channel first, the larger split can also split into the same value, plus another even smaller split that, when added to the existing smaller split, equals the original larger split
+10:42 <cdecker> But it can still come back to bite us: assume a payment split according to fibonacci into A (large) and B (small). The initial attempt tries B on a channel that'd fit `A + eps` while A is attempted on a payment that'd fit `B+eps`. So B succeeds, and A fails. But the `A+eps` now doesn't fit A anymore since B already used up some capacity
+10:42 <zmnscpxj__> i.e. if you split N to a + b[0], a splits to b[1] + c, and if a would have fit, then b[0] + c would sum up to a
+10:43 <zmnscpxj__> Yes, but A splits into B + C, and we can try to the C now
+10:43 <zmnscpxj__> which is the nice thing about fibonacci
+10:43 <cdecker> We can repeat that game however often we want, and we can still end up splitting more than necessary
+10:43 <zmnscpxj__> yes
+10:44 <zmnscpxj__> so it would be nice if we can assure that larger splits get tried first
+10:44 <cdecker> Since you present a memory allocation comparison, I think that might presume knowledge of the buckets at our disposal, which we don't have in our case
+10:44 <zmnscpxj__> was thinking of adding a delay, but first we need to convince ourselves that fibonacci is the way to go
+10:44 <cdecker> Damn, why did I give up on the routing simulation framework
+10:45 <zmnscpxj__> Note that a memory allocator implementation does not know how much memory the program will use, or the system it is running on to have
+10:45 <zmnscpxj__> it has to somehow adapt to all conditions in runtime
+10:45 <zmnscpxj__> just as we have to adapt to all conditions in pay-time
+10:45 * cdecker jots down the notes for a student thesis that'd consider optimal routing in our scenario
+10:46 <zmnscpxj__> memory the program will use ~= invoice amount we want to pay for
+10:47 <zmnscpxj__> memory the system has ~= channel capacities we have to push payments through
+10:47 <zmnscpxj__> and memory allocators handling memory blocks know that each split of the memory they are allocating has to take up memory in metadata managing that memory
+10:47 <zmnscpxj__> which also approximates our HTLC cost overheads/limits
+10:48 <cdecker> Yes, but in a memory allocator we know the exact patches of memory that we can use, whereas in LN routing we have upper bounds that may be several orders of magnitude off
+10:48 <zmnscpxj__> which is why I trawled memory allocator algos
+10:48 <zmnscpxj__> and if the OS says "not enough memory" what can your mem allocator do? Try to fob less memory off the OS
+10:48 <zmnscpxj__> same thing as when a hop node says "not enough sats"
+10:50 <zmnscpxj__> sure, it is not an exact fit
+10:50 <zmnscpxj__> but we have to start *somewhere* lol
+10:51 <cdecker> True, and the similarities are quite nice :+1: But somehow I always end up in the devils advocate role :-)
+10:51 <zmnscpxj__> well, memory allocation was the nearest existing algo I could find
+10:52 <zmnscpxj__> dunno if there are other algos nearer to our case of figuring out how to allocate how much sats to which channels

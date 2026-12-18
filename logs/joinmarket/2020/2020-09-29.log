@@ -1,0 +1,88 @@
+00:28 <kristapsk> https://github.com/JoinMarket-Org/joinmarket-clientserver/issues/673#issuecomment-700352084
+00:28 <kristapsk> yg process is still running there if anybody has ideas how it might help in debugging
+09:43 <undeath> waxwing_: re #673, couldn't the wallet.close() call in WalletService simply be removed? I'm not sure why it's there
+11:46 <waxwing_> undeath, that sounds right, but i have to try to remember why i wrote that note about not restarting the service.
+11:46 <waxwing_> there must have been a reason
+11:55 <undeath> the WalletService should not compromise the state of the wallet in any case. I guess that should simply have been a wallet.write() instead of a wallet.close()
+11:55 <undeath> oh, or does the walletservice add any kind of state to the wallet?
+11:57 <undeath> like adding utxos that might mess things up if you spin up a new walletservice with an old wallet?
+11:57 <undeath> if that is the case you would probably need some way of resetting the wallet state
+12:01 <waxwing_> i mean .. the principle way of updating the wallet's state is the walletservice: it's polling the blockchain and looking for updates and then adding/deleting utxos in the wallet
+12:05 <waxwing_> anyway i get what you were asking
+12:05 <waxwing_> perhaps it's backwards from what i was thinking: perhaps the reason i added that note in the stopService docstring is *because* i added that wallet.close() line
+12:05 <waxwing_> which then brings back to, why did i add wallet.close() there :)
+14:22 <waxwing_> oh i think i remember now after coming back from a break ... this is all about properly closing and reopening in cases where we are using GUI or similar long running programs.
+14:22 <waxwing_> if you attempt to do file->open on a wallet in joinmarket-qt it will fail if that file has a .lock, by design
+14:23 <waxwing_> that means we have to close whatever wallet is currently open, when we open a new wallet, i.e. there has to be a full shutdown and stop of the wallet service and close the wallet.
+14:23 <waxwing_> undeath, ^ (not that it's specifically for you just because of our convo)
+14:27 <undeath> I'm not entirely sure how the overall process is supposed to work and what is causing the error to happen
+14:28 <waxwing_> undeath, ok let me give you some line references:
+14:28 <undeath> so, at some point the created WalletService stops itself after losing connectivity to bitcoind
+14:28 <undeath> what exactly happens after that?
+14:28 <waxwing_> i'll wait :)
+14:28 <waxwing_> ok
+14:29 <undeath> is the walletservice being used after having stopped itself? is a new walletservice with the same wallet created?
+14:30 <undeath> or rather, I guess, the wallet is used by the yg or similar after the walletservice shut down
+14:30 <waxwing_> in Qt it works like this: https://github.com/JoinMarket-Org/joinmarket-clientserver/blob/master/scripts/joinmarket-qt.py#L1882-L1890
+14:31 <waxwing_> afaict the main reason it's a 'stop the service then create a new one' there is exactly to avoid having a dangling lock
+14:31 <waxwing_> for yg, i think it's just bugged really; we call stopService then stop the monitor loop but the client of the wallet service (the Maker) doesn't know that and tries to call the wallet to do things like get a new address and it crashes because it can't write to the storage because it's been closed.
+14:32 <undeath> yeah, that sounds about what i had in mind
+14:32 <waxwing_> as i pointed out on github, i put a crash/exception if this happens *on startup*
+14:32 <waxwing_> but for some reason i don't remember i didn't put a crash if it happens in the transaction monitor
+14:33 <waxwing_> the logic of doing that .. escapes me :)
+14:34 <undeath> if connectivity to bitcoind is lost, what is the intended consequence currently?
+14:34 <undeath> is jm supposed to shut down or recover?
+14:34 <waxwing> that's kinda why i wrote this: https://github.com/JoinMarket-Org/joinmarket-clientserver/issues/673#issuecomment-700647078
+14:35 <waxwing> because i'm really not sure what we want. i'm making an argument there that we need to shutdown if we can't get the blockheight, but you coudl counterargue.
+14:35 <waxwing> my problem is i don't know how to make it robust to failures like this and not have edge cases where we start writing garbage to the wallet or do something weird with a txn.
+14:37 <undeath> i though some code was merged at some point that was supposed to stop jm from crashing/shutting down in such a case
+14:38 <undeath> but I'm not sure about that
+14:38 <waxwing> yes there have been a number of commits that prevent single RPC call errors from directly crashing the program
+14:38 <waxwing> including something recently, i guess i can dig that up
+14:39 <undeath> related: https://github.com/JoinMarket-Org/joinmarket-clientserver/pull/595
+14:40 <undeath> the issue #595 fixes is only concerning Qt here
+14:40 <undeath> imo the fix should have been in Qt in that case, not the walletservice
+14:41 <waxwing> undeath, right, i know you've been making that point, but i kind of dont' agree: suppose stopService() just stopped the monitor loop and did nothing, is it OK for an rpc error to stop the transaction monitor loop and leave the program running?
+14:42 <waxwing> or should we just not stop the service, then that brings back the poitns i made in the above github comment
+14:42 <waxwing> i don't think we should ignore it if the rpc calls like getblockheight are failing ... or is there a way to do that and not have it be a safety issue?
+14:43 <undeath> no, you're right about that
+14:44 <waxwing> (also to nitpick, i dont' think it only affects JoinmarketQt, it would affect anything that is designed to handle multiple wallets in one program execution .. for now that's just JoinmarketQt)
+14:44 <undeath> (i think the upper code is much better suited at deciding when to close a wallet file than the walletservice)
+14:45 <waxwing> ok but i mean setting aside the Qt case, which can certainly be handled one way or another, what should the behaviour be for a yieldgen instance?
+14:46 <undeath> the ideal solution would be blocking any incoming cj requests while we're not connected to bitcoind and periodically trying to reconnect
+14:46 <undeath> since that's a lot of work to implement, in the meantime, yg should at least cleanly shut down
+14:47 <waxwing> if it was just incoming requests might not be too bad .. but need to handle in-flight joins as well. i agree it at the least needs a lot of thought, maybe a lot of code too.
+14:48 <waxwing> i guess people who are running ygs on things like RPi are using wrapper scripts and handle it shutting down and restarting .. maybe.
+14:48 <undeath> how are in-flight of any concern at that point? they already happened and jm has no way to react to them
+14:49 <waxwing> oh by in flight i meant in negotiation not broadcast?
+14:49 <undeath> ah
+14:50 <waxwing> it's an interesting programming challenge, i wonder if you could just attach a decorator to every Maker function that halts/waits until the service marks itself re-available?
+14:50 <waxwing> just offhand thought
+14:50 <undeath> yes, it'd require to decide at what point during a cj negotiation connectivity is required for safety
+14:53 <undeath> you could probably do that. i'm not sure if that's the best interception point right now
+14:58 <waxwing> another thought that cropped up earlier today is: can we make the wrapping function around the rpc call synchronous if it is considered criticial? so that the whole program will wait until it is resolved (e.g. try 10 times then quit)
+14:58 <waxwing> i feel like there is some reason that is dumb but i can't remember now :)
+14:58 <undeath> parallel coinjoins would block each other?
+14:59 <waxwing> well yes but that isn't too important imo
+14:59 <waxwing> after all if there's an actual problem with rpc it's global anyway
+14:59 <undeath> allowing a potentially slow rpc call to block jm sounds like a nice dos vector
+15:01 <waxwing> in theory, i guess. it doesn't look like it would cause issues in practice.
+15:01 <undeath> dos vulns only cause issues in practive once actively exploited :P
+15:01 <waxwing> the actions a remote actor needs to take to force any rpc call cost commitments at least
+15:02 <waxwing> i think there would be more effective ways to attack than this
+15:02 <undeath> if it's gated by commitments, ok
+15:03 <waxwing> (see Maker.on_auth_received)
+15:04 <waxwing> address retrieval (which i think is the first blockchain access) comes after verification .. oh but .. commitment verification is itself an rpc call . lol.
+15:06 <waxwing> but it's a single utxo query .. which really just illustrates what i was thinking originally, if you wanted an rpc call to be a DOS somehow, it would have to be something large, there really isn't scope to force a Maker to do that, i think(?)
+15:08 <undeath> unless there's some kind of but in bitcoind, probably no
+15:09 <undeath> but anyway, deliberately introducing a global block sounds wrong
+15:09 <waxwing> yeah true it sounds icky
+15:10 <waxwing> localise it to the actual business logic, not everything in the stack, so here probably the Maker which is the client of the WalletService (and by extension blockchain)
+15:38 <waxwing> oh i remember now why i thought it was dumb before; it would interrupt the IRC stuff. but that's just a concrete example of the general point.
+19:29 <kristapsk> Max Hillebrand wrote to me today - during the seventh annual hackers congress, we will have a live panel conversation about Bitcoin Privacy, where specifically contributors to Wasabi and JoinMarket are selectively invited.
+19:29 <kristapsk> his "IRC setup is down right now... and no time to fix it in this moment", so asked me to forward this here
+19:30 <kristapsk> it's Sunday 4th Oct 1300 UTC on HCPP TV jitsi server
+19:30 <kristapsk> I think I will be joining, are others interested? waxwing ? beIcher ?
+19:33 <waxwing> sure i should be able to attend i think
+20:19 <beIcher> i think i will be able to attend
+23:10 <waxwing> if you and beIcher are both attending i'll probably duck out, three is overkill :)

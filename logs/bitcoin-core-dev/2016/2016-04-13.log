@@ -1,0 +1,162 @@
+02:20:56 <GitHub177> [bitcoin] mrCertified opened pull request #7867: deleted Configure.ac restore bits to all networks(%master%masterCode[{rLi}]) (master...patch-1) https://github.com/bitcoin/bitcoin/pull/7867
+02:54:59 <GitHub91> [bitcoin] theuni opened pull request #7868: net: Split DNS resolving functionality out of net structures (master...net-cleanup-resolve) https://github.com/bitcoin/bitcoin/pull/7868
+06:23:52 <cryptocoder> hi everyone
+06:24:38 <cryptocoder> not sure if this is the right place for this, but how come the windows release for core 0.12 does not seem to have zmq support in it?
+06:38:14 <jonasschnelli> cryptocoder: IIRC there where problems with static linking...
+06:38:22 * jonasschnelli is searching the exact reason
+06:38:50 <jonasschnelli> cryptocoder: https://github.com/bitcoin/bitcoin/issues/6681
+06:40:21 <cryptocoder> ah! thank you jonasschnelli.  I was hoping i’m not missing something obvious
+06:40:58 <jonasschnelli> cryptocoder: I think you could hack the depends/ build system to link it dynamic.
+06:41:28 <jonasschnelli> Or compile it on a window machine (not cc), but not sure how this exactly works.
+06:43:14 <jonasschnelli> sipa, wumpus: reindex with LMDB took ~11h (same machine where a full sync with master took 2h20'). Now reindexing the master levelDB node.
+09:12:50 <jonasschnelli> wumpus: LMDB reindex with -dbcache=9000: >11h, levelDB with -dbcache=8000: 2h25'.
+09:13:07 <jonasschnelli> (the IBD from random peers was a couple of minutes faster... i'm confused)
+09:13:33 <jonasschnelli> I wonder where we the performance bottleneck with LMDB is.
+09:14:22 <sipa> that's very strange!
+09:28:54 <btcdrak> Completely backwards
+09:30:32 <sipa> especially since neither should be touched the database at all
+09:30:42 <sipa> with such dbcache
+10:35:05 <shangzhou> sipa:http://bitcoin.sipa.be/ data is not up to date
+10:38:57 <sipa> shangzhou: thanks, fixing
+10:54:06 <sipa> shangzhou: done
+11:04:02 <shangzhou> thanks @sipa
+11:04:42 <sipa> i upgraded my node to 0.12 and the new rpcauth mechanism, but didn't give the credentials to the script generating the website
+11:43:40 <wumpus> jonasschnelli: interesting - so a reindex is slow with LMDB, but a sync from another node is fast? Greg did a benchmark with a sync from another node and LMDB came out much faster: https://github.com/laanwj/bitcoin/tree/2016_04_mdb#x86_64  . Also wonder where the bottleneck is, but will add it to the performance results
+11:44:18 <jonasschnelli> wumpus: Both are slower. IBD and reindex.
+11:44:25 <wumpus> okay
+11:44:41 <wumpus> have you tried with the default dbcache as well?
+11:44:58 <wumpus> maybe the 5GB write transaction is what gets it
+11:44:58 <jonasschnelli> No... you mean a reindex with default dbache?
+11:45:24 <wumpus> yes. You've done so with dbcache 9000, which means it fills to about ~5gb without using the database, then it writes everything at once
+11:45:36 <wumpus> lmdb seems to shine in read latency, but it could be the big write is slow
+11:45:50 <wumpus> with such a large dbcache it never reads so that part isn't measured
+11:46:23 <jonasschnelli> wumpus: From looking at the "log speed" (very efficient benchmark technique :) ), lmdb seems to be slower during non-write operations.
+11:46:43 <jonasschnelli> But i'll do now compare a reindex with no other options.
+11:46:57 <wumpus> but with such a high dbcache, syncing from scratch, it doesn't touch the database at all
+11:47:12 <jonasschnelli> That is what is really strange...
+11:47:25 <jonasschnelli> maybe another change from your lmdb branch causes this.
+11:47:33 <jonasschnelli> Haven't had time to debug it tough.
+11:47:35 <wumpus> if everyone used dbcache=9000 we wouldn't need a database at all, we could just store the utxo set in a linear file
+11:48:41 <jonasschnelli> Indeed. Just hope there is no crash before the big write. :)
+11:48:49 <sipa> jonasschnelli: can you run with debug=bench, and show the resulting debug.log?
+11:49:01 <jonasschnelli> sipa: ah. Right. Let me do that.
+11:49:27 * jonasschnelli is shutting down bitcoind with -dbcache=9000,... waits...
+11:50:22 <sipa> --- 3 hours later ---
+11:51:10 <jonasschnelli> Hei! There is a SSD! :)
+11:51:35 <jonasschnelli> Example bench (lmdb): height: 82804, Connect total: 0.14ms [22.08s]
+11:51:48 <jonasschnelli> Verify 0 txins: 0.03ms (0.000ms/txin) [15.22s], Index writing: 0.05ms [3.19s]
+11:51:51 <jonasschnelli> Maybe index writing?
+11:52:02 <wumpus> height 82804 isn't very interesting yet :)
+11:52:14 <jonasschnelli> Yeah. Can't start top down. :)
+11:53:24 <wumpus> but anyhow in one light I like your result jonasschnelli, it would mean that leveldb is ok+ and there's no need to even spend time investigationg switching to something else
+11:54:15 <wumpus> if both sqlite and lmdb came out slower - then again Greg's benchmark showed something completely different that's curious
+11:54:50 <wumpus> you're using a SSD? don't know what his storage device was
+11:55:39 <sipa> except if lmdb's final full UTXO set dump took ~9h longer than leveldb's, i can't explain jonasschnelli's result
+11:56:15 <jonasschnelli> Yes. Lets first find out where the time/cycles is/are consumed.
+11:57:46 <jonasschnelli> wumpus: Yes. I'm using SSD. The write speed is somewhere around 1GB/s.
+14:01:27 <jonasschnelli> Verify 1245 txins: 131.58ms (0.106ms/txin) [6447.02s]
+14:01:34 <jonasschnelli> Is the value in the [] the total value so far?
+14:03:06 <sipa> yes
+14:05:25 <jonasschnelli> Running two hours so far. Looks like most time is consumed for verify (as expected). But still not clear why lmdb takes ~5 times longer...
+14:22:01 <jonasschnelli> Current Master at block 200'000: Connect total: 33.82ms [331.59s]
+14:22:14 <jonasschnelli> LMDB at block 200'000: Connect total: 125.55ms [1466.35s]
+14:22:43 <sipa> are you sure the LMDB is with dbcache set high?
+14:22:45 * jonasschnelli is checking if the wumpus lmdb branch uses libsecp
+14:23:00 <sipa> jonasschnelli: show me the verify lines
+14:23:00 <jonasschnelli> no. Now its with default dbcache
+14:23:09 <sipa> both leveldb and lmdb?
+14:23:13 <jonasschnelli> yes.
+14:23:16 <sipa> oh, ok
+14:23:25 <jonasschnelli> LMDB block 200k: Verify 1231 txins: 121.49ms (0.099ms/txin) [1385.86s
+14:23:49 <jonasschnelli> leveldb: Verify 1231 txins: 28.88ms (0.023ms/txin) [262.67s]
+14:24:09 <sipa> are they running with the same -par?
+14:24:20 <jonasschnelli> Yes. Passed only -debug=bench
+14:24:52 <jonasschnelli> nononono!
+14:25:23 <jonasschnelli> lmdb node -> git branch -> master!
+14:25:32 <sipa> ?
+14:25:55 <jonasschnelli> I'm actually not testing against LMDB i'm testing again non-libsecp-master from nov 1st!
+14:26:01 <jonasschnelli> Damit!
+14:26:06 <sipa> lol
+14:26:19 <sipa> libsecp was merged on nov 5th :)
+14:26:43 <sipa> thank for benchmarking the improvements we've made the past 5 months, then... they turn out to be significant
+14:26:47 <jonasschnelli> Somewhere during git re-set I forget to pass a "git checkout 2016_04_mdb".
+14:29:22 <GitHub190> [bitcoin] mrbandrews opened pull request #7871: Manual block file pruning. (master...ba-manual6) https://github.com/bitcoin/bitcoin/pull/7871
+15:04:19 <sdaftuar> so, MAX_OPS_PER_SCRIPT includes op codes not executed?  i didn't expect that.
+15:05:26 <Chris_Stewart_5> ^^^^
+15:05:55 <Chris_Stewart_5> even more interesting, if MAST is implemented what does that mean???
+15:06:22 <Chris_Stewart_5> if I understasnd correctly MAST only reveals branches of our control structure that are actually executed
+15:06:27 <sipa> exactly
+15:06:36 <sipa> and for the ones not executed, you give their hash
+15:07:01 <Chris_Stewart_5> sipa: Does MAST change the data structure from a List to a Tree inside of interpreter?
+15:07:09 <sipa> that depends on the implementation
+15:07:21 <sipa> it's just a generic idea
+15:07:31 <sipa> i haven't looked at jl2012's specific proposal
+15:08:26 <Chris_Stewart_5> sipa: Going off what we were talking about yesterday, are we constrained to realistically implementing this as a list for fear of unintended consensus changes? 
+15:08:37 <sipa> no
+15:08:49 <sipa> no script versions can easily use a completely independent interpreter
+15:08:54 <sipa> *new script versions
+15:08:57 <Chris_Stewart_5> ahh ok
+15:10:54 <jl2012> sipa: It's like your tree signature. I just compact everyone to become 3 arguments: position, path, script . (Actually I borrowed your original segwit code when the commitment was a Merkle tree)
+15:13:05 <jl2012> and the depth is implied by the size of path
+15:14:59 <jl2012> Chris_Stewart_5: it's very similar to P2SH and P2WSH. Just with 2 extra arguments
+15:16:04 <Chris_Stewart_5> jl2012: I understand that part, I for specific implementation details I"m getting caught up on 'Position' and 'Path' and how they are different
+15:16:28 <Chris_Stewart_5> It seems that if you have the path that the script takes in the tree you could derive its position..
+15:17:17 <jl2012> First you divide the size of Path by 32, which is the Depth of the tree
+15:17:52 <instagibbs> Chris_Stewart_5, I believe path is the hashes in the tree, the position will tell you how to build the branch
+15:18:08 <instagibbs> jl2012, you might want to make it explicit, as I had trouble understanding it first go around as well
+15:18:16 <instagibbs> and if I'm wrong, doubly so :P
+15:18:34 <jl2012> instagibbs, yes, you are right
+15:18:38 <Chris_Stewart_5> hmm ok
+15:18:58 <instagibbs> I had to read between the lines tbh, since path had to be multiple of 32 bytes, i inferred it was sha hash
+15:19:25 <jl2012> for Depth (d), you may have at most 2^d possible Position
+15:19:45 <jl2012> Position = 0 means the leftmost position in the tree
+15:20:11 <Chris_Stewart_5> jl2012: Leftmost... what exactly doe that mean? THe left most leaf node if you were to draw the tree out?
+15:20:17 <instagibbs> yes
+15:20:22 <jl2012> yes
+15:20:45 <jl2012> same as the Merkle Root in the block header
+15:21:08 <instagibbs> jl2012, mind if I write a clarification text? do I PR directly against the bip repo or yours?
+15:21:48 <jl2012> instagibbs, please feel free, just a direct PR to BIP repo, thanks
+15:23:32 <Chris_Stewart_5> So path is essentially a vector of sha256 hashes.. why do we exactly need the position arg again? instagibbs said for building the branch, can you be more explicit than that? Some how reconstructing the script from the hashes? 
+15:25:07 <sipa> Chris_Stewart_5: if your leaves are (a,b,c,d) then root=H(H(a,b),H(c,d)), right?
+15:25:15 <Chris_Stewart_5> yes
+15:25:27 <sipa> if you want leaf b, you need to reveal a and H(c,d), right?
+15:25:40 <Chris_Stewart_5> yes
+15:25:40 <sipa> so your path would be (a,H(c,d))
+15:26:06 <sipa> if you want leaf c, however, you reveal (d,H(a,b))
+15:26:35 <Chris_Stewart_5> so position = 3? 
+15:26:49 <sipa> if you reveal b, position = 1
+15:26:52 <sipa> if you reveal c, position = 2
+15:26:57 <sipa> etc
+15:26:58 <Chris_Stewart_5> ahh zero based index
+15:27:02 <Chris_Stewart_5> gotcha. Thanks.
+15:27:03 <sipa> of course :p
+15:27:34 * instagibbs fortran user detected
+15:28:27 <Chris_Stewart_5> lol
+15:29:11 <jl2012> programmers count from 0
+15:31:05 <Chris_Stewart_5> I think I forgot to turn on the CS part of my brain this morning... it was almost like I was a normal person for a while :P
+15:31:41 <Chris_Stewart_5> *looks around for more coffee*
+15:49:33 <instagibbs> jl2012, https://github.com/bitcoin/bips/pull/369
+15:49:35 <instagibbs> let me know of quibbles etc 
+15:51:34 <jl2012> thanks!
+15:52:52 <instagibbs> the merkle branch also has to be "minimal", but I figure anyone who skims the merkle root function would arrive at that
+15:53:04 <instagibbs> and really should just copypasta that function if need be
+15:53:41 <instagibbs> maybe branch singular already means that, no idea
+15:59:54 <wumpus> jonasschnelli: hahah oops! good to know that's the issue, that was an old branch
+16:02:13 <wumpus> I remember having made a similar mistake at least once, testing another branch then I thought I was testing, then spending quite some time debuggin why it didnt work as expected. I think around the time of the boost to evhttpd switch.
+16:09:00 <jl2012> instagibbs: what do you mean by minimal?
+16:11:18 <instagibbs> it only deals with the nodes it needs to compute a single path
+16:14:47 <jl2012> I think it's implied by the design
+16:32:52 <Chris_Stewart_5> probably better to be explicit..
+16:34:33 <instagibbs> Copying and pasting the tiny function call is pretty explicit and no work 
+16:55:51 <jl2012> Chris_Stewart_5, instagibbs: more comments added to the reference implementation https://github.com/jl2012/bips/blob/bip114ref/bip-0114.mediawiki#Reference_Implementation
+16:56:25 <instagibbs> ACK :)
+19:54:32 <jonasschnelli> Now correct: LMDB branch sync from random peers took 2h 30min up to progress=1
+19:54:43 <jonasschnelli> Now comparing reindex with default dbcache
+19:56:44 <jonasschnelli> First shutdown of LMDB IBDed node with dbcache=9000 took just a couple of seconds (write speed didn't felt different to leveldb).
+20:20:23 <GitHub79> [bitcoin] morcos opened pull request #7874: Improve AlreadyHave (master...speedAlreadyHave) https://github.com/bitcoin/bitcoin/pull/7874
+23:38:26 <cfields_> mm, what's the real-world use-case for getaddednodeinfo rpc?
+23:39:08 <cfields_> the resolving logic is kinda wonky, and i'm not sure it's worth trying to maintain compatibility with the net refactor
+23:42:34 <cfields_> BlueMatt_: ^^. Looks like you added it. In particular, the issue is that it (for dns entires) it does a resolve in the rpc, though that doesn't represent the ips that the network thread will end up trying
+23:44:55 <cfields_> so I'm not sure that it's really worth trying to enumerate them. seems like keeping a map of dns->resolved would be enough to determine if a dns entry is connected or not, which i think is the useful info there?
+23:57:25 <sipa> cfields_: i doubt it is important to keep its exact semantics
+23:59:43 <cfields_> ok

@@ -1,0 +1,91 @@
+02:55 <niftynei> cdecker: PR#3993 is going to need a hand to get past travis -- it updates travis to use the v0.20.1 bitcoin binaries and will require a file uploaded to https://storage.googleapis.com/c-lightning-tests/. notes are in the PR https://github.com/ElementsProject/lightning/pull/3993
+02:55 <niftynei> i'm assuming that's your google directory :)
+09:02 <m-schmoock> hmm.... so chained plugin hooks are called in parallel :D  just found that out by writing my tests which were not getting stable. Always thought the plugins are asked one by one
+09:03 <m-schmoock> anyway, thats a solvable challenge
+09:05 <m-schmoock> I think the hook code is done, its now just how to test precise correct behaviour which is a bit troublesome if we cant make predictions on what plugin gets called first
+10:14 <cdecker> Wait what? They should not get called in parallel, that was not how I designed the hooks...
+10:26 <m-schmoock> hm
+10:29 <m-schmoock> sometimes my test fails because plugin 3 in the hook got deserialized first
+10:29 <m-schmoock> maybe the execution is serial but the order is undefined?
+10:30 <cdecker> Should be the same order the plugins were registered
+10:30 <cdecker> (unless someone changed the semantics of the hooks...)
+10:30 <m-schmoock> i.e. my logs can be:
+10:30 <m-schmoock> b'2020-08-28T08:52:08.232Z INFO plugin-openchannel_hook_reject.py: reject on principle'
+10:30 <m-schmoock> b"2020-08-28T08:52:08.232Z DEBUG lightningd: openchannel_hook rejetcs and says 'reject on principle'"
+10:30 <m-schmoock> b'2020-08-28T08:52:08.233Z INFO plugin-openchannel_hook_accept.py: accept on principle'
+10:30 <m-schmoock> b'2020-08-28T08:52:08.233Z INFO plugin-openchannel_hook_accepter.py: reject for a reason'
+10:30 <m-schmoock> which should not be possible when the order is defined 
+10:31 <m-schmoock> not sure if you looked at the testcase
+10:31 <cdecker> Not yet, but on mytodo list for today
+10:32 <m-schmoock> cdecker: should I add a  not_in_log() function to the test utils?
+10:32 <m-schmoock> currently I need to raise into a timeout to check thath
+10:33 <cdecker> What's wrong with `not l1.daemon.is_in_log`?
+10:33 <m-schmoock> actually nothing :D
+10:34 <m-schmoock> I think that was because I was missing the start offset in that function before
+10:34 <m-schmoock> what I needed (once) was a not_in_log() with a start offset
+10:35 <cdecker> Right, kind of ugly that wait_for_log, is_in_log etc, have hidden state (offset)
+10:36 <m-schmoock> should we have a stateful is_in_log() as well called maybe  was_in_log()  or something
+10:37 <m-schmoock> also my change seems to have valgrind issue
+10:37 <m-schmoock> maybe I fix that first
+10:38 <m-schmoock> because that can cause unstable behaviour
+10:46 <m-schmoock> cdecker: wait with a review until I'm done with valgrind issue
+10:51 <cdecker> Gotcha
+11:14 <m-schmoock> cdecker: the is_in_log()  has a start offset feature, but theres no way to get the pointer result of the last is_in_log() result to utilize that
+11:14 <m-schmoock> should is_in_log return the log position instead of the matched log?
+11:15 <m-schmoock> alternatively we can add a was_in_log that uses an internal state lite wait_for_logs
+11:17 <m-schmoock> *like
+11:18 <m-schmoock> it could use the same state `logsearch_start` var
+11:32 <cdecker> Yeah, currently the caller has to reach into the daemon log index to get the current position (which makes this super weird), but ideally it'd return a wrapper object that we can still treat like a string, but also has the offset annotation
+11:33 <cdecker> That way we'd hopefully not break any existing callers, but allow for future users to extract that kind of information
+11:33 <m-schmoock> why not att a was_in_log that does exactly that like wait_for_logs but without the waiting?
+11:33 <m-schmoock> *Add
+11:34 <m-schmoock> anyway, theres a bit room for improvement :D
+14:18 <darosior> Got a weird error with latest lightningd and sauron: error: bad response to estimatefees (bad 'result' field), response was {"jsonrpc": "2.0", "id": 7, "error": {"code": -32600, "message": "Error while processing estimatefees: '5'"}}
+14:18 <darosior> Although the request is {\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"estimatefees\",\"params\":{}}
+14:28 <darosior> Why did we drop io logging of incoming commands to plugins ? Or didn't we have it ?
+14:30 <zmnscpxj> -32600 is invalid request.  Seems some weird data was pushed into the socket somewhere somehow?
+14:31 <zmnscpxj> "Error while processing" seems to be in pyln-client code, so you are using a python plugin, and it is the python plugin which is failing?
+14:31 <darosior> Yep, sauron is the Python Bitcoin backend for Esplora
+14:32 <darosior> Debugging it currently (restored the possibility to log as IO for plugins..)
+14:33 <zmnscpxj> looks like something in the sauron code? this triggers in set_exception method
+14:34 <zmnscpxj> Which is either an exception being raised in Python, or explicitly called if the Python code is written as callback/async
+14:36 <darosior> Yep, but this 5 is weird as we normally log the actual exception
+14:37 <zmnscpxj> nothing prevents Python from throwing a string containing the text '5'?
+14:39 <zmnscpxj> hmmm, we lift the exception to a string via `str(exc)`.
+14:39 <zmnscpxj> maybe it is some custom exception that overrides `__string__`?
+14:40 <zmnscpxj> `__str__` I mean
+14:43 <darosior> Hmm yeah but the sauron code did not change much... I already reverted cdecker's last change and i still experience the same error. Hmmm
+14:45 <darosior> Got it
+14:45 <zmnscpxj> what was it?
+14:46 <darosior> Lol the API of blockstream.info unexpectedly change, and stopped returning estimates for a 5 blocks target
+14:46 <darosior> And... I was assuming it would not change
+14:46 <zmnscpxj> ok lol
+14:46 <cdecker> LOL, so a NoSuchKeyError :-)
+14:46 <darosior> Precisely :)
+14:46 <cdecker> Whose content really is the key that you were looking for ^^
+14:46 <zmnscpxj> NoSuchKeyError stringifies to the key?
+14:47 <zmnscpxj> lol
+14:47 <darosior> But without the actual exceptiono name
+14:47 <zmnscpxj> haha
+14:47 <darosior> Now that we know "what", going to look for "WHY?" ^^
+14:48 <darosior> Ok, nice it actually works on mainnet
+14:48 <darosior> https://blockstream.info/api/fee-estimates
+14:48 <darosior> But on testnet the API is different https://blockstream.info/testnet/api/fee-estimates
+15:23 <cdecker> fwiw I think whatever is deployed for testnet will later roll out to the mainnet instance, so we can use the testnet version to make sure we don't break in the future. If testnet broke we should address it for both networks
+15:38 <darosior> I don't think so, I think it's just that fee estimation buckets are not filled for testnet and that they don't return the field instead of returning `null` https://github.com/lightningd/plugins/pull/142
+15:39 <darosior> But i asked shesek in MP
+15:40 <cdecker> Great, thanks for checking
+15:49 <cdecker> I managed to totally overwhelm Travis with my plugin fix PRs...
+16:16 <darosior> Achievement unlocked
+16:17 <cdecker> Ok, officially giving up on coverage inside of plugins, the coverage stuff is clobbering itself all the time or not flushing to disk on travis
+16:17 <cdecker> Too bad, it was a neat idea, but getting it to work reliably is frustrating as hell :-)
+16:24 <darosior> Btw did you already try Github actions ?
+16:25 <darosior> They are *great* (at least from my experience, way better ux with GA than Travis)
+16:50 <cdecker> Yeah, might want to migrate sooner or later, but need to find some time to do that :-)
+17:13 <shesek> cdecker, darosior, the fee estimation api skips targets when there's not enough information to provide an estimate. its a known limitation that esplora loses its fee_estimates.dat data when re-deploying, which makes fee estimation temporarily unavailable, which is probably the cause that they're currently unavailable on testnet.
+17:14 <shesek> (there's a mechanism in place for fetching the mempool.dat from a live instance when a new instance is deployed, but its not possible for the fee_estimates because there's no rpc command to persist it to disk like for the mempool)
+17:17 <darosior> Thanks for the head up shesek !
+17:20 <shesek> if someone wants to PR a "savefeeestimates" rpc to bitcoin core, I could fix this. :)
+17:22 <darosior> #shesekfixesthis
+17:23 <darosior> I've been touching the fee estimation quite a lot, if there is conceptual ACK i could give it a shot
+17:23 <darosior> Do you have an open ticket ?

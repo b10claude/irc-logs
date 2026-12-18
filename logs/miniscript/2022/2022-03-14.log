@@ -1,0 +1,63 @@
+00:00 <jeremyrubin> and if you *do* get a modified PSBT, you can work with the error'd one returned as Err((Psbt, errors)) and you can see which ones actually errored in the vec w/ the index
+00:00 <jeremyrubin> altho maybe InputError has an index field already
+00:01 <jeremyrubin> if finalize takes psbt instead of &mut psbt i think it's more clear that either you're OK with your psbt getting mut-d, or you have to clone it and then can combine back (if passed in from somewhere else)
+00:02 <jeremyrubin> but the returning of the PSBT as a part of the result really helps with making the error handling code cleaner (since you either get an Err((psbt, erros)) or Ok(psbt) v.s. some error you need to check elsewhere
+09:55 <darosior> sanket1729: i don't have an opinion on the API, but if it can help here is how we use it: https://github.com/revault/revault_tx/blob/c7e3e29ed37c06196ea241015cfe92c28d1957bf/src/transactions/mod.rs#L332-L368.
+11:29 <andytoshi> jeremyrubin: what Psbt are we returning here? are you proposing that finalize() clone the whole psbt before modifying it?
+11:29 <andytoshi> that's very expensive, we should do it inline so the user has some choice
+11:31 <sanket1729> Let's do both then. finalize_mut() and finalize()
+11:32 <andytoshi> sgtm
+12:02 <afilini> Maybe he is suggesting to take ownership of the psbt and then return it?
+12:46 <sanket1729> afilini: I think that would still require cloning the initial state of psbt to error the unmodified form in the error case. 
+12:48 <afilini> Ah yes, if you wanna return it unchanged you need to clone
+12:48 <sanket1729> I think we can leave the API iteration after some feedback in Rc or next major release. We have all the functionality that we need with `finalize` and `finalize_mut`. 
+12:49 <afilini> I thought the idea was to make it more obvious that the psbt will be changed
+12:49 <afilini> Sometimes completely, sometimes partially
+12:49 <afilini> Yeah I'm personally ok with both options, I was just trying to interpret his idea
+13:19 <jeremyrubin> The error would be partially modified 
+13:19 <jeremyrubin> You'd take ownership of it and return it 
+13:20 <jeremyrubin> If you want it unmodified after, it'd be up to caller to clone beforehand 
+13:21 <jeremyrubin> I we just need to be sure that if a given input is going to fail to finalize that we've not yet modified it's data unfixable 
+13:22 <jeremyrubin> afilini I think gets it 
+13:25 <jeremyrubin> darosior's approach makes sense to, ensure you aren't going to corrupt an input before modifying it saving you the clone. 
+13:28 <jeremyrubin> It's also possible to codify that you must have a check  done before you finalize by making is_finalizable grant an object capability that wraps the psbt. E.g. Result<Finalizable(PSBT),  (Error, Psbt)>
+13:29 <jeremyrubin> And Finalizable is not constructable outside the library, and is the only way to call finalize. 
+13:30 <jeremyrubin> What's cool is that using that sort of API we can actually construct the final witnesses in the Finalizable and not repeat thos allocs nor modify the psbt. But that might be a future work thing 
+14:53 <sanket1729> andytoshi: can you also look at 306 and 308?
+15:01 <andytoshi> sanket1729: sure
+15:06 <sanket1729> I am also not sure about _mut naming in 305
+15:07 <sanket1729> I think I understand jeremyrubin's suggestion. Probably better than current 305. I also found a bug in 305 that needs updating, and while I am at it will also update APIs to consume self and return Result(Psbt, (Psbt, Error)) 
+15:20 <andytoshi> cool
+15:20 <andytoshi> thank goodness for the integration ixes
+15:20 <andytoshi> tests*
+15:20 <andytoshi> no way i would've seen that bug
+15:25 <sanket1729> I have created a draft PR for the tests that I will undraft after we merge 305 and 308
+15:27 <andytoshi> dope
+15:53 <sanket1729> andytoshi: Final three PRs: 308(multi_a interpreter)/310(bug fix) and then finally integration tests(309). 
+16:01 <andytoshi> dope, will get through them today
+17:17 <jeremyrubin> sanket1729: i think the implementation looks fine, docs a little off. 
+17:17 <sanket1729> I changed it multiple times, forgot to update the docs.
+17:19 <jeremyrubin> nw
+17:20 <jeremyrubin> i think the API makes some sense, the only sort of issue that i see is that we clobber the input in finalizer::finalize, so when we return Err((Psbt, Error)) we no longer have the info to try e.g. adding data and re-finalizing (or even really seeing exactly what went wrong)
+17:21 <jeremyrubin> i think it's OK because now for users it is more clear that they should keep a clone when using this API
+17:22 <jeremyrubin> the only other option would be, before we clobber the input in finalize_input, if we first swap the input for a blank one, then clobber it.
+17:23 <jeremyrubin> maybe we'd want     interpreter_inp_check(psbt, secp, index, utxos)?; to take in an input ref instead of / with index
+17:24 <jeremyrubin> and then it'd be possible to just try a finalized input, if it fails, throw the finalized input into an error Error::InvalidFinalizedInput{finalized_from:psbts.input[index].clone(), finalized: failing_input}
+17:25 <jeremyrubin> but if it succeeds, then clobber it and swap the psbts.input[index] = suceeding_input
+17:25 <jeremyrubin> not sure if that makes sense, but then the error case of finalize would not have dropped all the info out of the failed to finalize psbt
+17:26 <jeremyrubin> ahhh
+17:27 <jeremyrubin> maybe even simpler would be to have the finalize call just clone the input each time before it tries to finalize and "restore it" if it fails? not great for performance, but better than a whole psbt clone
+17:28 <jeremyrubin> or lastly, have the finalize "reset everything" part happen as a separate function, then nothing gets clobbered
+17:30 <sanket1729> If the input is mutated, it is always mutated successfully, or it stays unmutated. So, all the desired behaviors can be achieved by looping psbt inputs and calling `finalize_inp`
+17:30 <jeremyrubin> that seems not quite right?
+17:31 <jeremyrubin> https://github.com/rust-bitcoin/rust-miniscript/blob/6cd1fb66241b08439d8ad2d1335828007519c204/src/psbt/finalizer.rs#L433
+17:31 <sanket1729> Yes. If that happens, it is an implementation bug!
+17:32 <sanket1729> I can re-arrange the code so that mutation only happens later to make it more clear
+17:33 <jeremyrubin> ahh
+17:33 <jeremyrubin> wasnt clear to me that was the case
+17:34 <jeremyrubin> +1 point for adding "implementation error" error variant so we know if it's a caller issue or a bug
+17:35 <jeremyrubin> sanket1729: one example where this is maybe not true is in theory if a signer adds invalid signatures
+17:35 <jeremyrubin> a better finalizer might check these things, but interpreter can detect (in theory) bad sigs
+17:40 <sanket1729> Yes, true. Good point about signers adding bad signatures. The current interpreter will detect invalid signatures for inputs that it can finalize. It is not only an implementation error than. 
+17:40 <sanket1729> Anycase, I can re-arrange the code so that check happens before mutation
+18:04 <jeremyrubin> sanket1729 awesome

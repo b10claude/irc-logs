@@ -1,0 +1,162 @@
+00:15 <shesek> btw, I made the changes to expose the TaprootSpendInfo in the minsc runtime: https://min.sc/next/#gist=e9e714200e3e84eae36f6de0653946e3:0
+00:17 <shesek> it coerces into a scriptPubKey when used as one (for example in address()) and there are some new functions available for inspecting it: https://min.sc/next/#gist=e9e714200e3e84eae36f6de0653946e3:1 (also tapInternalKey() and tapScripts() to get the control blocks)
+09:56 <sanket1729> jeremyrubin: explore everything left than right
+09:56 <sanket1729> I always assumed that to be the canonical ordering
+09:57 <sanket1729> Good point tough, even BIP371(taproot Psbt BIP) is not explicit about it
+10:05 <sanket1729> shesek_: I don't remember why it was private. I don't think it being private is necessary. I agree that it is more intuitive, will make a PR before release to make it pub
+10:24 <sanket1729> I do think, using builder API is simpler, but the choice can be given to users to implement what they feel is simplest
+10:24 <sanket1729> This is how I was imagining the API would be used: https://gist.github.com/sanket1729/9d92d1ad962769c7832f3df835dc7d5a
+12:57 <shesek_> sanket1729, incredible, thank you :-)
+12:57 <shesek_> would it help if I sent the PR?
+16:58 <jeremyrubin> sanket1729: more probelmatically, your represenations may not even have a left or right if you use an unordered set ;) (but good thing we talked about using BTrees for rust wherever we can ;) )
+17:00 <jeremyrubin> E.g., enum Tree<T> { Node(HashSet<Box<Tree<T>>>, Leaf(T))
+17:00 <jeremyrubin> it's sometimes a weird choice of repr, but these come up sometimes in various algos like e.g. tries 
+17:05 <jeremyrubin> in taproot it's also funny because the nodes get switched up into lexicographic order for hashing
+17:05 <jeremyrubin> so it's not even clear to me there is ONE canonical ordering
+17:05 <jeremyrubin> since you could permute neighboring things in theory and get the same answer?
+17:07 <jeremyrubin> this also has some funny implications, now that i think of it, for descriptors
+17:08 <jeremyrubin> (i dont really know the notation that well so bear with)
+17:08 <jeremyrubin> Q: give a descriptor with N paths having different xpubs, will derivations give the same script fragments the same lookup path in the taproot tree?
+17:08 <jeremyrubin> A: No, because the lexicographic ordering ends up permuting the tree
+17:09 <sipa> if by "path" you mean left/right, of course... there is no left/right in taproot trees
+17:09 <jeremyrubin> yep!
+17:10 <sipa> if by path you mean the merkle path values... yes, but that'd even be the case if we didn't have the lexicographic sorting
+17:10 <sipa> (because the hashes depend on the keys in the leaves)
+17:10 <jeremyrubin> yep
+17:10 <jeremyrubin> im just pointing out theres not really a good canonical DFS
+17:11 <sipa> for a specific script tree, there is... just sort the leaves lexicographically at every level
+17:12 <sipa> if you're talking about a descriptor which has key expressions that depend on the index; indeed... but descriptors always have many different ways of encoding the same thing
+17:12 <sipa> well, not always, but it's far from the only ambiguity
+17:16 <jeremyrubin> sipa: the issue is you can't really do the lexicographic sorting for the example sanket gave https://gist.github.com/sanket1729/9d92d1ad962769c7832f3df835dc7d5a
+17:16 <jeremyrubin> in this example, the nodes are sorted, so it doesn't matter
+17:17 <jeremyrubin> err not sorted, fixed in order
+17:17 <sipa> i guess i'm missing context then
+17:17 <jeremyrubin> but the lexicographic ordering isn't info you'd have when you visit each node
+17:17 <sipa> why do you need a canonical ordering in the first place?
+17:18 <jeremyrubin> a user specifies a tree and they want to use it to create a taproot address
+17:19 <sipa> yes, ok
+17:19 <jeremyrubin> in this case, the user then makes a taproot builder
+17:19 <jeremyrubin> and then the builder creates a taproot spend info
+17:19 <jeremyrubin> they have to save the taproot spend info
+17:19 <jeremyrubin> not the tree spec 
+17:20 <sipa> why?
+17:20 <jeremyrubin> because otherwise the tree spec is not canonically traversible &they can't recover the merkle proofs
+17:20 <sipa> in a descriptor, they effective have the tree
+17:20 <sipa> why does it need to be canonically traversable
+17:21 <sipa> every tree gives rise to some address; most reorderings of that tree will give a different address, some will give the same address
+17:21 <sipa> without the lexicographic sorting, all reorderings would give a different address
+17:21 <jeremyrubin> yes
+17:21 <sipa> just keep the tree in the order you want it
+17:21 <jeremyrubin> 🤦
+17:21 <jeremyrubin> yes, you need a canonical order to search the tree
+17:22 <jeremyrubin> this is part of the issue that shesek is having
+17:22 <sipa> sorry, i don't understand what you're trying to achieve
+17:22 <sipa> or why just keeping the tree is a problem
+17:22 <jeremyrubin> well it's not *just* keeping the tree
+17:22 <jeremyrubin> it's keeping the tree and a canonical DFS
+17:22 <jeremyrubin> which is what "keep the tree in the order you want it" means
+17:23 <jeremyrubin> shesek is manually creating a tree out of minsc
+17:23 <sipa> forget the lexicographical ordering that taproot trees have
+17:23 <jeremyrubin> and then wanting to generate a Taproot builder from that
+17:23 <sipa> and think of them as trees where the order of children always matters
+17:23 <jeremyrubin> and sanket1729 said 'visit them in DFS order'
+17:24 <jeremyrubin> and i responded that if you do that, you should have a canonical DFS ordering for the tree representation being used
+17:24 <jeremyrubin> otherwise you aren't reproducible from your tree spec to a descriptor 
+17:25 <sipa> a DFS traversal of a tree (i.e., list of (leaf, depth) pairs in traversal order) can be converted to the tree and the other way around
+17:26 <sipa> i think we're talking past each other... answer this to me: do you believe that the problem you're trying to solve is in any way made more complicated by the fact that taproot merkle trees do this lexicographic ordering thing?
+17:27 <sipa> because you say "canonical ordering", and I'm not sure if you're referring to the mapping between (normal) trees and their DFS traversal order, or to the fact that some reorderings of taproot script trees do not change the hash
+17:28 <sipa> (or about something specific to the rust API, in which case I'm ignorant)
+17:30 <jeremyrubin> > 10:05 <jeremyrubin> so it's not even clear to me there is ONE canonical ordering
+17:30 <sipa> of what?
+17:30 <jeremyrubin> the order that you have to feed nodes into a taproot builder to get the same address out
+17:30 <jeremyrubin> that's all i'm pointing out
+17:31 <sipa> just the DFS traversal order
+17:31 <jeremyrubin> which DFS traversal order 
+17:31 <sipa> you have a tree
+17:31 <sipa> ignore the fact that taproot trees do this funky thing where they lexicographically sort child hashes to compute the parent
+17:32 <jeremyrubin> i am 
+17:32 <sipa> traverse the tree in DFS order
+17:32 <jeremyrubin> ok
+17:33 <sipa> (list of (leaf,depth) pairs) is just another way of describing a tree
+17:33 <sipa> which avoids recursive/tree algorithms
+17:33 <jeremyrubin> ok
+17:33 <jeremyrubin> imagine i fill the tree left-right vs right-left
+17:34 <jeremyrubin> i will get a different result, yes?
+17:34 <jeremyrubin> so you also need to define what the DFS order is
+17:34 <sipa> DFS is DFS
+17:35 <sipa> like draw the tree on a piece of paper, root at the top, leaves at the bottom... read the leaves from first to last
+17:36 <jeremyrubin> i think that's the point
+17:37 <jeremyrubin> imagine i, instead, scan the list
+17:37 <jeremyrubin> and i make a list (depth, set (leaf, occurences))
+17:38 <jeremyrubin> and then i draw up a random tree satisfying that constraint
+17:38 <sipa> what are occurrences?
+17:38 <jeremyrubin> if you disallow repeating the same leaf >1 times for simplicity, it would always be 1
+17:38 <sipa> oh, just a count, i see
+17:39 <sipa> so a list of pairs (depth, multiset of leaves)
+17:39 <jeremyrubin> the point is that you'd be able to make > 1 binary trees that have the same DFS ranking, but not a 'canonical' thing
+17:39 <sipa> that's not a faithful representation of the tree
+17:39 <jeremyrubin> cool, we agree
+17:39 <sipa> you lose information about the structure
+17:40 <sipa> so don't do that
+17:40 <jeremyrubin> ok we agree
+17:40 <sipa> ok
+17:40 <jeremyrubin> that's the point
+17:40 <jeremyrubin> if shesek is going to make some custom tree outside of Miniscript
+17:40 <sipa> in that case i agree with a point, but don't see why it matters :)
+17:41 <sipa> if you want to represent trees, you need faithful encodings of them
+17:41 <jeremyrubin> the advice to traverse in DFS orders means he should be careful to ensure his representations have a canonical DFS order
+17:41 <jeremyrubin> sipa:
+17:41 <jeremyrubin> oops
+17:41 <jeremyrubin> so consider the tree as follows, which is faithful, but does not permit a simple DFS
+17:42 <jeremyrubin> data Tree a = Node (Set(Tree a) | Leaf a
+17:43 <sipa> parenthesis is unbalanced
+17:43 <jeremyrubin> data Tree a = Node (Set(Tree a)) | Leaf a
+17:43 <jeremyrubin> lol
+17:43 <sipa> the set can only have exactly two elements, or also more?
+17:44 <jeremyrubin> let's assume it can support >2, but that your input data is always a binary tree
+17:45 <sipa> so... if you're talking about general trees (ignoring the lexicographic sorting aspect), that's not actually a faithful representation
+17:45 <sipa> but it happens to be sufficient for our taproot trees
+17:45 <jeremyrubin> what is a faithful representation?
+17:45 <sipa> one that lets you recover the tree
+17:45 <jeremyrubin> maybe my advice boils down to be careful to have a faithful representation?
+17:45 <sipa> without loss of information
+17:46 <jeremyrubin> gotcha, so actually this is a faithful tree
+17:46 <jeremyrubin> i can give you a canonical DFS for it
+17:46 <sipa> in any case, for the use case of taproot trees, you can define a canonical ordering of the leaves here: just pick the first element of the set first
+17:46 <sipa> s/pick/traverse/
+17:46 <jeremyrubin> sipa: nit: not the first element of the set, you have to Ord the elements and pick the first
+17:47 <jeremyrubin> the whole point is the Set's notion of first might be randomized
+17:47 <jeremyrubin> e.g. hash set
+17:47 <jeremyrubin> but it's still faithful!
+17:47 <sipa> only if you're talking about taproot script trees
+17:48 <sipa> for generic trees, this is not a faithful representation, as the order of the children may matter
+17:48 <sipa> so this loses some information... but what is lost is exactly the part that doesn't matter for taproot trees
+17:49 <jeremyrubin> ah -- well i think the point is that it works for not just taproot trees, but for any tree where i don't care *which* order, but i do care that there is *an* order
+17:49 <jeremyrubin> as long as `a` is Ord a, then you can define a canonical DFS for whatever algorithm
+17:49 <sipa> right, agree
+17:49 <jeremyrubin> and if you want to preserve order for some other reason, just do a = (int, b)
+17:50 <jeremyrubin> altho maybe that makes set querying bad
+17:50 <sipa> my advice would be to not use such a representation (sets tend to be more complex than just lists, even though they're information theoretically "simpler")
+17:50 <jeremyrubin> so maybe a = (b, int) and when you extract from the hash set sort by b
+17:50 <jeremyrubin> *int
+17:50 <jeremyrubin> i think we share the same advice
+17:50 <jeremyrubin> which is more or less what i was saying
+17:51 <sipa> and represent your trees as Tree a = Node (Tree a, Tree a) | Leaf a
+17:51 <sipa> or as lists [(a, depth)]
+17:51 <jeremyrubin> so there are real reasons not to do this in rust
+17:51 <jeremyrubin> and C++
+17:51 <jeremyrubin> which is that you need to do: Tree a = Node (Box<Tree a>, Box<Tree a>)  | Leaf a
+17:51 <sipa> or as anything equivalent to it... as long as it maintains the order of children
+17:52 <jeremyrubin> so you end up with a lot of Boxes and stuff
+17:52 <sipa> ah, this is rust syntax?
+17:52 <jeremyrubin> ugh
+17:52 <sipa> i thought it was haskell
+17:52 <jeremyrubin> hybrid 
+17:52 <jeremyrubin> let me fix
+17:52 <sipa> it doesn't matter
+17:52 <sipa> i think i got your point
+17:55 <jeremyrubin> it's just a fun source of bugs because it's something where you'd like see your code work fine end to end, then try to repeat it and get different results, but if you were testing it e.g. inside WASM you'd see it work again (no entropy!), so it's kind of a confusing one. 
+17:56 <jeremyrubin> conseqeuntly, i've been trying to make sure that we always prefer BTree based sets/maps so that things are always ordered in the rust code 
+17:57 <jeremyrubin> since using the hashmap things not only adds DoS concerns when using from WASM, but also leads to some undesirable behaviors around repeatability 
+17:57 <jeremyrubin> but AFAIU we don't use them inside any data structures presently 
+17:58 <jeremyrubin> but anyways, interesting chatting :)

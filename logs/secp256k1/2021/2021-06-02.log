@@ -1,0 +1,82 @@
+00:30 <gmaxwell> I was talking to sipa today about the fact that the endomorphism operation can be batched.
+00:30 <gmaxwell> Basically, in strauss instead of applying the endomorphism to each point in the WINDOW_A table,
+00:30 <gmaxwell> you can instead multiply the accumulator by beta or beta^2 to switch the accumulator between endo
+00:30 <gmaxwell> and non-endo, track what state its in, apply the operations for the current state and only switch
+00:30 <gmaxwell> when necessary.
+00:30 <gmaxwell> For just a single variable base exp (and assuming G table is adjusted so it doesn't care either way)
+00:30 <gmaxwell> I measure and average of 35 field multiplies needed for this state swapping. But for a large enough
+00:31 <gmaxwell> number of points it should win.. asymptotically it will need 128 field multiplies (e.g. every digit is
+00:31 <gmaxwell> non-zero for both endo and non-endo additions) compared to 9*N needed by the currently code,
+00:31 <gmaxwell> so certainly by 16 points but probably fewer.
+00:31 <gmaxwell> Same can be done for negations, though it might not be worth the accounting overhead.
+00:31 <gmaxwell> Similarly can be done with pippenger, in a simple and almost form just applying this
+00:31 <gmaxwell> to the comb column accumulator, but leaving the wnaf ladder alone.
+00:31 <gmaxwell> e.g. apply all the positive endo to each column accumulator, negate. apply all the negative endo,
+00:31 <gmaxwell> endo-transform, apply all the negative points, negate, apply all the positive points.
+00:31 <gmaxwell> In that case it'll be faster as soon as batching gains beat reuse of the precomputed values...
+00:31 <gmaxwell> this will happen for some sufficiently large number of inputs, I think.
+00:31 <gmaxwell> I think perhaps the batching could also be spread across the pippenger wnaf ladder, but I haven't really given it any thought.
+00:31 <gmaxwell> Maybe, if things are lucky, the size when pippenger starts getting used is also large enough
+00:31 <gmaxwell> that this approach is a win. :)  I doubt anyone wants more algorithms to switch between. :)
+00:32 <sipa> and if we do this, it would be essentially free to include the G additions into this endo-multiplying system
+00:33 <sipa> so if we additionally make G split 1/lambda rather than 1/2^128 like now, we can just drop the 2^128-scaled G precomputed table (and either gain half the memory, or increase its window size by 1 bit for the same window size)
+00:33 <sipa> with that change, perhaps it's a win for smaller numbers of strauss points even
+00:35 <sipa> (though, i guess not, the gain from going from window 15 to window 16 is tiny)
+00:40 <gmaxwell> yeah though it might also be useful to increase window_a's size.  Hard to say, it seems unlikely to me that any variation of this will be faster for just one variable-base.
+11:03 <michaelfolkson> Thanks for sharing this gmaxwell, I don't understand some of it, need to revisit endomorphism :)
+12:37 <roconnor> sipa: pippenger doesn't use the g_128 table. ... or I guess you are talking about strauss.
+12:39 <roconnor> I mean, strauss is "typically" used for non-batch verification.  I'm not sure eliminating the table is going to be a win for that.  I guess that would need to be tested.
+12:39 <roconnor> Then pippenger is used for large batchs.
+12:40 <roconnor> and I've been sort of assuming that those are the two main use cases, and that small batches will be rare in practice.
+12:47 <roconnor> Maybe I'm wrong, and we will batch verify very small number of signatures within one transaction.
+14:37 <sipa> roconnor: yeah, i was only talking about strauss
+14:37 <sipa> pippenger is only used for 100+ points or so
+14:38 <roconnor> you say "is only used" but I was figuring that is going to be the vast majority of batch cases
+14:41 <sipa> eh, this was in the comtext of deciding whether this variant was worth it even for cases with 1 or just a few points
+17:07 <sipa> test
+17:12 <real_or_random> sipa: PASS
+17:12 <sipa_cloud> 1/1 tests successful
+17:12 <sipa_cloud> goodbye
+17:33 <gmaxwell> roconnor: I don't know about that assumption wrt batching.  E.g. when verifying single transactions, it makes sense to batch across all their inputs, esp if they're all sighash_all.  It would be the easiest form of batching to implement in Bitcoin.
+17:34 <roconnor> what's a typical number of inputs? 2 or 3?
+17:35 <gmaxwell> Sure, but there are many transactions that have dozens.
+17:36 <roconnor> also fun to think about, we could multiply by lambda or lambda^2 depending on which has the "smaller" wnaf.
+17:36 <roconnor> ... this though is less than half-baked.
+17:36 <roconnor> *thought
+17:38 <sipa> or -lambda or -lambda^2
+17:38 <gmaxwell> roconnor: I think I checked that at some point and found that the difference is extremely small. The L1 norm of the large window wnaf vectors is quite close to the maximum, so the lesser choice of two different ones doesn't change things much.
+17:41 <gmaxwell> (er, should have said L0 norm there)
+17:55 <roconnor> sipa: I was picturing some sort of magical optimization where we repeatedly add points then multiply the accumulator by -lambda.
+17:55 <roconnor> and everything lines up perfectly.
+17:58 <sipa> so while lambda is a cube root of 1, -lambda is a hextic root of 1
+17:58 <roconnor> yes. a primitive root even.
+18:00 <roconnor> Factor[x^6 - 1] = (x - 1) (x^2 + x + 1) (x + 1) (x^2 - x + 1)
+18:07 <gmaxwell> sipa: one thing that occured to me is that fixed window naf would reduce the maximum number of batch endo batches.
+18:08 <gmaxwell> (but when I thought about it some, I realized it wouldn't really improve the situation for one point, so I didn't think about it too hard)
+18:10 <sipa> that's a good question: how much better is variable-width wnaf than fixed-width?
+18:11 <gmaxwell> I had ... assumed ... that they were actually the same in performance, other than fixed width potentially needing an extra offset addition.
+18:12 <gmaxwell> (and figured if we ever constructed a double-double operation that was more efficient than two doublings, that it would make sense to move to fixed window)
+18:12 <sipa> with variable width wnaf with values ranging {-15, -13, -11, ..., 15}, you have at most 1/6 of coefficients nonzero, and on average 1/7
+18:13 <sipa> i don't think fixed with wnaf can be as good
+18:13 <sipa> *width
+18:31 <gmaxwell> they're both at most 1/6 at least.
+18:33 <sipa> and for fixed width the average and worst case have to be equal
+18:34 <gmaxwell> ah, does fixed never add a zero? Thats interesting.
+18:36 <sipa> well it wouldn't be constant time if it did
+18:37 <sipa> hmm, it could be cmoving of course
+18:37 <gmaxwell> yeah, there isn't a reason we couldn't add infinities in constant time.
+18:38 <sipa> yeah, it's only cmoving the table search and negation
+18:38 <sipa> but the added point is always ->infinity=0
+18:39 <gmaxwell> In any case, 1/7 and 1/6 aren't that differen't. Thats a difference that could plausably be oovercome by an optimized 32P operation. :P
+18:40 <roconnor_> batch verfication doesn't need to be constant time?
+18:42 <sipa> no
+18:43 <gmaxwell> Pippenger uses the fixed window NAF because the efficiency of the odd-multiples comb depends on bunching up all the additions at the same places.
+18:44 <gmaxwell> The fact that pippenger is essentially constant time might someday make it easier to vectorize, but there isn't any need for it to be constant time.
+18:45 <sipa> gmaxwell: yes, but i'm not sure the difference is enough to weight up against the (also very small) cost of computing fewer beta multiplies
+18:45 <gmaxwell> sipa: I expect it is for a big enough batch, but by that point its not using strauss anymore.
+19:30 <real_or_random> I can't follow everything here but it's great to see that this very active discussion ^^ I can imagine we'll have a nice algorithm in the end
+19:31 <roconnor> I can imagine we have 27 nice algorithms in the end each optimial for one or two batch sizes.
+19:31 <real_or_random> indeed...
+19:32 <sipa> hahaha
+19:34 <real_or_random> Bu the way, I said may sound like a strange comment from the side line but I think i should  try not to get involved further. Three a pretty good number of brains (in particular yours) and we also need people working on higher layers ^^
+19:35 <real_or_random> *what I said

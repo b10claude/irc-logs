@@ -1,0 +1,135 @@
+00:18 <andytoshi> jeremyrubin: because eventually they will be n-ary
+00:18 <andytoshi> interesting that Box<(Self, Self)> wouldn't be doable
+00:21 <jeremyrubin> ah either is OK
+00:22 <jeremyrubin> you just need one heap allocation somewhere
+00:23 <andytoshi> arguably we should replace the vec with a tuple though, we have no immediate plans to figure out n-ary policies
+00:23 <andytoshi> and a bunch of other immediate plans that will take us the next $indefinite_future
+00:24 <andytoshi> sanket1729: thoughts on doing this, while we're breaking Policy anyway?
+00:31 <jeremyrubin> I think it would be fine to also just remove the And and Or variant and replace them with a static function And and Or which takes the same args and stubs in a threshold...
+00:31 <jeremyrubin> altho i guess thresh can't take the probabilities
+00:36 <andytoshi> oh you're talking about concrete::Policy
+00:36 <jeremyrubin> it applies to both 
+00:37 <andytoshi> semantic::Policy already only has thresholds iirc
+00:37 <jeremyrubin> Miniscript itself doesn't really need it IMO since n-ary in the repr doesn't matter too much
+00:38 <jeremyrubin> but as a frontend, I sorta think policy should strive to have safe constructors 
+00:38 <andytoshi> the only place we have n-ary and/or is in policy::Concrete, which is supposed to represent a distinct language from miniscript which could indeed have n-ary and and or
+00:38 <andytoshi> wdym "safe constructors"
+00:38 <jeremyrubin> so NonZero is also kind a weird one for example 
+00:38 <jeremyrubin> ah
+00:38 <jeremyrubin> that like the enum variants don't error, to the extent possible, on translation/compilation
+00:39 <jeremyrubin> so it's weird that they support Vec in policy but still throw a BinaryOp error
+00:39 <andytoshi> i mean, it's always the case that if you manually construct these objects you can make invalid things that will panic
+00:39 <andytoshi> for literally every object in the library i'm pretty sure
+00:39 <andytoshi>  if you want to avoid that then use the actual constructors
+00:40 <jeremyrubin> there aren't smart constructors for policy concrete tho
+00:40 <andytoshi> there is from_str
+00:40 <jeremyrubin> i agree if there were smart constructors that'd make more sense
+00:40 <jeremyrubin> lol
+00:40 <jeremyrubin> from_str is a constructor i suppose
+00:41 <andytoshi> yes .. it is the only constructor
+00:41 <andytoshi> and literally the only way that we ever construct these things outside of tests
+00:41 <jeremyrubin> well who is we here ;)
+00:41 <andytoshi> the people who designed and implemented miniscript
+00:42 <jeremyrubin> i mean, templating into a string in order to translate out of it from rust is just sort of weird design?
+00:42 <andytoshi> i'm sorry we did not document "these types are public only because it'd be impossible to satisfy every use case without exposing the innards. do not do this unless you really know what you're doing"
+00:42 <andytoshi> you are welcome to come up with a different design
+00:42 <jeremyrubin> ok
+00:43 <andytoshi> the rust compiler also does this btw
+00:43 <jeremyrubin> does what?
+00:43 <andytoshi> it is designed to be interfacted via string, and if you directly construct AST types and shit you will cause errors
+00:43 <jeremyrubin> ah
+00:43 <andytoshi> it's basically the only sensible way to write a library for a separate laguage
+00:43 <jeremyrubin> i think it would definitely be a good idea to not expose the enum how it is
+00:43 <jeremyrubin> it's pretty easy to make it private to construct
+00:44 <andytoshi> that would break a ton of special-case stuff
+00:44 <andytoshi> including e.g. template-matching on certain-shaped descriptors
+00:44 <andytoshi> if you write a full regex language (or something) for filtering and matching descriptors then you can make the constructors private
+00:45 <jeremyrubin> hmm
+00:46 <jeremyrubin> so the way that i've done similar things is by having a into mirror struct that doesn't impl compile 
+00:46 <jeremyrubin> and you can't RT it at a type level, except via to_str -> from_str
+00:46 <jeremyrubin> that gives you the power of pattern matching while prevent dumbass users like myself from doing what shouldn't be done 
+00:47 <andytoshi> RT?
+00:47 <andytoshi> i don't understand how you can allow arbitrary pattern matching without letting users make invalid structures
+00:47 <jeremyrubin> Round Trip
+00:47 <andytoshi> there is no way to make a pub(readonly) enum
+00:48 <jeremyrubin> you have Policy and ViewPolicy
+00:48 <jeremyrubin> impl From<Policy> for ViewPolicy
+00:48 <andytoshi> ah ok .. so you can consrtuct a fucked up ViewPolicy but why would you
+00:48 <andytoshi> interesting idea
+00:48 <jeremyrubin> and you can call ViewPolicy::to_string
+00:48 <andytoshi> right
+00:48 <jeremyrubin> and Policy::from_str
+00:48 <andytoshi> right
+00:49 <jeremyrubin> but you don't allow From<ViewPolicy> for Policy
+00:49 <jeremyrubin> if you are feeling particularly lazy, you can also make Viewable a type tag
+00:49 <andytoshi> heh, that is our MO..
+00:49 <jeremyrubin> struct Viewable;
+00:49 <jeremyrubin> struct Invisible(())
+00:49 <jeremyrubin> Policy<Viewable>
+00:49 <jeremyrubin> Policy<Invisible>
+00:50 <jeremyrubin> and you just need to annotate all the branches with the tag T
+00:50 <jeremyrubin> it can be a phantomdata
+00:50 <jeremyrubin> idk if theres a benefit of that vs zst, but the layouts are identical, so i bet it's very fast to actually convert 
+00:51 <andytoshi> lol i wish
+00:51 <andytoshi> but in any case .. it's plausible that our exsting tags could be adapted, for Miniscript at least
+00:51 <andytoshi> like, we have segwit/taproot/etc contexts
+00:51 <andytoshi> we could have a "VIewOnly" context or something
+00:51 <jeremyrubin> yeah that seems like one way to do it
+00:51 <jeremyrubin> Viewable can also be a trait
+00:51 <jeremyrubin> trait Viewable
+00:52 <jeremyrubin> and make the existing contexts impl Viewable if they should be 
+00:52 <andytoshi> actually i'm not sure this works .. if we use a tag, and users can mutate/construct Policy<ViewOnly>
+00:52 <andytoshi> how do you prevent them from doing the same to a Policy<Actual>
+00:52 <jeremyrubin> struct Actual(())
+00:52 <jeremyrubin> the () is private
+00:52 <jeremyrubin> so it can't be constructed by a user
+00:52 <andytoshi> ok, yeah, i see
+00:52 <jeremyrubin> ah but i guess they can modify the other field?
+00:53 <andytoshi> ah .. yeah.
+00:53 <jeremyrubin> I think it needs to be just an inner wrapper over all the data then
+00:53 <jeremyrubin> which is fine
+00:53 <andytoshi> ok, that's pretty rough, i think it'd be cleaner to just duplicate the whole type then
+00:53 <andytoshi> anyway we should add some docs for now telling people not to construct shit directly unless they are willing to cut themselves
+00:54 <andytoshi> adding Yet Another Miniscript Datastructure is probably too invasive for right now while we're doing the taproot stuff and other cleanups
+00:54 <jeremyrubin> it might also be cool to add some macros that can stitch together a string 
+00:54 <jeremyrubin> that way if you *are* doing it programmatically, at least you have a valid string at the end
+00:54 <andytoshi> yeah -- that'd require syntax enxts
+00:54 <andytoshi> right
+00:55 <jeremyrubin> that's basically the main reason i use the ast
+00:55 <andytoshi> you're welcome to open a wishlist issue about this, maybe somebody will show up and do it
+00:55 <andytoshi> yeah, i do the same thing
+00:55 <jeremyrubin> xwdym
+00:55 <jeremyrubin> I thought no one uses the ast outside of tests :p
+00:55 <andytoshi> :P
+00:55 <jeremyrubin> maybe i'll do it after TAB
+00:55 <andytoshi> ok you caught me
+00:56 <jeremyrubin> if it can be done it will be done
+00:56 <andytoshi> for sure
+00:56 <andytoshi> we just didn't have any good solution
+00:56 <andytoshi> i like this ViewStruct idea
+00:56 <jeremyrubin> btw
+00:56 <jeremyrubin> i'm chasing it down and am a couple version back base
+00:56 <andytoshi> but we'll want to also support some "nice" programmatic way to do construction, ideally with compile-time error catching
+00:57 <jeremyrubin> but does max_satisfaction_weight ever panic / should it?
+00:57 <jeremyrubin> I can see if it's been touched lately since i last rebased
+00:57 <jeremyrubin> but may have found a panic
+00:57 <andytoshi> oh neat
+00:57 <jeremyrubin> lemme give you my script real quick...
+01:04 <jeremyrubin> tr(72cd6e8422c407fb6d098690f1130b7ded7ec2f7f5e1d30bd9d521f015363793,{{{thresh(2,pk(c6e90fd4f35e753c84e80df064c10dc8f0b4bc1dc81d0f2651b1779c0b8e3a9f),s:pk(b320989f8a02c3b628cf342fec6a681c704a7cefe60808e3a43b9e657dca77c0)),thresh(2,pk(c6e90fd4f35e753c84e80df064c10dc8f0b4bc1dc81d0f2651b1779c0b8e3a9f),s:pk(b320989f8a02c3b628cf342fec6a681c704a7cefe60808
+01:04 <jeremyrubin> e3a43b9e657dca77c0))},{thresh(2,pk(c6e90fd4f35e753c84e80df064c10dc8f0b4bc1dc81d0f2651b1779c0b8e3a9f),s:pk(b320989f8a02c3b628cf342fec6a681c704a7cefe60808e3a43b9e657dca77c0)),thresh(2,pk(c6e90fd4f35e753c84e80df064c10dc8f0b4bc1dc81d0f2651b1779c0b8e3a9f),s:pk(b320989f8a02c3b628cf342fec6a681c704a7cefe60808e3a43b9e657dca77c0))}},{{and_v(v:thresh(2,pk(c6e
+01:04 <jeremyrubin> 90fd4f35e753c84e80df064c10dc8f0b4bc1dc81d0f2651b1779c0b8e3a9f),s:pk(b320989f8a02c3b628cf342fec6a681c704a7cefe60808e3a43b9e657dca77c0)),older(6)),and_v(v:thresh(1,pk(c6e90fd4f35e753c84e80df064c10dc8f0b4bc1dc81d0f2651b1779c0b8e3a9f),s:pk(b320989f8a02c3b628cf342fec6a681c704a7cefe60808e3a43b9e657dca77c0)),older(18))},{and_v(v:pk(72e11f1ccdeac36aa7507ea
+01:04 <jeremyrubin> fa5a0d9ca5e03de5d40d2c398e9b10d3c0a004905),and_v(v:thresh(2,pk(c6e90fd4f35e753c84e80df064c10dc8f0b4bc1dc81d0f2651b1779c0b8e3a9f),s:pk(b320989f8a02c3b628cf342fec6a681c704a7cefe60808e3a43b9e657dca77c0)),older(1))),and_v(v:pk(72e11f1ccdeac36aa7507eafa5a0d9ca5e03de5d40d2c398e9b10d3c0a004905),and_v(v:thresh(1,pk(c6e90fd4f35e753c84e80df064c10dc8f0b4bc1dc
+01:04 <jeremyrubin> 81d0f2651b1779c0b8e3a9f),s:pk(b320989f8a02c3b628cf342fec6a681c704a7cefe60808e3a43b9e657dca77c0)),older(12)))}}})#6247e7ms
+01:04 <jeremyrubin> ops
+01:04 <jeremyrubin> lemme pastebin that
+01:05 <jeremyrubin> https://gist.githubusercontent.com/JeremyRubin/761d4c97a69a96ec51e4a9f729d6835c/raw/1c5e6fe1b66a6dbb5a85bf9676ae156a2c22a2dc/script
+01:05 <jeremyrubin> so actually it's not max_sat_weight
+01:05 <jeremyrubin> it's address which is panicing on it for me
+01:06 <jeremyrubin> this is in wasm btw
+01:06 <jeremyrubin> im gonna put more loop{}'s to debug...
+01:06 <andytoshi> i'd try to do a unit test outside of wasm
+01:07 <jeremyrubin> good point
+01:19 <jeremyrubin> ok it seems happy outside of wasm
+01:19 <jeremyrubin> the code is kinda sketchy in this address computation thing
+01:22 <jeremyrubin> i'm thinkin it is this lock poison thing
+01:23 <jeremyrubin> or maybe the secp context sanity checks for wasm

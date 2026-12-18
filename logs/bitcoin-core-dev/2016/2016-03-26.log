@@ -1,0 +1,81 @@
+01:08:39 <GitHub73> [bitcoin] accraze opened pull request #7747: [docs] added depends cross compile info (master...depends-build-docs) https://github.com/bitcoin/bitcoin/pull/7747
+08:00:13 <jonasschnelli> gmaxwell: good point with including the ciphersuite into the KDF to avoid a weak-ciphersuite-attack. Haven't thought about that!
+08:00:57 <jonasschnelli> gmaxwell: you said "Personally I'd just suggest dropping the negoation;". I guess you mean only the ciphersuite-negotiation? Not the whole ECDH?
+08:01:02 <gmaxwell> nor did the authors of dozens of other protocols that didn't. I am not so smart, lots of people have failed here before, and I'm only repeating their mistakes.
+08:01:07 <gmaxwell> jonasschnelli: right. 
+08:02:37 <jonasschnelli> gmaxwell: you said: " (also, you're going to need a 256 bit session ID for later auth, and two 512 bit keys for the authenticated encryption);" I don't understand that. I'm only aware of two 256bit keys for both directions ECDH.
+08:02:47 <jonasschnelli> I don't see a need for a auth session id.
+08:03:26 <jonasschnelli> Because I assume the encryption negotiation followed by a auth identity pubkey check will keep the authentication withing the encryption session? 
+08:03:53 <sipa> jonasschnelli: you'll need a session id to sign when doing identity checking
+08:04:26 <gmaxwell> the authentication must bind the session or varrious kinds of MITM identity proxying attacks turn up.
+08:04:33 <sipa> sure, you could sign one of the encryption keys or the ECDH output directly, but it's generally better to separate them
+08:04:52 <jonasschnelli> sipa: Ah. So during the encryption negotiation both side produce a 256bit session id and the other party needs to sign that (together with the pubkey) to ensure a link between the auth and the enc?
+08:05:40 <sipa> jonasschnelli: auth is an overloaded term; do you mean MAC or identity verification?
+08:05:53 <jonasschnelli> identity verification. sry.
+08:06:10 <gmaxwell> jonasschnelli: right thats what the session ID is for.
+08:06:36 <jonasschnelli> So the session ID can be transported unencrypted during ECDH nego.?
+08:06:42 <jonasschnelli> no... wait.
+08:06:52 <gmaxwell> the session ID is just a result of the ECDH.
+08:06:52 <sipa> jonasschnelli: the session ID never ever transported
+08:07:04 <sipa> not encrypted, not unencrypted
+08:07:12 <jonasschnelli> hmm...
+08:07:20 <gmaxwell> The ECDH runs, and the result is a session ID and a set of keys for the encryption/mac.
+08:07:37 <gmaxwell> And the session ID can (optionally) be authenticated.
+08:07:52 <jonasschnelli> so the ECDH calculated point could be the session ID, then run a KDF, get the sym. cipher key?
+08:08:32 <sipa> jonasschnelli: ECDH output is used as seed for a PRNG; from that PRNG you read session id, IV, encryption keys, ... whatever you need
+08:09:14 <jonasschnelli> And to verify identity (identity auth) the requesting peer needs to sign the ECDH calculated point (or a PRNG result from that seed) with his pre-shared idendity pubkey?
+08:09:36 <sipa> yes
+08:09:40 <gmaxwell> you never use the ECDH value directly. They'd sign the session ID. (a PRNG result)
+08:09:53 <jonasschnelli> Okay. Got it!
+08:10:09 <jonasschnelli> Wasn't aware of the possibility to use the ECDH point as seed.
+08:10:16 <gmaxwell> The PRNG input should include the ECDH along with all the 'session context' e.g. any paramter negoiation that was sent. 
+08:10:26 <gmaxwell> (I recommend including one of the public keys in the KDF, to avoid the gratitious loss of entropy; but this is a minor thing) 
+08:10:55 <jonasschnelli> And probably the ciphersuite (if we keep this).
+08:11:12 <sipa> jonasschnelli: i think it makes sense to have ciphersuite versions
+08:11:19 <sipa> and just have one currently
+08:11:24 <jonasschnelli> Yes. I also reserved it for future changes.
+08:11:37 <sipa> negotiation is hard, and general trend is moving away from it
+08:12:03 <sipa> instead just have version numbers of the protocol, and each version has one fixed set of ciphers
+08:12:35 <gmaxwell> sipa: I'm not sure this is better though! consider, if you merely do that, how do you guard against downgrade attacks-- I guess only by supporting just a single version?
+08:12:49 <gmaxwell> otherwise, what you need to do is have the protocol commit to whatever versions were offered.
+08:14:29 <jonasschnelli> Okay. I'll update the BIP and write more specification about the negotiation, session ID, KDF
+08:14:47 <jonasschnelli> pbkdf2?
+08:15:50 <sipa> for KDF you could use rfc6979 (slow!), just a simple SHA256 of ECDH together with a counter, chacha20, or maybe SHAKE (sha3 variant with arbitrary length output)
+08:16:22 <sipa> i like sha3 because it has such large state, so you can put a lot of context in without limiting entropy
+08:17:40 <sipa> the pb in pbkdf stands for password based :)
+08:17:43 <gmaxwell> jonasschnelli: another thing your spec is missing is rekeying. The chacha20/poly must be rekeyed periodically. 
+08:17:55 <jonasschnelli> ^^
+08:18:00 <gmaxwell> pbkdf2 is intentionally slow, not a requirement here.
+08:18:18 <sipa> gmaxwell: my assumption was that you'd do another encinit session occasionally within the encrypted channel
+08:18:24 <gmaxwell> I don't know if you noticed but I suggested that authentication could be done in a way combined with rekeying which would have some very nice properties.
+08:18:32 <jonasschnelli> So... rekey = re-negotiate the whole ECDH secret every x minutes/hours?
+08:18:55 <sipa> every gigabyte
+08:19:07 <sipa> though having time limits is good too
+08:19:42 <jonasschnelli> an right. would something speak against sipas idea of re-key within the current enc session?
+08:20:11 <jonasschnelli> Would probably make the implementation simpler.
+08:20:16 <jonasschnelli> (different message formats)
+08:20:40 <sipa> jonasschnelli: gmaxwell's identity check idea would also automatically result in a rekey
+08:20:42 <gmaxwell> I suggested that to auth, the auth requester send X H(sessionid,server_pubkey), and if the server knows the pubkey for X, she responds with a message saying that she is changing her encryption key, and changes to H(old_encryption_key, server_pubkey) as the new one.. and in the newly encrypted segment she tranmits the signature that proves she knows the secret.
+08:21:18 <gmaxwell> This has a nice properity that if the server pubkey is kept secret; the confidentiality of past communications is preserved even if ECC is broken.
+08:21:43 <gmaxwell> And it also proves that the servers identity key has remained online, if that procedure is used for each rekeying in the future.
+08:23:46 <jonasschnelli> gmaxwell: H(old_encryption_key, server_pubkey)  <--- "old_encryption_key" would be the KDF derived  symmetric key?
+08:23:56 <gmaxwell> Yes.
+08:24:10 <jonasschnelli> And... right. That would be required "in both directions"...
+08:25:32 <gmaxwell> My thought on that is that even when you don't have an identity you're expecting everyone could just support using the generator (private key 1).. so even without a known identity the same protocol would always be used... good for QA and for traffic analysis resistance.
+08:25:42 <jonasschnelli> gmaxwell: and a re-keying without identity auth? new ECDH nego., new session id, but sym. key could be H(old_encryption_key, new_encryption_key)?
+08:26:44 <gmaxwell> yes it could be there is no need to redo ECDH, just a waste of CPU time.
+08:27:12 <jonasschnelli> but how would you create a new shared secret? Using a counter on both sides?
+08:27:32 <gmaxwell> H(old_key) is sufficient.
+08:27:52 <jonasschnelli> ah.. okay. I see. Just hash the hash, ...
+08:28:13 <gmaxwell> for forward security reasons you don't want to be forced to keep the old keys around... they should be destroyed as soon as they're not in use.
+08:28:31 <jonasschnelli> How would the other peer know when it is time to re-key. Probably requested by the responding peer with a new message type.
+08:29:01 <jonasschnelli> s/./?
+08:29:02 <gmaxwell> by sending a message in the channel, "everything that follows will be the next key"
+08:29:20 <jonasschnelli> right. That makes sense.
+08:30:37 <gmaxwell> and my earlier suggestion was to make the auth do this so that the pubkey could be used as a symmetric secret in the rekeying.
+08:32:04 <jonasschnelli> And I suppose the identity auth also needs a timeout (probably time instead of consumed bandwith).
+08:33:03 <gmaxwell> forward secrecy also wants a timeout, so something like 1 hour or 1GB whichever comes first.
+08:33:23 <gmaxwell> not that our need for forward secrecy is so great, but if we're going to do something might as well do it right.
+08:36:16 <jonasschnelli> Okay... Let me update the BIP. I think this iterative improvement approach might lead to something we can use (at least use it for later improvments).
+13:52:56 <GitHub145> [bitcoin] mruddy opened pull request #7748: test and regtest mempool: not require standard, non-mandatory, input script verification flags (master...nonstandard-sighash) https://github.com/bitcoin/bitcoin/pull/7748
+20:19:05 <GitHub135> [bitcoin] sipa opened pull request #7749: Enforce expected outbound services (master...checkservices) https://github.com/bitcoin/bitcoin/pull/7749

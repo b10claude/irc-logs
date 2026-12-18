@@ -1,0 +1,52 @@
+12:24 <m-schmoock> meh, trying to isolate a routing problem. when I isolate it, it does not happen. I know its an issue that happens when using the channels a lot with circular payments, eventually the getroute refuses to find a rout that exist. I know that, because I can still use the excat same path by using rebalance (which adds the last hop manually) 
+12:27 <m-schmoock> grmp. will do anouther hacky workaround by trying exactly that manual last hop on route failures
+19:35 <roasbeef> t0mix: it'll be watching for spends from the channel output, once it sees one hit the chain, then it knows the channel has been closed 
+19:35 <roasbeef> commitment = the channel you can broadcast to unilaterally close the channel w/o interaction from teh other party 
+19:41 <jb55> I'm starting to build a replicated db plugin + encrypted backup service. perhaps this could be generalized somehow but for now it's just going to be encrypted clightning sqlite statements. perhaps these could be converted to some standard format eventually?
+19:44 <roasbeef> encrypted statements, as in queries? 
+19:45 <jb55> roasbeef: yeah
+19:45 <roasbeef> why queries vs a serialzied state decoupled from sqlite? 
+19:46 <jb55> roasbeef: yeah ideally it would be decoupled, queries was just easier for a prototype
+19:46 <roasbeef> but what do queries do for you w/o the state? why wdo the queries need to be encrypted? 
+19:48 <jb55> roasbeef: I just wanted a way to replay the logs to rebuild the db state. everything is ecrypted for privacy, the idea is that a third party could be providing the storage.
+19:49 <roasbeef> so you want a db update log? seems distinct from queries, or by query are you including things like INSERT and UPDATE statements? 
+19:49 <jb55> roasbeef: sorry yeah just update queries, not selects
+19:49 <jb55> insert/update
+19:49 <roasbeef> gotcha
+19:50 <jb55> roasbeef: but you're right, I probably don't need to replay everything if it's just for channel state stuff
+19:50 <jb55> I might as well have some generic format from the start. just haven't evaluated if that would be bad wrt. our other db state...
+19:51 <roasbeef> yeh dunno, implementation details would likely depend on the type of consistent hooks you can insert into the current sqlite execution logic 
+19:52 <jb55> roasbeef: rusty just added low level update/insert hooks so I figure I would just store every one of those for now. but perhaps I could just parse and convert a subset before I send it for replication, and then convert it back when restoring
+19:52 <jb55> we'll see
+19:54 <roasbeef> gotcha, yeh not sure about the details of that, but the thing i'd be concerned with is the level of consistency of those hooks: are they fully blocking and can failed replications be rolled back? 
+19:54 <roasbeef> but ofc i have no idea what i'm talking about when it comes to c-lightning ;) 
+19:55 <jb55> roasbeef: yeah I was thinking the same, I'm sure replication logic isn't trivial. unfortunately sqlite doesn't have master-slave replication so we're forced to roll our own.
+19:56 <jb55> roasbeef: I don't think rollbacks are that much of a concern since the db basically holds a giant lock around each stmt?
+19:56 <jb55> it discourages concurrent access
+19:58 <jb55> I'm probably simplifying things but yeah dealing with crahes and stuff won't be fun
+19:59 <roasbeef> yeh it's def involved to make sure its very robust
+20:01 <cdecker> jb55: I actually have tried taking a snapshot of the DB and then replaying the updates and I got the same DB back ^^
+20:01 <rusty> Yeah, hook always gets called before we actually commit to db.  If we crash afterwards, you'll be 1 commit ahead, but that's OK *by definition*.
+20:02 <cdecker> Yep, one thing we could do is track an internal update number and bump it on every non-read-only DB commit
+20:02 <cdecker> That way we can trail the replica by 1 commit and apply it conditionally on whether we are in sync or the last needs to be rolled back
+20:03 <jb55> cdecker: yeah I really like the monotonically-increasing-number interfaces where you never miss anything
+20:03 <rusty> cdecker: sqlite basically does this, I think.  Let me dig out the docs...
+20:03 <jb55> rusty: there's WAL
+20:03 <jb55> I don't know if we could use that
+20:03 <jb55> I've been reading up on it
+20:03 <cdecker> rusty: sqlite3_changes tracks number of changes since the file was opened, but not across reopens
+20:05 <rusty> Was looking at SQLITE_FCNTL_DATA_VERSION, but it's not clear if it's total...
+20:11 <jb55> the replication plugin would need to keep a log around just incase it fails to commit to the remote. I'm guessing the plugin itself would have to handle that state? then again how would the plugin know what state index it's at incase it missed a db hook somehow?
+20:36 <cdecker> Well, if we add a DB version counter to the `vars` table and increment it on each commit that changes the DB then we know how to handle
+20:36 <cdecker> If the plugin store is < DB_version - 1 then we've fallen behind and need a new snapshot (only possible if the node was started without the plugin fwiw)
+20:37 <cdecker> If the plugin store is == DB_version, then the last commit wasn't successful and needs rollback
+20:37 <rusty> cdecker: does the db cmd which updates the counter get sent to the plugin too?  I guess so?
+20:37 <rusty> cdecker: you never need to rollback, BTW.
+20:38 <cdecker> Yes I would add the increment to the db hook as well, then the plugin can fish it out
+20:39 <cdecker> (and add it as a separate entry in the json just for easier parsing)
+20:40 <jb55> so as long as the plugin gets loaded and nothing goes wrong in theory the plugin should get every update. but if the plugin crashes and we lose sync I guess we would have to do a full backup again and start over.
+21:19 <jb55> another thing I still need to evaluate is what is the minimal set of data I actually need for these backups. I'm tempted to say all for now but a minimal channel state backup would be nice if possible without bugging everything out
+21:20 <jb55> but there are things like the blocks table which seem really big and I probably don't need/
+21:21 <rusty> jb55: yeah, I've proposed we move it out to another db or file for exactly that reason.  OTOH, it's not really that much bandwidth, given 10 minute blocks.
+22:07 <cdecker> So the utxoset can definitely be dropped/ignored that's likely the biggest table in the DB
+22:08 <cdecker> I wouldn't drop the blocks table since loads of stuff indexes into it with foreign keys (confirmation_heights and spend_heights)

@@ -1,0 +1,62 @@
+07:39 <darosior> Should we also restrict non minimal VERIFYs? ToScript will always minify it so it breaks roundtrip if we accept eg <pk> CHECKSIG EQUAL VERIFY
+07:42 <darosior> s/EQUAL//
+08:10 <darosior> Well, added a commit that does that to #72
+12:04 <sipa> darosior: nice catch
+12:43 <darosior> I also think we have an off-by-one on the number of stack elements (doesn't account for the witscript push), see the opened PRs
+15:48 <sipa> darosior: i've been thinking about the IsValid/IsValidTopLevel/IsSafe/IsSafeTopLevel distinctions, and i think the situation is a bit more complex
+15:49 <sipa> e.g. i think that (ops.stat > MAX_OPS_PER_SCRIPT) can be under IsValid, because failing that will unconditionally make the script invalid
+15:50 <sipa> but GetOps() > MAX_OPS_PER_SCRIPT should probably be an IsSafe() thing, as failing that may still mean that valid branches exist - just not all of them
+15:50 <sipa> stack size should purely be an IsSafe thing
+15:51 <sipa> sanket1729: opinions on whether to include a canonical list of checks which make a miniscript unconditionally illegal ?
+15:51 <darosior> Even if there is not a single path with a valid stack size?
+15:52 <sipa> darosior: we have no way of testing that, i think?
+15:52 <sipa> the current code only computes the maximum stack size
+15:52 <sipa> for any satisfaction
+15:52 <darosior> Oh right
+15:52 <darosior> Hmm then yes i should not have it in Decode()
+15:52 <sipa> we could also compute the minimal one of course, with just as much effort, and turn that into an IsValid check
+15:53 <sipa> but i think we should perhaps first have a discussion about what exactly we're going to outlaw unconditionally
+15:54 <darosior> witnessScript > MAX_STD_P2WSH_SIZE should be an IsValid() thing i think
+15:56 <darosior> Maybe it's the only one? Sounds like any satisfaction-dependent rule should be in IsSafe()
+15:56 * darosior checks the Rust implem
+15:57 <sipa> i'd certainly include in those (a) invalid type [and B for toplevel] (b) ScriptSize() <= 10000
+15:57 <sipa> scriptsize <= 3600... mhmm
+15:58 <darosior> (b) is implied by MAX_STD_P2WSH_SIZE
+15:58 <sipa> yes, but i'm not sure the standard witness size should be include in IsValid
+15:59 <sipa> but mostly, i think the determination of what miniscript IsValid() should be part of the language definition, so it should be documented and consistent across implementations
+16:01 <darosior> Yes
+16:05 <darosior> So, the Rust implementation would currently do this: for any decoding, check the type, ScriptSize() <= 10000 and for compressed keys if under Segwit context (we do this implicitly in the C++ implem by matching on 33 bytes for the pubkeys). Then, when parsing "sane" scripts (the default), it would check whether all spending paths require a
+16:05 <darosior> signature, check for malleability, the satisfaction max ops count, that the witscript is < max std size, that the script has no repeated keys and no mixed timelocks.
+16:18 <sipa> i'm fine with copying that behavior
+16:18 <sipa> (the c++ code assumes p2wsh overall, so no need to account for other cases)
+16:35 <darosior> Updated https://github.com/sipa/miniscript/pull/72 with this definition of validity and to only check for validity when decoding from Script
+16:57 <darosior> And opened https://github.com/sipa/miniscript/pull/75 for the safety part
+16:57 <darosior> Sorry sanket1729 for the conflict but it should be trivial
+16:57 <sanket1729> catching up to all the discussion now. Was away for the past few days
+18:18 <sanket1729> agreed. We should make a canonical list of conditions. https://github.com/rust-bitcoin/rust-miniscript/blob/master/doc/resource_limitations.md
+18:18 <sanket1729> sipa, darosior: How do you like using the phrases safety, validity and sanity as described above? 
+18:19 <sipa> what is the difference between sanity and safety?
+18:19 <sipa> oh, i see
+18:19 <sipa> you're using safe to refer to the 's' property
+18:19 <sanket1729> Yeah
+18:20 <sanket1729> We can combine safety and sanity
+18:20 <sipa> i would not do that; the 's' type property has a very specific meaning w.r.t. malleability
+18:20 <sipa> i don't want to conflate it with the global "can we reason about this completely"
+18:21 <sipa> what does rust-miniscript do with scripts over 3600 but below 10000 bytes?
+18:22 <sipa> (when parsing, decomposing, ...)
+18:22 <sanket1729> Provide separate APIs. parse_insane/ from_str_insane
+18:22 <sipa> and above 10000, even _insane fails?
+18:22 <sanket1729> Yes
+18:23 <sipa> sounds reasonable to me
+18:23 <sipa> though i think that may be the only place where something nonstandard is accepted?
+18:24 <sanket1729> I think andytoshi wanted a block explorer support for miniscript which is why we had support for non-standard. 
+18:24 <sanket1729> We can decide to enforce standardness in the spec itself to simplify things
+18:24 <sipa> well, we _do_
+18:25 <sipa> iirc
+18:25 <sipa> the typing rules / fragments are written to assume standardness
+18:25 <sipa> e.g. the SIZE in the j: wrapper
+18:25 <jeremyrubin> i think it's good to code wise keep standardness and consensus separate to the extent possible, future relaxations or changes to standardness can be more easily reviewed?
+18:26 <sipa> it's really not that simple - miniscript in general is defined to assume standardness
+18:27 <sipa> i'm not opposed to allowing this one exception (scripts above 3600), but it feels a bit inconsistent
+18:27 <sipa> unless there are other examples i'm missing
+18:29 <sanket1729> Agreed. It is a bug in rust-miniscript that we allow > 3600 scripts.

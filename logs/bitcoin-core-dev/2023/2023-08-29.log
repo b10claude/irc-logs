@@ -1,0 +1,66 @@
+12:57:15 <vasild> MacroFake: pinheadmz: sipa: wrt #27509 if the local tx is not added to the mempool, then there is the problem of properly counting non-mempool change in the wallet.
+12:57:19 <gribble> https://github.com/bitcoin/bitcoin/issues/27509 | Relay own transactions only via short-lived Tor or I2P connections by vasild · Pull Request #27509 · bitcoin/bitcoin · GitHub
+12:57:41 <vasild> this is why I avoided going in that direction
+13:00:52 <vasild> What about synchronously waiting for the tx to go round-trip around the network and be added to the mempool as an ordinary foreign tx?
+13:10:50 <vasild> or maybe the change counting is not an issue, given that the round trip takes a few seconds
+13:24:13 <sipa> vasild: what do you mean by synchronously?
+13:24:53 <vasild> do not return from BroadcastTransaction() (in src/node/transaction.cpp) until the tx is seen by the network == enters the mempool from outside
+13:25:10 <sipa> and yes, i'm aware that the approach of not adding "unbroadcast" transactions to the mempool complicates things for the wallet, i think that's the primary reason something like this wasn't done already
+13:25:36 <sipa> you'd need to lock the involved UTXOs for some time etc
+13:26:43 <sipa> vasild: with some timeout? if it doesn't propagate at all, you may need to try resubmissions, or eventually, just broadcast anyway
+13:26:53 <vasild> sipa: you mean to lock the UTXOs in order to avoid unintended double-spend?
+13:27:07 <vasild> yes, with some timeout
+13:27:19 <sipa> vasild: yes
+13:27:39 <vasild> right, want to avoid double-spend
+13:29:20 <sipa> waiting in BroadcastTransaction does sound easier, though probably not acceptable for some users
+13:30:35 <vasild> I can see how it could be a problem if it blocks the entire GUI, especially if it lasts more than a few seconds, OTOH then completed the user will know the tx is "seen by the network"
+13:30:47 <vasild> s/then/when/
+13:31:32 <vasild> maybe more acceptable for the sendrawtranscation RPC
+13:31:52 <sipa> i'd say less acceptable, because it'll block any other RPCs during the same time
+13:32:14 <vasild> Ooo
+13:32:17 <sipa> no?
+13:32:23 <sipa> at least any other wallet RPCs
+13:32:44 <vasild> I do not know on top of by head how rpcs are synchronized
+13:33:05 <sipa> well this would run while holding the relevant wallet lock at least
+13:33:24 <vasild> :(
+13:33:31 <sipa> i mean, by definition
+13:33:39 <sipa> if you don't do that, what's the point of waiting?
+13:34:03 <sipa> if other RPCs are possible during the incomplete state, you'll again make that incomplete state observable
+13:35:34 <vasild> my point was to wait so that the tx gets in the mempool
+13:36:42 <sipa> ah, but you'd add the transaction to the wallet before starting to wait for that, so that any other wallet RPC at the same time won't spend the same outputs?
+13:37:02 <sipa> you'll still need a mechanism to prevent the transaction from being broadcast during that time, i think
+13:37:24 <sipa> (e.g. if another dependent transaction gets added to the wallet through another RPC, while the first one is waiting)
+13:38:59 <vasild> "prevent the transaction from being broadcast"? you mean by other means than short-lived tor connection?
+13:39:08 <sipa> right
+13:40:03 <vasild> I assume this will be the case if BroadcastTransaction() does not add it to the mempool and does not call peerman->relaythistx()
+13:40:07 <sipa> that does seem unlikely, but i'm still not convinced there wouldn't be any other ways the transaction's existence can leak out while the RPC would be waiting
+13:40:41 <vasild> I mean peerman->RelayTransaction()
+13:43:15 <vasild> I will look at the code a bit more
+13:44:57 <vasild> another issue with not adding the tx to the mempool is what happens if the node restarts before successfull broadcast. Would it be never broadcast? It would be necessary to provide some way to put the tx on disk and retry upon restart. This is now done "for free" by the mempool save/restore to disk.
+13:45:58 <sipa> yes, i think the proper way is having the responsibility entirely in the wallet
+13:46:22 <sipa> so the transaction would get stored in the wallet, in a special "unbroadcast" state
+13:46:52 <sipa> and the wallet would be responsible for making the net logic make tor-only connections, and retrying, and eventually giving up
+13:46:53 <vasild> that sounds proper
+13:47:28 <vasild> but sendrawtransaction rpc is different, I assume it can operate without wallet and/or be used for non-wallet transactions
+13:48:00 <sipa> yeah
+13:48:34 <sipa> i guess there could be a walletsendrawtransaction RPC, which sends a transaction through a wallet (but it'd only work if it were relevant for that wallet)
+13:48:54 <sipa> i guess that's a downside, that you can't get the tor-only submission for non-wallet transactions with this approach
+14:15:49 <vasild> or some independent module that stores the tx on disk and retries on restarts, called/used from the wallet and from the rpc
+14:21:10 <sipa> yes, perhaps - but you still can't do without some kind of wallet logic too (at the very least to lock the UTXOs)
+14:27:09 <furszy> I think that the locking is not needed. The IsTxTrusted skips transactions that are not in the mempool (unsafe)
+14:27:28 <furszy> still, the best would be to have a new tx state. So the user sees the correct balance. 
+14:28:48 <instagibbs> I might suggest splitting up the milestones to support the feature using "external" wallets, if that's easier to start with. Any wallet using bitcoind as backend could benefit in an opt-in way
+14:29:01 <instagibbs> (maybe it's not easier, i haven't been paying attention)
+14:44:37 <vasild> instagibbs: I was thinking about the same - first do only for sendrawtransaction rpc
+14:47:33 <instagibbs> right approach imo, it's a huge userbase already
+14:50:37 <vasild> Do you think I should just give up trying to put the tx in the mempool and hide it from the outside world? I don't think that's impossible. #27509 does this, except that I did not think well about the chain of transactions case. I think that can be amended too (to handle chain of transactions)
+14:50:40 <gribble> https://github.com/bitcoin/bitcoin/issues/27509 | Relay own transactions only via short-lived Tor or I2P connections by vasild · Pull Request #27509 · bitcoin/bitcoin · GitHub
+14:52:38 <instagibbs> gut reaction, ignoring architectural difficulty, I think "failing private" in case of bug is better. Maybe there are cases you actually don't want that, but maybe clients can just be given a "force submission" flag to override it
+14:52:55 <instagibbs> don't take my opinions too strongly, I have not been reviewing :)
+16:19:09 <furszy> self-correction after re-reading the convo: I rapidly thought that you were talking about the spend of the outputs of the tor relayed tx. What would happen if the user tried to spends them under the regular process while the other tx is being relayed..
+16:19:54 <furszy> so, forget about the IsTxTrusted sentence.
+16:20:18 <furszy> s/spends/spend
+16:25:39 <vasild> there is no IsTxTrusted in master, I was going to ask about it but forgot :)
+20:55:57 <PaperSwo2d> quit
+20:55:59 <PaperSwo2d> quit
+21:10:58 <preimage> you dropped this /

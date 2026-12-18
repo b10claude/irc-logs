@@ -1,0 +1,96 @@
+09:10 <lxer> who maintains lightningd/plugins ?
+11:22 <cdecker> lxer: I do :-)
+11:22 <cdecker> Need to merge a couple of PRs sometime this week
+14:17 <darosior> fiatjaf: re bitcoin backend here is an example https://github.com/lightningd/plugins/pull/89
+14:19 <darosior> cdecker: re https://github.com/ElementsProject/lightning/pull/3560 => I really start to think rpc_command wasn't a good idea..
+14:19 <zmnscpxj> too powerful?
+14:19 <darosior> If we break the API anyway maybe we could just drop it ?
+14:20 <darosior> zmnscpxj: I don't see any usecase actually
+14:20 <darosior> I pushed it for wallet locking which turned out to be a bad idea for a plugin
+14:20 <zmnscpxj> Monitoring use of `pay`, for example you could monitor how many times it is used, success rates, and so on.
+14:21 <zmnscpxj> Or maybe monitor `sendpay` instead.
+14:21 <darosior> Yeah
+14:21 <zmnscpxj> Though monitoring *can* be done with just a notification
+14:21 <darosior> Yep exactly there is sendpay_success / failure notifs for this
+14:22 <zmnscpxj> In theory, you could also modify or decorate how the bitcoin backend works as well
+14:22 <zmnscpxj> for example, you could have a plugin that also sends transactions by other means, by hacking `sendrawtx`
+14:23 <zmnscpxj> or replace built-in commands
+14:23 <zmnscpxj> e.g. replace `getroute`.
+14:24 <zmnscpxj> it can do a lot of things, so we should probably restrict it or remove it, because Principle of Least Power
+14:25 <zmnscpxj> Or make it more powerful by letting it hook-chain as well.
+14:25 <zmnscpxj> because evil
+14:25 <zmnscpxj> oops
+14:25 <zmnscpxj> please do not read that
+14:25 <zmnscpxj> ZmnSCPxj is a good human being.
+14:35 <darosior> Oh that becomes interesting :D
+14:35 <darosior> Ok I withdraw my request to remove it, if there are only good human beings using it :p
+16:03 <vasild> darosior: during startup, if bcli cannot connect to bitcoind it would print a diagnostic on stderr and hang, not detaching from the terminal, even if lightningd --daemon is used
+16:04 <vasild> is thig intended?
+16:04 <vasild> seems to contradict with:
+16:04 <vasild> --daemon                                Run in the background, suppress
+16:04 <vasild>                                         stdout/stderr
+16:04 <zmnscpxj> maybe it should fail immediately? What was pre-0.8.1 behavior
+16:04 <zmnscpxj> ?
+16:05 <vasild> yes, either fail or keep retrying in the background (with diagnostics going to the log file). Good question - I do not know what pre-0.8.1 did, need to test
+16:06 <vasild> I noticed this because during OS boot, when c-lightning is started from rc scripts, the current behavior hangs the entire OS boot process
+16:20 <vasild> 0.8.0 would print the same diagnostic to stderr and would exit with status 1
+16:20 <zmnscpxj> well, that is what we should probably do then.
+16:25 <vasild> At least this, yes, to avoid hanging the OS boot. But I think there are two things that can be improved: never print to stdout/stderr when --daemon is given -- nobody will see those messages during e.g. OS boot on a remote server, whereas the log file can be easily inspected. And second - keep retrying for some time in the background to connect to bitcoind.
+16:26 <zmnscpxj> What we do with --daemon is that we do not have the parent process exit immediately --- instead we keep the parent alive until the forked daemon child confirms initialization okay.
+16:26 <zmnscpxj> if the child finds a problem, it reports to stderr and tells the parent to exit with a failure exit code 1
+16:26 <vasild> hmm, maybe "never" is too strict - if we cannot fork() to detach from the terminal or cannot open the log file, then maybe printing to stderr is warranted
+16:27 <zmnscpxj> the intent is that if you launch on the command line you immediately get informed of problems
+16:27 <zmnscpxj> and in Linux, usually the startup is now systemd, which puts stdout/stderr in a log file accessible over journalctl
+16:28 <vasild> well, ok, adjusting the --daemon description to not mention "suppress stdout/stderr" is also an option :)
+16:28 <zmnscpxj> rc is the only option in BSD?
+16:28 <zmnscpxj> or qualifying it with "after initialization", since we indeed do not print on stdout/stderr after the daemon child initializes
+16:29 <vasild> yes
+16:30 <vasild> "rc is the only option in BSD?" I do not know :-O, rc works fine for me. There is at least the classing inetd, maybe others too
+16:31 <vasild> s/classing/classic/
+16:31 <zmnscpxj> well there is many option on Linux as well, though, everybody loves systemd now, non-lovers of systemd have now been forced to not exist
+16:32 <vasild> :-D
+16:32 <zmnscpxj> all hail systemd
+16:32 <vasild> I think the current behavior would also hang the Linux systemd boot, right?
+16:33 <zmnscpxj> yes as well
+16:33 <zmnscpxj> if you make, say, multi-user or something dependent on lightningd.service
+16:34 <zmnscpxj> if you do not make multi-user or some later target dependent on lightningd.service then lightningd.service is not started automatically
+16:34 <zmnscpxj> so current behavior is bad, need to fix
+16:34 <vasild> ack
+16:35 <vasild> well, on freebsd I could workaround by not using the --daemon option, but to use the daemon(8) command https://www.freebsd.org/cgi/man.cgi?query=daemon and give it lightningd --options..., it will surely detach from the terminal
+16:42 <vasild> https://github.com/ElementsProject/lightning/issues/3562 Do not hang at startup if cannot connect to bitcoind
+16:43 <vasild> so that it does not get forgotten
+16:43 <vasild> zmnscpxj: what about retrying in the background?
+16:44 <zmnscpxj> the general sense is that it would be better, by default, to just fail hard
+16:44 <zmnscpxj> the general assumption is that bitcoind is running in the same machine, so if bitcoind is not up, well, lightningd cannot be up either
+16:45 <zmnscpxj> though now that we can replace bcli, in theory we could, for instance, have an alternative which retries in the background as well
+16:46 <vasild> I wonder if during boot bitcoind is started and immediately after it c-lighting, would the bitcoind rpc be immediately available...
+16:47 <zmnscpxj> it would not as well..... haha
+16:47 <zmnscpxj> which is why lightningd does not let the parent exit immediately, it waits for its own RPC to be up before it lets the parent exit
+16:47 <zmnscpxj> which is what systemd will consider as "the daemon has been started successfully" if the parent exited with 0
+16:48 <zmnscpxj> I know I did some hackish thing on my setup, lemme dig....
+16:50 <vasild> so, bitcoind would detach and return 0 to the rc script, systemd or whatever, 0.0000001 seconds after that lightningd is started -- are you saying that lightnind may not be able to connect to bitcoind's rpc?
+16:50 <zmnscpxj> https://zmnscpxj.github.io/activity/2020-01-30.html
+16:50 <zmnscpxj> yes that can happen
+16:50 <zmnscpxj> what I did was in that link
+16:50 <vasild> so a retry in the background or foreground from lightningd is warranted
+16:50 <zmnscpxj> I added an ExecStartPost entry to the bitcoind.service, which launches a simple script that just polls the bitcoin RPC until it succeeds
+16:51 <zmnscpxj> but it affects all bitcoind-users, not just lightningd
+16:51 <zmnscpxj> so bitcoind should be the one that changes, LOL
+16:51 <zmnscpxj> in my case, I first noticed it when I made my JoinMarket maker a systemd daemon
+16:52 <zmnscpxj> so either every bitcoind-using daemon polls, or we change the bitcoind.service so it does the polling before continuing the boot, which makes more sense to me
+16:53 <zmnscpxj> and why do daemons exit their parents so fast anyway, it is not as if initialization is a timeless atomic action....
+16:54 <zmnscpxj> script should be portable to BSD as well, if you have some equivalent there.
+16:56 <vasild> you did not consider modifying joinmarket to retry connecting to bitcoind rpc? :)
+16:56 <zmnscpxj> Python code, so ----
+16:56 <zmnscpxj> hahahahahahaha
+16:56 <vasild> :-D
+16:59 <vasild> so you modified bitcoind startup script?
+16:59 <zmnscpxj> yep
+16:59 <vasild> hmm
+16:59 <zmnscpxj> it benefits JoinMarket, ElectrumX, and LightningD, so -----
+19:21 <niftynei> darosior: one use case for the rpc_command hook is to always provide a close_to address for a channel 
+20:22 <fiatjaf> darosior, zmnscpxj: I wrote a plugin that monitors sendpay calls and saves them.
+20:22 <fiatjaf> https://github.com/fiatjaf/lightningd-gjson-rpc/tree/72f8541eea17e209eb21f3d2d82286a3242f7ba5/cmd/routetracker
+20:22 <fiatjaf> but it's not very good as it saves routes even if they fail
+20:23 <fiatjaf> I'm not writing a plugin that uses rpc_command to replace the getroute method with my custom routing logic
+20:23 <fiatjaf> that will hopefully be able to use unannounced channels

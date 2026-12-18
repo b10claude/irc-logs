@@ -1,0 +1,159 @@
+04:00:33 <roasbeef> rusty: are you considering switching c-lightning's p2p encryption to use BIP 151? 
+04:00:56 <rusty> roasbeef: yeah... but it won't be precisely the same.
+04:01:03 <rusty> roasbeef: was just looking at it now.
+04:01:14 <rusty> roasbeef: I mean, we kind of need authentication.
+04:02:02 <rusty> roasbeef: but hey, stealing other people's crypto makes sense.  That's why I'm nitpicking 151.
+04:02:39 <rusty> roasbeef: We could just insist the first message be encinit, the second be auth.
+04:03:13 <rusty> roasbeef: what are your thoughts?
+04:03:48 <roasbeef> I was considering switch to lnd to use a particular handshak from the noise framework: noiseprotocol.org/noise.html
+04:04:04 <roasbeef> pariticularly the Noise_XK handshake 
+04:04:32 <roasbeef> it provides a degree of identity hiding, meaning if the initiator doesn't know the responder's static public key then the communication is terminated 
+04:04:52 <roasbeef> the auth is based purely off of ECDH, AEAD ciphers are used by default
+04:05:08 <roasbeef> if either side can't decrypt a payload during the initial handshake, then auth has failed 
+04:06:08 <roasbeef> trevor also gave a talk at stanford a few months back: https://noiseprotocol.org/docs/noise_stanford_seminar_2016.pdf
+04:07:01 <roasbeef> so in a nut shell, noise is authentiated key agreement that doesn't rely on signatures. security is based mostly on the constructed HKDF: https://tools.ietf.org/html/rfc5869 + https://eprint.iacr.org/2010/264.pdf
+04:07:30 <gmaxwell> rusty: there will be a seperate bip for authentication. BIP151 is designed to hook into it.
+04:07:45 <rusty> gmaxwell: yeah, I read an early draft of that.
+04:08:33 <roasbeef> rusty: also I should have an ML post up by this weekend but during a white board session with joseph, we re-designed the commitment update protocol a bit
+04:09:04 <gmaxwell> roasbeef: the auth for BIP151 (well after on of my revisions) was responder identity private.
+04:09:26 <roasbeef> it's similar to the comitment update protocol you've implemented, but allows multiple outstanding unrevoked commitments by both side 
+04:09:29 <roasbeef> s
+04:09:52 <rusty> roasbeef: my draft does allow that, my implementation does not.
+04:10:15 <rusty> roasbeef: (as in, it won't do it, but the other side could)
+04:10:19 <roasbeef> ahh gotcha, I haven't read the draft too closeley 
+04:11:02 <gmaxwell> (initator sends H(session_id||expected_responder_pubkey)  to the responder)
+04:11:19 <rusty> roasbeef: yeah, the draft is kinda a mess.  It describes the protocol in terms of queues of changes, but it's actually much nicer to implement as htlc states.  They're isomorphic...
+04:11:28 <roasbeef> I've adopted the terminology of "commitment chains" in my head to describe an LN transcript. so there's essentially a local+remote commitment chain, and then local+remote HTLC logs, new commitments index into the log marking up to what they've included
+04:12:12 <roasbeef> when you get a new sig, you essentially create a "commitment view" which tells which HTLC's you've included. it lends well to a binlog-like system for keeping the state on-disk
+04:12:39 <roasbeef> gmaxwell: I see, do you have a link to the latest draft handy?
+04:13:19 <roasbeef> "was" so isn't anymore?
+04:13:21 <rusty> roasbeef: assuming in-order inclusion, so it boils down to a counter, right?
+04:14:15 <roasbeef> yeah assumes in-order inclusion, both sides have a "counter" (though I think of it as a log-index)
+04:14:59 <gmaxwell> no current BIP for it, but the kind of design I was suggesting for auth is http://people.xiph.org/~greg/auth0.txt  .. in general I prefer a design where authenticated encrypion is totally seperate from authentication, because authentication is highly application specific... (also oppturnistic encryption is valuable even when authentication isn't possible)
+04:15:39 <roasbeef> in the current version we banged out, before starting state updates, both sides send out a "revocation window" of length N, N determins how many un-revoked commitments are allowed
+04:15:50 <rusty> roasbeef: you don't need that, AFAICT.
+04:16:03 <roasbeef> the look ahead? 
+04:16:10 <roasbeef> it's kinda like flow-control
+04:16:28 <rusty> roasbeef: Why would you need that?
+04:17:01 <roasbeef> allows a greater degree of de-synchronization, I can send multiple sigs adding new links to your commitment chain without waiting for you to respond to the initial sig with a sig+revocation 
+04:17:22 <rusty> We use a model where you propose changes (add/fulfill/fail) to the other side.  Then a commit (which has the sig of their commit tx with all those changes), which they respond with an ack including the previous tx's revocation preimage.
+04:17:39 <rusty> The ack also implies "add those same changes to your own commit tx" when you receive it.
+04:17:51 <rusty> AFAICT that's the minimal design.
+04:18:05 <rusty> You can have as many of those as you want outstanding, I simply process them one at a time.
+04:18:26 <roasbeef> so each sig only covers a HTLC update?
+04:18:30 <roasbeef> a single* 
+04:18:36 <rusty> roasbeef: no, the whole batch.
+04:18:52 <rusty> roasbeef: eg. ADD ADD FULFILL FAIL COMMIT.
+04:19:31 <rusty> You can only fail/fulfill HTLCs originally offered by the other side, so there's no actual need for synchronization.
+04:21:11 <roasbeef> rusty: the "ack" isn't preceeded by a new signature to the other side over your new commit tx (with the changes)?
+04:21:47 <rusty> roasbeef: nope, the two sides are decoupled.
+04:23:15 <rusty> roasbeef: ie. you send ADD-HTLC#1.  Now I have HTLC#1 pending.
+04:23:30 <rusty> You send  COMMIT(sig-for-rusty's-commit-tx-with-HTLC#1-added).
+04:23:43 <rusty> I send ACK(revocation for rusty's previous commit tx).  Now you have HTLC #1 pending.
+04:23:58 <rusty> I send COMMIT(sig-for-roasbeed's-comit-tx-with-HTLC#1-added).
+04:24:15 <rusty> You send ACK(revocation fir roasbeef's previous commit tx).
+04:24:40 <rusty> Of course, I could also add my own changes in there  for you before I COMMIT.
+04:25:47 <rusty> Then my commit would cover those, too, and your ack would make them pending for me, and I'd COMMIT again.
+04:28:20 <roasbeef> hmmm sounds similar although we send sig before revoke 
+04:29:08 <roasbeef> do your revokes include the revoke hash to be used for the next commit txn the remote side constructs for you
+04:29:11 <roasbeef> ?
+04:29:50 <roasbeef> or "adds to your commit chain" (using my preffered terminology :) )
+04:31:18 <rusty> Yep!
+04:33:26 <rusty> Oh, and we discard all uncommitted updates on reconnect.  This saves us having to commit them to disk (we still have to sync when we send/receive an update or a revocation of course).
+04:33:39 <roasbeef> also instead of revocation hashes for commitment transactions, we use revocation keys now derived via a P2CH-like derivation based on the revocation pre-image. ended up makings the scripts smaller, and only requiring a single check-sig in either case
+04:34:21 <roasbeef> yeh sounds similar although we allow multiple un-revoked commitments, it complicates the HTLC book-keeping a bit but decouples the transcripts even further
+04:34:36 <rusty> roasbeef: oh, cute!
+04:35:18 <rusty> roasbeef: what does it gain, however?  If you don't add a sig when you send a revoke you get the same deal, without complexity AFAICT.
+04:38:30 <roasbeef> but if you don't add a sig, then the remote node doesn't gain a broadcastable commitment tx immediately, I'd have to wait for you to catch up 
+04:38:33 <rusty> roasbeef: hmm, are you still using hash preimages for the HTLC R values?  Otherwise you still need the hash compare case AFAICT...
+04:38:52 <rusty> roasbeef: no, just send your own commit msg.
+04:38:52 <roasbeef> yeh hash preimages for HTLC's still 
+04:39:22 <roasbeef> the initiator of the new state transition send a new commit msg?
+04:40:48 <rusty> roasbeef: not that clear, there may be multiple transitions going on.  But both schemes require 1 1/2 round trips for both sides to be completely committed, which is optimal, so I would say simplicity wins.
+04:42:52 <rusty> It's also nice because if a fancy implementation wants to do multiple commits in flight without waiting for my acks, it doesn't effect me at all.
+04:44:22 <roasbeef> how can they do multiple commits in flight if they don't have revocation hashes from you for the new commits they're creating in your chain? 
+04:45:18 <rusty> roasbeef: the same way they do a single commit in flight before they've received the revocation hash?
+04:45:28 <roasbeef> yeah 1.5 RTT's to "slide" the chain down by one
+04:45:38 <roasbeef> or err up I guess :p 
+04:46:02 <rusty> roasbeef: hmm, chains hang down, so I think down is the correct nomenclature?  Blocks stack up...
+04:46:51 <roasbeef> but we speak of block height in bitcoin :) 
+04:47:24 <rusty> roasbeef: it also turns out you don't need any id numbers / counters over the wire (except for the reconnect case). You can even number HTLCs sequentially if you want, and make HTLC ids implicit (I didn't though)
+04:47:27 <roasbeef> i don't follow though, how can I create multiple commitment updates for you without you responding first with revocation hashes for me
+04:47:44 <rusty> roasbeef: ah, erm, good point :)
+04:47:50 <rusty> roasbeef: I can add changes, but not commit.
+04:48:14 <roasbeef> yeah so both sides have an "HTLC Log" essentially, our numbering is just monotonically increasing like indexes in a log
+04:48:49 <roasbeef> gotcha yeah that's why we send an "initial revocation window" on connection, or after the channel is open if one not already established 
+04:49:23 <rusty> roasbeef: I think we're better adding an UNADD command, and keeping commitments one-at-a-time.
+04:49:32 <roasbeef> unadd? 
+04:49:40 <roasbeef> as in like a rollback?
+04:49:55 <rusty> roasbeef: not really, just cancels a previous (uncommitted!) ADD HTLC.
+04:50:24 <roasbeef> gotcha
+04:50:29 <rusty> roasbeef: if you also add an advisory "I'm going to fail this HTLC once you commit, BTW" message, it allows HTLCs to fail faster.
+04:50:45 <rusty> roasbeef: because you can add them to the next hop before it's committed to you.
+04:51:09 <rusty> roasbeef: and if I want to commit the next hop before confirmed, I can simply UNADD, commit.
+04:51:31 <rusty> roasbeef: doesn't help speed up the success case, of course.
+04:51:47 <rusty> roasbeef: and I'm avoiding it in the current spec because we have enough toys so far :)
+04:59:27 <roasbeef> rusty: how's the unadd message different from just sending a fail HTLC message as soon as I decide I want to fail the HTLC?
+04:59:56 <rusty> roasbeef: (1) I don't fail my own HTLCs, you do.  (2) You can't do that until I've committed, so there's a window.
+05:01:17 <roasbeef> er yeh I mean fail _your_ HTLC
+05:01:37 <roasbeef> why can't I? I just create a new commit in your chain
+05:09:09 <rusty> Not until it's committed, otherwise the "fail" would be a noop.
+05:09:19 <roasbeef> in my mind, it's "stop and wait" (window size 1) vs a sliding window (of N) where it may be possible for both sides never to stop sending and/or wait 
+05:09:34 <rusty> (Sorry, AFK on hot-chocolate-related emergency.  Back now)
+05:10:10 <rusty> roasbeef: if you can fail something uncommitted, now we have a synchronization problem.
+05:10:20 <rusty> roasbeef: because I can also commit to it.
+05:10:47 <rusty> roasbeef: this keeps things simple.
+05:11:11 <rusty> (And that's why "I'm gonna fail this" is advisory; you have to recv it in time and do UNADD)
+05:12:15 <gmaxwell> That sounds like the best kind of emergency.
+05:18:51 <roasbeef> hmm? I can't fail something uncomitted, I wouldn't recognize it nor forward it before it's committed. once it's in both our chains I foward 
+05:19:03 <roasbeef> or do you allow cut-through? seems like it could happen in that scenario 
+05:19:30 <roasbeef> we disallow cut-through atm FWIW, meaning forwarding before an update is fully comitted 
+05:19:37 <rusty> roasbeef: yeah, you have to do that.
+05:19:43 <roasbeef> mmMMM hot-chocolate :) 
+05:19:48 <rusty> roasbeef: if you have UNADD, you can do cut-through.
+05:19:52 <roasbeef> have to do cut-through? 
+05:19:53 <roasbeef> hmm
+05:20:06 <rusty> roasbeef: (but you can't *commit*)
+05:20:47 <roasbeef> so as soon as I send you an "add" you forward immediatley? 
+05:21:01 <roasbeef> or rather add+sig I guess
+05:21:09 <rusty> roasbeef: No!  Jsut add.
+05:21:26 <rusty> roasbeef: cannot send sig.
+05:21:44 <rusty> roasbeef: if you want to send sig and the incoming HTLC is not commited yet, you have to UNADD.
+05:22:09 <roasbeef> why can't I send a sig immediately after add? 
+05:22:19 <roasbeef> I need to wait for your sig first? 
+05:22:36 <rusty> roasbeef: because then I can drop to blockchain and you are committed to an HTLC you don't have an upstream commitment for.
+05:23:07 <rusty> roasbeef: you can queue the change before you have upstream commitment, but not commit to it.
+05:23:26 <rusty> roasbeef: which is only useful if the HTLC routing is going to fail.
+05:26:15 <roasbeef> but in this case, A -> B .. (other stuffs), if I A does add+sig, then B has the new commitment in their chain. B can broadcast, but that would be foolish, in either case A sweeps after the timeout 
+05:27:31 <roasbeef> (this assumes A is able to add+sig without any interaction from Bob) 
+05:30:10 <rusty> roasbeef: A -> B -> C.  B has HTLC-X in its commitment with A, A doesn't have HTLC-X.   B sends HTLC-X to C anyway, plus sig.  C and A drop their commitment txs to the blockchain.  C then redeems the HTLC using preimage(X). 
+05:30:23 <rusty> roasbeef: ?
+05:36:25 <roasbeef> yeh that can happen with cut-thru, we don't allow cut-thru. When B gets the add+sig from A, B immediately sends sig+revoke so A gets the next commit in their chain 
+05:36:35 <roasbeef> cut-thru seems dangerous
+05:36:42 <rusty> Yes, exactly.
+05:37:04 <rusty> roasbeef: But you B can still queue a pending change to C, as long as it can undo it ebfore commit if it has to.
+05:38:05 <rusty> roasbeef: And even with your model, B still requires another packet from A to get their previous commit revocation, otherwise A can still pull the same trick.
+05:43:01 <roasbeef> only if you allow cut-thru though
+05:43:46 <rusty> roasbeef: no, I'm saying if B doesn't wait for the response from A, it *is* doing cutthrough and it *is* broken.
+05:45:32 <roasbeef> yeh B waits to get revoke before he forwards. but hea's also able to update A's chain with updates coming from the other direction 
+05:46:46 <rusty> Sure...
+05:47:45 <roasbeef> if he has an available revoation window from A
+05:48:52 <rusty> roasbeef: even without that B can add changes, just can't send sig.
+05:50:04 <roasbeef> permitting the sig allows B to progress the workflow though
+05:51:58 <rusty> roasbeef: yeah, but it's not entirely clear to me that latency gets significantly better.
+05:52:24 <roasbeef> but as I said, it does complicate book-keeping since you need to track the add/remove heights of the HTLC's w.r.t both chains
+05:52:42 <rusty> roasbeef: yeah, and bookkeepign already scares me for this stuff.
+05:53:11 <roasbeef> latency: prob not, but this targets bi-directional throughput
+05:53:13 <roasbeef> hehe :) 
+05:53:48 <roasbeef> do you allow multiple open channels with a single peer atm?
+05:53:52 <rusty> roasbeef: well, throughput isn't effected, it's just the commit delayed.
+05:54:22 <rusty> roasbeef: no.  Well, I could, but it'd get weird.
+05:55:02 <roasbeef> why would it get weird? w.r.t to the way your code is architected atm, or something else? 
+05:55:52 <rusty> roasbeef: well, it would be two separate comms pipes between the peers, and routing would always pick the first-established one, for example.
+05:55:56 <roasbeef> we track channels by "ChannelPoint" atm, or just the outpoint of the funding tx
+05:56:17 <rusty> roasbeef: ah, I just route by peerkey.
+17:24:22 <Sapee> I have a question related to LN: Theoretically with LN I could send a payment to a friend, another one to a store, another to a paper wallet and not to be stored on the blockchain?
+17:51:24 <roasbeef> "not to be sotred on the blockchain" as in, make all those payments over LN?
+19:04:04 <cjcj> Is there a writeup somewhere on how LN handles colored coins?
+19:45:30 <roasbeef> cjcj: not that I know of
+19:54:07 <kvnn> Hello everyone. I'm offering a 1BTC bounty for 3&4 here: https://github.com/drivechain-project/docs . Please let me know if you are interested. (if this is not okay in this channel I apologize & will discontinue posting about it)

@@ -1,0 +1,50 @@
+16:36 <josie> hey all, I've updated the BIP draft and I think it's ready for a round of feedback: https://hackmd.io/@silent-payments/HyTiH5r5j
+16:37 <josie> a few major changes: I made the overview section less detailed and moved the nitty gritty details to the specification section
+16:38 <josie> I also added a section detailing how the sender can create multiple outputs for the receiver
+16:39 <josie> the motivation section is still pretty weak imo, so I'll also be refining that quite a bit over the next few days
+16:40 <josie> It also occurred to me that we probably want to define two new output descriptor types: 1) for the silent payment address and 2) a new taproot descriptor for adding the silent payment outputs to the wallet
+16:42 <josie> the new taproot descriptor would be something like `tr(KEY, TWEAK)`, where `TWEAK = HASH(outpoints_hash·s·input_pubkeys) + A + l·G) mod P`
+16:43 <josie> this way, if we separate scanning and spending, we can pass the new taproot descriptor to the signing device and it will have all of the data it needs to calculate the tweaked private key and verify that the tweaked private key can sign for the output KEY
+16:43 <josie> e.g tweaked priv key = a + TWEAK
+16:44 <sipa> Why not use rawtr(TWEAKEDKEY), if the TWEAK itself is going to be a precomputed value anyway?
+16:45 <sipa> ah, to let signers find the corresponding private key easily?
+16:46 <josie> sipa: yep! the scanning device will need to pass the TWEAK data to the signer anyways so the signer can sign with a + TWEAK
+16:46 <josie> so rather than leave it up to the implementation, my thinking was lets just standardize it as an output descriptor 
+16:47 <sipa> That's pretty scary, because the signing device can't tell that the tweak isn't something malicious (e.g. a a Merkle root of a tree that includes a script that lets some third party spend the coins).
+16:48 <sipa> Perhaps you want an additional tagged hash step around it that's SP specific, so `TWEAK = H_"SPTweak"(SHA256(outpoints ....))`. Then you can reveal the inner SHA256 in the descriptor, and anyone can derive the corresponding tweaked pubkey without worry it may be committing to something else.
+16:56 <josie> I'm not sure I follow. How it works today is Alice scans the blockchain and finds an output pubkey, D. She knows its hers because she can verify `D = HASH(outpoints*s*input_pubkeys) + A`, where s is her scan private key and A is her public silent payment address
+16:57 <josie> to spend these, she needs privkey = `a + HASH(outpoints*s*input_pubkeys)`, so we need to pass HASH(outpoints*s*input_pubkeys) to the signing device
+16:57 <josie> if we also pass D to the signing device, cant the signing device confirm that the passed HASH is not malicious? otherwise a + HASH(..) wont actually work for the pubkey D
+16:58 <sipa> A descriptor of the form tr(KEY, TWEAK) (which would map the P2TR output with pubkey equal to KEY+TWEAK*G) prevents the signer from understanding what the output is doing. The TWEAK could be a normal script-bearing P2TR construction.
+16:58 <sipa> And e.g. for change analysis a signing device may care.
+16:59 <sipa> In this case it may be useful to prove to the signing device that it is in fact a tweak that cannot possibly be a commitment to a script tree.
+17:01 <sipa> Oh, or does your envisioned tr(KEY, TWEAK) correspond to the equivalent tr((KEY+G*TWEAK))? Then you already get no-script protection.
+17:10 <josie> maybe it's better to avoid the tr() notation to avoid confusion. What I'm envisioning is an entirely new output descriptor type (lets call it sp()) which takes two arguments: the full pubkey D, which alice found while scanning, and the hash data which is needed for tweaking the private key (lets call it priv_tweak)
+17:11 <josie> so sp(D, priv_tweak) could be passed to a signing device and it would then know that D is a pubkey which corresponds to a taproot output with no script path, and that priv_tweak is what it needs to add to it's private key a
+17:11 <josie> if a + priv_tweak cant sign for D, then the signing device would know it was passed malicious/incorrect data
+17:18 <sipa> I think you misunderstand my point, but possibly I'm also misunderstanding mine.
+17:18 <sipa> *yours
+17:24 <josie> haha its likely a mix of both 
+17:36 <sipa> I think you're talking about a scenario where the descriptor that the signing device is trusted, and pointing out that it won't sign anything not corresponding to it, or that it would be invalid.
+17:37 <sipa> I'm not talking about signing at all. I mean that some signers may want to be able to ascertain that the descriptor it's given isn't actually corresponding to a normal key+script tree p2tr outputs.
+17:41 <josie> I see, I think I understand your point now
+17:42 <josie> altho its not clear to me at what point the tagged hash step would be applied 
+17:54 <sipa> So, just background: today, if you use tr(KEY) descriptor, the P2TR output that corresponds to encodes the public key KEY+HASH(KEY)*G.
+17:54 <sipa> While if you use rawtr(KEY), you get a P2TR output that encodes KEY directly.
+17:54 <sipa> Right?
+17:58 <sipa> The reason for that distinction is so that someone who gets a tr(...) descriptor knows that there is no hidden script tree that they don't know about (something which is definitely possible with rawtr().
+18:43 <josie> thanks, that's helpful background. so if I'm following, we could create a whole new output type for SP outputs, something like spo(KEY, TWEAK_DATA). reusing the example above, Bob would create the destination pubkey for Alice like so: D = H_"SPTweak"(HASH(outpoints*S*inputs_priv))*G + A. Alice would scan using H_"SPTweak"(HASH(outpoints*s*inputs_pub))*G + A, and when she finds an output,
+18:43 <josie> adds it to her wallet using spo(A, HASH(outpoints*s*inputs_pub))
+18:44 <sipa> What scriptPubKeys would spo(KEY, TWEAK_DATA) correspond to?
+18:44 <sipa> (I'm not well versed in silent payment details, so I can't follow everything)
+18:50 <josie> spo(A, HASH(outputs..)) would correspond to a single scriptPubKey which is a taproot output: OP_1 A+ H_"SPTweak"(HASH(outpoints..))*G
+18:50 <josie> with the private key a + H_"SPTweak"(HASH(TWEAK_DATA))
+18:50 <sipa> Yup, that works.
+18:51 <sipa> You might want to give A as input to H_"SPTweak" too.
+18:51 <sipa> But I don't think it's strictly necessary.
+18:55 <josie> Alice and Bob would both have access to A when computing the tweak, so no reason not to add it, I guess
+18:57 <sipa> I suggest it because it mirrors what tr script tree tweaking does, namely OP_1 (A + H_"TapTweak"(A || MerkleRoot) * G).
+18:58 <sipa> There it's actually necessary for collision resistance of the tweaking.
+19:01 <josie> so for spo() it would be OP_1 (A + H_"SPTweak"(A || TWEAK_DATA)*G), and for the private key (a + H_"SPTweak"(A || TWEAK_DATA)), right?
+19:01 <sipa> Yeah.
+19:02 <josie> cool, I like that. thanks for working through that with me!

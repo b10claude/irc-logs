@@ -1,0 +1,543 @@
+00:02:22 <sipa> the second-most-expensive thing is the database updates, and you can't avoid those
+00:03:58 <sipa> anyway, the key to be able to do it in several iterations, is fetching the relevant transactions in a cache first, and then processing them until you have a list of database updates
+00:04:15 <sipa> and then write them back at once
+00:04:57 <amiller> the most difficult part in my opinion is defining the rules for balancing, since there are many potential ways to do it and one of them must be authoritatively selected
+00:07:55 <sipa> ?i think if i'd implement it, it'd be like this: have a map (int -> node), that just keeps tree nodes indexed by a global (but local to the database) counter
+00:08:42 <sipa> transactions get in addition to their coins info, extra field (id_parent, am_i_left_or_right_child)
+00:09:53 <sipa> then the nodes themselves get a (id_parent, bitsequence_skipped, am_i_left_or_right_child, hash_left_child, hash_right_child)
+00:10:13 <sipa> and when tx's get updated, you can follow the parent pointers to find nodes to update
+00:10:23 <sipa> (binary patricia tree)
+00:11:07 <sipa> wait, you don't even need to left or right child info; that's just always the last bit of their (implied) hash
+00:11:31 <sipa> s/hash/key (= truncated hash)/
+00:13:27 <amiller> interesting
+00:13:37 <amiller> balancing operations would only affect a few bits in each affected node
+00:14:04 <amiller> i think you've just described an in-memory patricia trie implementation that eventually results in updates to a balanced hash tree
+00:14:31 <sipa> as an optimization, you could try storing a serialized subtree per database entry, instead of a single node
+00:14:31 <sipa> but that becomes a lot more complex
+00:16:06 <sipa> actually, the nodes just need (id_parent, number_of_bits_to_drop, hash_left, hash_right)
+00:16:18 <jgarzik> ah hah.
+00:16:22 <sipa> wait, maybe you need more
+00:16:25 * jgarzik finds python's compiler.ast module.
+00:17:59 <sipa> amiller: to delete an entry, you need to update the other branch, but i suppose you could delay that until that other branch is effective accessed, while maintaining a deterministic hash
+03:19:25 <Perlboy> what's the easiest way to calculate transaction fee size without submitting a transaction?
+03:20:02 <Perlboy> i note it comes to the transaction size itself do I just length( my hash and add a bit?
+03:20:09 <Perlboy> looking for something a bit more specific
+03:20:21 <gmaxwell> It's not possible to do that.
+03:20:32 <gmaxwell> You don't know the transaction size without knowing the inputs used.
+03:20:46 <gmaxwell> The inputs used aren't known until it actually builds the transaction.
+03:20:47 <Perlboy> i know all the inputs except the ones derived from bitcoind/p2p itself.
+03:21:07 <Perlboy> ie. ones that occur on distribution.
+03:21:21 <gmaxwell> By "inputs" I mean the specific transactions, not the numbers you are plugging in.
+03:21:41 <Perlboy> ah the tx id?
+03:21:49 <Perlboy> or rather, when the tx id gets generated?
+03:21:57 <Perlboy> any ideas of a 'safe bet' ?
+03:22:18 <Perlboy> can i just do like 0.1% and block tx with calculated fee lower than 0.005 ?
+03:22:39 <gmaxwell> The default fee is zero, unless the transaction is low priority, in which case it's 0.0005 BTC/KB, and a maximum of 0.05 BTC (because it won't make more than a 100 KB transaction)
+03:22:39 <Perlboy> oops tx calculated value.
+03:22:56 <gmaxwell> The value of the transaction has very little to do with it.
+03:23:19 <Perlboy> hmm, i don't fully understand how a transaction is generated
+03:23:25 <Perlboy> is it used as inputs to the miners? i assume so...
+03:23:27 <gmaxwell> (The value of the payments you've been recieving, on the other hand are quite important)
+03:23:56 <gmaxwell> There is a page on the wiki about transaction fees, its at least somewhat informative; though IIRC some parts are a bit outdated.
+03:24:01 <Perlboy> https://en.bitcoin.it/wiki/Transaction_fees
+03:24:07 <Perlboy> i've been reading that.
+03:24:22 <gmaxwell> What are you actually trying to accomplish/resolve?
+03:24:47 <Perlboy> pay appropriate fees without landing myself in a hole as I transfer funds around.
+03:25:09 <gmaxwell> The client won't let you send a transaction which won't work for sure.
+03:25:25 <Perlboy> yeah but once it's submitted, i pay whatever fee it calculates
+03:25:28 <gmaxwell> (well for sure— eventually at least; I mean it won't send a transaction which is sure to fail)
+03:25:48 <Luke-Jr> Perlboy: I had a pullreq to allow you to micromanage that, but jgarzik closed it -.-
+03:25:50 <Perlboy> i'm comfortable with that but submission without revocation means I need to make sure i don't lose fees in the transaction itself.
+03:25:54 <gmaxwell> The fee it calculates— when you have your fees set to zero— are the minimum fees that particular transaction will be forwaded with.
+03:26:38 <Luke-Jr> Perlboy: also, it's important to realize that if you have a shared wallet, it isn't fair to simply pass the fees on to the users directly
+03:26:46 <gmaxwell> 'don't lose fees in the transaction itself', could you clarify it?
+03:26:46 <Luke-Jr> since it's possible for them to interact
+03:27:05 <Perlboy> luke-jr: i know, and that's why to the user it's my fixed % fee
+03:27:17 <Perlboy> just gotta make sure that i don't bleed through transaction charges
+03:27:29 <Luke-Jr> Perlboy: I wouldn't do a %
+03:27:48 <gmaxwell> If you're worried about losing funds— then as I said above the most you could ever pay is 0.05 BTC.  Though _normally_ they're much smaller if not zero, unless you're getting lots of very tiny inputs you need to spend.
+03:27:58 <Perlboy> luke-jr: with no way of calculating how much bitcoin net is going to bill me i'm kinda forced to
+03:28:07 <gmaxwell> Thats BS.
+03:28:10 <Luke-Jr> Perlboy: what others have done, is do a flat per transaction fee well enoguh to cover things, then "rebate" the difference overall every month
+03:28:36 <gmaxwell> Perlboy: Considering that the fees as most certantly not a percentage in _any_ case, and percentage you charge is goin to be out of wack.
+03:29:06 <Luke-Jr> gmaxwell: well, the real problem is that the ones creating the highest fees will be the lowest %-wise
+03:29:18 <Perlboy> luke-jr: like who? flexcoin is 0.01 or 0.5% whatever larger
+03:29:27 <Luke-Jr> Perlboy: I forget who
+03:29:33 <Perlboy> gmaxwell: well there's other elements too
+03:29:33 <gmaxwell> that has shit to do with transaction fees.
+03:29:55 <gmaxwell> Sure, if you're going to earn income from taking a cut thats fine— but don't claim that bitcoin is making you do it.
+03:29:57 <Luke-Jr> you could probably run your rebates weekly too if you want
+03:30:21 <Perlboy> gmaxwell: i'm not claiming that. what so ever.
+03:30:30 <gmaxwell> The bitparking exchange charges 0.001 per withdraw.
+03:30:33 <doublec> gmaxwell: you're being a bit unfair. When a site is sending transactions it's hard to cater for fees.
+03:30:38 <Perlboy> but i can't optimise it without knowing the likely charge i'm looking to pay.
+03:30:52 <doublec> gmaxwell: at least, I've not seen a good solution.
+03:30:55 <Perlboy> after all, unlike some, i'm actually willing to factor in network fees.
+03:31:01 <Luke-Jr> Perlboy: if you just want to cover transaction fees, charge a flat 0.05 BTC per transaction, then total it up and rebate the difference every week. if you find you're constantly rebating at least <x> per tx, reduce your flat fee if you feel like it
+03:31:02 <gmaxwell> doublec: you have a good solution.
+03:31:16 <doublec> gmaxwell: yeah but people complain about that too :)
+03:31:25 <gmaxwell> doublec: send them to me, I'll yell at them. :)
+03:31:28 <doublec> hehe
+03:33:03 <gmaxwell> Luke-Jr: thats high, and rebates are a pita.
+03:33:24 <Luke-Jr> gmaxwell: maybe, but it gives him a guarantee he won't get ripped off
+03:34:08 <gmaxwell> I mean,.... if someone manages to rip you off with 0.05 BTC transactions because they figured out how to make you consistently genrate them; come to me and I'll pay for your losses. (hah within reason!)
+03:34:28 <gmaxwell> and then we can fix the software so it's not easy to trigger idiotic behavior like that accidentally. :)
+03:34:54 <gmaxwell> (it shouldn't be possible to maliciously cause you to pay high fees without paying even higher fees yourself)
+03:36:24 <Luke-Jr> gmaxwell: at least one mining pool is doing stupid stuff like that
+03:36:41 <Luke-Jr> someone was complaining about a week ago, about some stupidly high fee
+03:36:50 <Luke-Jr> because his pool paid him in cBTC or something
+03:37:37 <gmaxwell> bleh.
+03:37:55 <gmaxwell> Luke-Jr: we do need to improve the coin selection logic.
+03:38:34 <Luke-Jr> gmaxwell: I did the part that was important to me in early 2011. your turn :P
+03:39:21 <Luke-Jr> actually, coin selection confuses me
+03:39:40 <gmaxwell> I was thinking it might be fun to have a public contest.
+03:39:47 <Luke-Jr> it makes me think "there should be a way to find an optimal solution without bruteforcing!", but I don't know how
+03:40:07 <Luke-Jr> maybe I'm just expecting too much from computers; I hear FPGA compiling requires bruteforcing optimizations
+03:40:18 <Luke-Jr> that sounds like a good idea
+03:40:37 <gmaxwell> Luke-Jr: hah. Well, it's a combintoric problem with a non-linear objective (if you include fees)... this is generall hard.
+03:41:30 <Luke-Jr> gmaxwell: I can only imagine what it will be like to do it with copumpkin's group-transaction idea integrated…
+03:41:40 <gmaxwell> so my thought was to use a powerful solver for this kind of problem to find (near) optimal solutions.. then have some kind of contest where the mergable code that performs closest to the external solver wins.
+03:41:41 <Luke-Jr> or maybe that would make it easier since it gives a bigger input selection
+03:41:44 <copumpkin> i had an idea?
+03:41:46 <Joric> damnit, justmoon just got 10 btc for js signing/verifying code, i wrote it a week ago and didn't get shit should read forum more often
+03:41:57 <Luke-Jr> copumpkin: I thought gmaxwell said it was yours; did I misattribute?
+03:42:00 <gmaxwell> Luke-Jr: that was coinginuity.
+03:42:02 <Luke-Jr> ah
+03:42:04 <Luke-Jr> oops
+03:42:11 <Joric> maybe it's worth to create a special bounty section on bitcointalk
+03:42:16 <gmaxwell> In any case, solvers for this stuff use http://en.wikipedia.org/wiki/Branch_and_cut
+03:43:14 <gmaxwell> and I wrote an AMPL representation of the problem (well, a problem— you can select coins optimizing for multiple things), that can be fed to existing solver tools: https://en.bitcoin.it/wiki/User:Gmaxwell/coin_selection
+03:43:29 <Luke-Jr> nice
+03:44:05 <copumpkin> Luke-Jr: I knew it couldn't have been me cause I don't know anything
+03:44:24 <copumpkin> well, except for the fact that I knew it wasn't me
+03:44:49 <Luke-Jr> lol
+03:44:51 <gmaxwell> Luke-Jr: generally more inputs makes finding a good solution easier, but an exact solution impossible.
+03:45:07 <gmaxwell> (exactly optimal I mean)
+03:45:31 <Luke-Jr> gmaxwell: what if the peers don't want to share info about their inputs?
+03:47:02 <gmaxwell> they could use something like the a zero knoweldge proof for the Millionaires' problem to figure out if they'd like each others inputs before disclosing them I guess.
+03:47:25 <Luke-Jr> hm
+03:47:27 <gmaxwell> hm. I'd have to think about how that would work.
+03:48:42 <gmaxwell> that would be a fun optimization problem, you need inputs totatling at least each output from each set.
+03:49:22 <doublec> volunteer to host icfp next year and use that as your task :)
+03:49:34 <Luke-Jr> lol
+03:49:43 <doublec> they once had an "optimize this xml into the smallest possible form" task
+03:49:58 <doublec> or something like that
+03:50:46 <Luke-Jr> anyone know: can uint64_t be made to be just as fast as uint32_t on 32-bit x86 today?
+03:51:15 <doublec> http://cristal.inria.fr/ICFP2001/prog-contest/task.html
+03:51:17 <gmaxwell> 64bit is actually quite fast on 32 bit systems too, because there is hardware support for the carries.
+04:06:37 <Joric> seems bitcoinstats.com doesn't write local logs anymore, stopped since 08-14
+04:37:22 <Luke-Jr> sipa: I think the problem with "open for read+write but position at start" is that it's impossible to tell the file size without seeking to the end first :P
+04:43:04 <jgarzik> Luke-Jr: wrong
+04:43:11 <jgarzik> Luke-Jr: fstat
+04:43:48 <Luke-Jr> jgarzik: I mean for FILE* directly :p
+04:44:01 <jgarzik> Luke-Jr: fstat(fileno(file))
+04:56:28 <felipelalli> hi ppl!
+04:56:32 <felipelalli> i have a big problem with lib http://code.google.com/p/bitcoinj/
+04:56:39 <felipelalli> is here a good place to talk about it?
+05:32:11 <Joric> blockchain.info now supports signing / verifying messages (receive money > more actions / information icon)
+05:42:07 <copumpkin> a cool feature on bitcoin-qt might be to have a "pregen X addresses for me and spit them out in a text box/fiel"
+05:42:16 <copumpkin> so I can give them out en masse
+06:33:43 <Perlboy> copumpkin: that's quite easy if you have the native bitcoind
+06:35:20 <Perlboy> call getnewaddress 500 times and you'll have your list.
+06:50:29 <gravypod> Hello
+06:50:50 <gravypod> |help
+06:50:50 <SuprTiggr> gravypod: (help [<plugin>] [<command>]) -- This command gives a useful description of what <command> does. <plugin> is only necessary if the command is in more than one plugin.
+06:50:56 <gravypod> :/
+06:51:05 <gravypod> Well anyway hello
+07:26:34 <usagi> Is there anyone here who can do custom modifications of bitcoind for me? I have need of some specific features which aren't in the main branch.
+07:26:53 <usagi> Not sure if it pays well enough but we could discuss it
+07:30:46 <tcatm_> What kind of modifications would that be? Maybe others have use for it, too.
+07:36:19 <usagi> Well I essentially need to encrypt individual private keys.
+07:36:25 <usagi> Multi wallet would be another solution,
+07:36:47 <usagi> But a more complex one, I assume
+07:37:01 <usagi> Both of these ideas have received favor from the devs or so I hear
+07:37:18 <usagi> I've identified a way it could be done but I just don't have the skills
+07:38:00 <usagi> The use case is that an encrypted wallet is a single point of failure and goes against the spirit of having accounts.
+07:38:09 <usagi> Ineed a way to enable a customer to encrypt his account.
+07:38:44 <usagi> The wallet can still pull coins from any unencrypted key. Not all keys would be encrypted. But we can't allow someone to break in and steal the wallet.dat file because the wallet password needs to be stored in a script file
+07:46:13 <usagi> Anyways yeah tcatm I wouldn't mind if these changes eventually made it into the official bitcoind, I just want to know if I can donate money or hire someone to do it a little faster :>
+08:21:03 <curiositi> Hi all! I have q about mining. This is what I understand from it: making a hash with 2 inputs, another hash and a nonce. The output hash must have 13 zeros at the beginning to be a proof of work. Am I right?
+08:22:38 <weex> curiositi: the # of zeros can change but that's the rough idea yeah
+08:24:04 <weex> you might look at https://en.bitcoin.it/wiki/Mining and https://en.bitcoin.it/wiki/Blocks
+08:25:47 <curiositi> thank you weex, the thing I don't understand is that why is it so hard?! I mean i checked on blockchain.info and realised that the nonce is somthing like 1 billion or so.. I have an power of 160MH/s. It must take like 7 seconds to get to that point. what am I missing?!
+08:26:18 <weex> it's hard because you have a to sum up all the power from the entire network
+08:26:27 <weex> then that network should only find one solution per 10 minutes
+08:26:29 <weex> on average
+08:27:21 <weex> where is this 1 billion nonce?
+08:27:33 <curiositi> What do you mean by sum up all the power from network?
+08:27:42 <curiositi> http://blockchain.info/block-index/261219/000000000000055a729df9af5317699fa454d5d0bd2ed96a5ed5af50e07141da
+08:27:52 <curiositi> check the nonce section
+08:28:45 <weex> ahh, that's definitely not taking the other inputs into account
+08:29:17 <weex> each of which changes with time i think but definitely with the specific transactions in the block
+08:29:45 <curiositi> so what are the other inputs?
+08:30:15 <weex> the other hash, is a hash of the transaction hashes...i get fuzzy on the details there
+08:30:44 <weex> lemme see if there's another wiki page that addresses that
+08:31:03 <curiositi> thank you :)
+08:31:23 <weex> https://en.bitcoin.it/wiki/Protocol_Specification is the best i can find
+08:31:40 <weex> specifically https://en.bitcoin.it/wiki/Protocol_Specification#Block_Headers
+08:32:39 <curiositi> thanks again, I'll read it.
+08:32:53 <lianj> curiositi: https://en.bitcoin.it/wiki/Transactions#Generation 'extraNonce'
+08:34:00 <weex> oooh extraNonce, fancy
+08:34:26 <weex> is that missing from the protocol specification or somehow already included
+08:35:54 <curiositi> lianj: it's a place that when the original nonce gets too big they put the extra there? correct?
+08:36:05 <lianj> its not really related to the protocol specification. more like, how to write a miner and what is commonly used if you overflow your nonce field (which happens fast)
+08:36:15 <lianj> curiositi: right
+08:36:58 <lianj> "arbitrary-precision "extraNonce" number there, which increments every time the Nonce field in the block header overflows." but you could do/put whatever you want in there
+08:38:00 <curiositi> but I don't get the relation.. why is this so hard? :D
+08:38:07 <lianj> it will change the (your) coinbase transaction and thus change the merkle root and thus change the block header and then gives you another change on finding a good hash
+08:38:15 <lianj> what is so hard?
+08:39:25 <curiositi> lainj: finding a block.
+08:40:01 <curiositi> lianj: so merkle root hash is also an input?
+08:40:20 <amiller> what do you mean by hard?
+08:40:40 <amiller> how many hashes do you expect to have to compute before finding a winning block?
+08:41:43 <curiositi> amiller: the count of the nonce we checked. for example for the last block 476661304
+08:42:07 <amiller> nonces don't need to go in order, you may pick at random or according to any algorithm you wish
+08:42:24 <amiller> it's like flipping a coin, each one has an equal chance of winning regardless of how many you've done before
+08:42:38 <amiller> the correct way to calculate the expected number of hashes is simply 2^(number of bits of zeros)
+08:43:39 <curiositi> so it's something like 2^(13*8) ?
+08:43:56 <amiller> it's probably 2^(13*4) since each character in a hex string is 4 bits
+08:44:17 <amiller> it looks like it should take you on average 1 year to find a block with 140MH/s
+08:45:17 <lianj>  0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff / current_target
+08:46:12 <curiositi> and where does this "2^(number of bits of zeros)" come from? I mean why! :D why do we have to calculate this many hashes?
+08:46:45 <amiller> curiositi, i'm not totally sure which part of your question to focus on but i'll help you bisect to find it...
+08:47:00 <curiositi> lianj: this is the current number of zeros we must find? it's a lot of zeros!
+08:47:06 <amiller> the difficulty (the required number of zero bits) is adjusted to get 10 minutes on average in between blocks
+08:47:48 <weex> it's a result of there being a ton of hashing power working on the problem
+08:48:02 <weex> ~25TH/s
+08:48:14 <curiositi> amiller: thank you :)
+08:48:17 <amiller> it's set to 10 minutes because that is slow enough that it gives the network time to propagate the answers but fast enough to be tolerable
+08:49:03 <weex> what hashrate did Satoshi start with all by his lonesome?
+08:49:17 <lianj> curiositi: not sure, but maybe this helps https://pastee.org/u6nxx
+08:49:21 <kinlo> that would be something in the kilohashes :)
+08:49:49 <amiller> what is the prevhash field in the genesis block
+08:49:52 <amiller> is it a random string
+08:50:11 <kinlo> all 0's
+08:50:15 <amiller> i like to pretend that there's more blocks underneath that hash and it's just that no one knows the preimage so none of us can tell
+08:50:21 <amiller> oh. well that's more unlikely then
+08:50:48 <kinlo> uhmz
+08:50:50 <kinlo> or isn't it
+08:50:55 <kinlo> I assumed it was all 0's
+08:50:55 <curiositi> amiller: ok. how is this done? I mean how is it set to be 10 minutes?
+08:51:08 <kinlo> but it appears not to be?
+08:51:14 <amiller> curiositi, every 2016 blocks, the difficulty is updated
+08:51:26 <lianj> curiositi: Bitcoin.decode_compact_bits(486604799) => "00000000ffff0000000000000000000000000000000000000000000000000000"
+08:51:31 <amiller> curiositi, the difficulty is updated based on the average time it took to find that many blocks
+08:51:43 <kinlo> oh, no it is.   The block header is all 0's. the hash of that isn't 0 ofcourse
+08:51:45 <lianj> that was the current_target (difficulty) of the first block
+08:51:52 <weex> http://james.lab6.com/2012/01/12/bitcoin-285-bytes-that-changed-the-world/ says all 0s
+08:52:16 <kinlo> lianj: that's just the minimum diff, as far as I know, mainnet cannot go below 1
+08:54:53 <amiller> curiositi, the average time is based on the self reported timestamps included in the blocks, and those timestamps are rejected by miners if it disagrees with their own clocks by more than a couple hours
+08:55:05 <lianj> kinlo: right, thats the minimum diff, thats also where satoshi started his first block
+08:58:13 <amiller> https://github.com/bitcoin/bitcoin/blob/master/src/main.cpp#L893 curiositi, this is the section of code that adjusts the difficulty
+08:58:33 <amiller> int64 nActualTimespan = pindexLast->GetBlockTime() - pindexFirst->GetBlockTime();
+08:58:56 <amiller> bnNew *= nActualTimespan / nTargetTimespan;
+09:00:10 <weex> does the initial target look like it was set from satoshi's hashrate to yield 10 min blocks from the start?
+09:01:22 <amiller> i posed an experiment in one of my shitty threads, about if you took all the hashes ever and looked at the number of bits
+09:01:48 <amiller> my guess (based on benfords law) is that if you find the largest number of zeros in any hash, and then look at the number of hashes that have that number, then there's probably exactly 1 of them
+09:02:59 <kinlo> weex: the first blocks were not generated at one every 10 minutes
+09:03:14 <amiller> i'll give 0.5 bitcoin to the first person to do that
+09:03:29 <kinlo> weex: every 10 minutes means 2016 for 14 days
+09:03:41 <kinlo> weex: first 2016 blocks took 24 days, that's 10 days more...
+09:03:59 <weex> kinlo: ahha, didn't know where to find that information quickly
+09:04:45 <amiller> what's the best way to parse blockchain data using python
+09:04:46 <amiller> pynode?
+09:05:00 <kinlo> weex: just surf to blockexplorer.com/b/2016 and you'll see the date :)
+09:05:35 <weex> oh, /b/ is nice
+09:10:41 <kinlo> put the full url, people will think you're referring to 4chan :)
+09:10:54 <lianj> ;)
+09:11:26 <weex> what's a 4 chan :P
+09:14:20 <kinlo> weex: it's the dark side of the internet
+09:14:37 <kinlo> now jedi, stay with us, stay on the good side of the force!
+09:15:07 <weex> i'll have to remember blockexplorer/b/ is all i meant
+09:15:14 <kinlo> :)
+09:17:28 <amiller> it's too bad blockexplorer.com/b/random doesn't give you a random block
+09:18:28 <weex> report this bug to theymos at once!
+09:19:48 <lianj> bug? more like add this useless feature please ^^
+09:21:31 <weex> anyway i'm sure amiller can code a random number into a wget or whatev
+09:21:33 <amiller> ah i guess gavin's bitcointools is what i should be using for my little experiment
+09:22:30 <amiller> wevget: downloads random files from the internet   usage: "wevget whatever"
+09:33:07 <newUser> Hi all
+09:34:42 <newUser> can anyone tell me why installation of electrum (bitcoin client) says "ImportError: No module named aes" in linux mint 13? python-crypto is installed ...
+09:43:04 <newUser> WITHDRAWN:  following commands did it:   apt-get install easy_install; easy_install slowaes; easy_install ecdsa
+09:52:20 <Raccoon> $15!
+09:53:08 <Raccoon> oh wait, that's only the shitty exchanges being artificial.
+09:53:14 <Raccoon> they need to get delisted.
+09:54:23 * amiller fusses for over 30 minutes just trying to open blkindex.dat with bitcointools "ERROR:root:Couldn't open blkindex.dat/main.  Try quitting any running Bitcoin apps." no really, nothing's running and the file isn't held open
+10:10:21 <genjix> ;;later tell justmoon what about instead of long namespace names, people just use prefixes for extension commands? 2 letter prefixes worked fine in the old C/C++ (e.g csArray, qErrorMessage, vrs_unpack, ...) - i don't see 12 bytes neccessarily being a huge limitation and if it is then we can always expand that (for old clients, clip the field if message name > 12)
+10:10:21 <gribble> The operation succeeded.
+10:11:25 <genjix> ;;later tell newUser there's a #electrum channel here
+10:11:25 <gribble> The operation succeeded.
+11:11:40 <sipa> Luke-Jr: well, in my case i don't care for the filesize
+11:13:47 <Joric> yahoo! blockchain.info paid me 2 btc for the sigining/verifying code *cheer* *party* *dance*
+11:15:06 <kinlo> 2 btc, that's like one hour of work at extreamly cheap rates
+11:15:16 <kinlo> are you cheap joric? :)
+11:15:31 <Joric> extremely
+11:15:46 <kinlo> can you program something for me ? :p
+11:16:00 <Joric> that was a typo correction
+11:16:11 <Joric> :D
+11:16:40 <kinlo> hehe :p
+11:17:00 <kinlo> exploit the fact that english isn't my native language
+11:17:21 <kinlo> now I'm stuck without cheap workforce
+11:17:31 <lianj> Joric: in what language is the (which) code?
+11:17:58 <kinlo> :)
+11:18:07 <kinlo> since it is blockchain, I'd asume javascript
+11:19:27 <Joric> lianj, javascript, signing/verifying message with bitcoin address, see blockchain.info > wallet > receive money > more actions / information icon
+11:19:36 <lianj> oh ha, makes sense though :D
+11:20:16 <lianj> hour rates in javascript must include the pain factor
+11:22:40 <kinlo> why is that?
+11:22:42 <Joric> actually justmoon submitted it, i wrote a similar code few days before, we worked independently, i got 2 just for the sake of it
+11:22:55 <kinlo> javascript is a cool language
+11:23:15 <kinlo> if you need pain-money, there are many more languages more eligible for that
+11:24:34 <sipa> try INTERCAL
+11:27:49 <kinlo> sounds like fun :)
+12:21:29 <sipa> can gribble store quotes?
+12:21:31 <sipa> nanotube?
+12:44:40 <nanotube> sipa: there's a plugin for it but it's not loaded. why?
+12:46:25 <sipa> would be a nice quote:  < kinlo> are you cheap joric? :)  < Joric> extremely
+12:46:37 <sipa> i know, context and stuffs...
+12:47:13 <kinlo> sipa: a good quote is indeed totally out of context.  And a quote bot does bring some live to the channels :)
+15:03:46 <BlueMattBot> Project Bitcoin build #14: STILL FAILING in 2 hr 26 min: http://jenkins.bluematt.me/job/Bitcoin/14/
+16:11:25 <gmaxwell> I can't help but worry that this idea of users running external applications to create fancy transactions via the raw API isn't going to burn us.
+16:11:38 <gmaxwell> (1) create fancy transaction tool
+16:11:43 <gmaxwell> (2) release windows binaries for it
+16:11:52 <gmaxwell> (3) Profit! (by stealing everyon'e wallets)
+16:18:26 <MC-Eeepc> beyond the obvious shit like the the unpleasantness that happened before the keypool
+16:19:15 <Luke-Jr> gmaxwell: I suspect promoting that would be a bad idea..
+16:19:21 <MC-Eeepc> should you be babying bitcoin users every step? I thought bitcoin was about taking money back by taking responsibility back, both of which have been delegated
+16:19:40 <Luke-Jr> at the very least, normal users should be shown a "this is the effect on your wallet" GUI to use with webapps
+16:20:02 <MC-Eeepc> throw up a huge red waring box with THIS WILL FULL GRANT ACCESS TO YOUR WALLET Y/N
+16:20:12 <Luke-Jr> MC-Eeepc: …
+16:20:37 <MC-Eeepc> what
+16:21:10 <gmaxwell> MC-Eeepc: right, see, you're proving my point.
+16:21:23 <Luke-Jr> lol
+16:21:37 <MC-Eeepc> ?
+16:22:50 <gmaxwell> I'm all for people taking responsiblity for themselves. But security is _HARD_ even experts screw it up, and presumably you have other things to worry about than being a computer geek ninja. (The fact that we have windows users at all is proof that people are worried about other things than security…) We should generally try to avoid situations that set people up to fail.
+16:23:32 <gmaxwell> MC-Eeepc: As far as why you're proving my point— your suggestion is totally pointless. The second you execute the potentially dangerous code on your system its game over. There is no point in bitcoin asking for permission because only a non-evil app would go along with it.
+16:23:35 <MC-Eeepc> yes thats what i said
+16:23:53 <gmaxwell> An evil app will go scrape the private keying material right out of the process memory of bitcoin.
+16:24:00 <MC-Eeepc> why have an API in the program at al then
+16:24:53 <gmaxwell> MC-Eeepc: um. Because there is a big difference between having an api and constantly telling people to go pull obsecure tools of unknown provenance to use with it.
+16:24:56 <MC-Eeepc> and i thought modern os disallowed a random program looking all over the memory anymore
+16:25:54 <gmaxwell> MC-Eeepc: nope, they just have to ask the right permission of the OS, and if they're running as the same user they can get it. Someone like _me_ could probably isolate things, but I even wouldn't bother; too much work. I just don't keep non-trivial amounts of coin online at all.
+16:26:10 <weex> gmaxwell: isn't every application on a system a potential worry?
+16:26:22 <weex> like some unzipper or screensaver
+16:26:44 <MC-Eeepc> well shit
+16:26:46 <gmaxwell> weex: Absolutely, the distinction there is that making bitcoin applets gives you an impressively targeted audience.
+16:27:28 <weex> yeah, i think don't store more in your computer than the cost of the OS license
+16:27:48 <weex> or your irl wallet equivalent
+16:29:56 <lianj> i guess, bitcoin wallet shouldnt be your irl wallet equivalent
+16:31:36 <weex> lianj: somehow users have to develop a feel for risk and everyone's differnt in terms of how much cash they'd carry on their person
+16:31:41 <weex> or keep in their home or office
+16:31:54 <weex> so that is a useful level to reference
+16:32:59 <helo> it should be trivial for a user to create and restore a secure offline backup using the main client
+16:33:24 <helo> then we say "never have more money than you need online"
+16:33:25 <gmaxwell> helo: if you have to put it online to spend from it it's not much more secure than keeping it online.
+16:33:30 <gmaxwell> The malware will happily lurk.
+16:33:51 <gmaxwell> It's _possible_ to keep your private keys entirely offline, but it's not currently easy with the reference client.
+16:34:25 <gmaxwell> (well, it's not even possible with the reference client prior to git master from about two weeks ago)
+16:34:36 <helo> i guess computer security just isn't where it needs to be for sane usability and protection
+16:34:55 <lianj> weex: so what do you suggest? keep only little in on your home computer and store the rest in an online wallet, or cold wallet? or has bitcoin failed and shouldnt be used to store money at all?
+16:35:09 <helo> i.e. "please install a blank copy of windows from installation media, and create your wallet, and make a offline backup BEFORE you connect to the internet."
+16:35:16 <gmaxwell> Here is an example of doing offline signing using the reference client: http://people.xiph.org/~greg/signdemo.txt
+16:35:44 <helo> i just use pywallet for offline transactions
+16:36:04 <weex> lianj: i didn't say anything failed, i'm just saying if you wanted to use it as a store of value, it's good to partition it
+16:36:26 <weex> and the relative value of those partitions should match the lengths gone to secure them
+16:36:39 <helo> i guess it's important not to just have an offline backup on paper or a thumb drive, but on some offline device that can do offline signing
+16:36:49 <weex> so an online wallet, an instawallet, a home wallet, a paper wallet...all good for their own purposes
+16:37:31 <helo> disconnected android devices would make good offline signers
+16:37:38 <gmaxwell> helo: I'm guessing you haven't actually done what you say, because AFAIK you can't actually use pyallet for offline transactions.
+16:37:48 <weex> what we need are minimal tools that are as easy as possible to verify
+16:38:03 <helo> i used the pywallet-web fork to insert the raw transactions
+16:39:30 <helo> i.e. pywallet dump on offline machine after sending the transaction on the offline machine, and then run pywallet-web on my online machine to add them to that wallet, and then start bitcoin
+16:40:18 <gmaxwell> helo: How do you create the transaction on the offline machine. It's not possible to spend inputs you don't have.
+16:40:32 <helo> right, i have to copy the blockchain there first
+16:40:44 <gmaxwell> Yea, that works. You are a patient man. :)
+16:41:00 <weex> he just uses rsy...doh!
+16:41:30 <gmaxwell> In 0.7 you can create txn manually without having the chain, so long as you copy over the required information from the inputs.
+16:42:01 <gmaxwell> But what we really need is the ability to load the public keys without the private keys on the online wallet, so the online wallet can easily write the txn.
+16:42:02 <helo> not exactly convenient, but i wanted to get the process down to be confident in my ability to secure large amounts of coin, should i ever acquire it
+16:42:52 <helo> gmaxwell: yes, that...
+16:43:32 <helo> although, malware could replace the destination address with their own
+16:43:49 <gmaxwell> Right, though the offline wallet should show you the destination.
+16:44:30 <gmaxwell> In theory you could also carry over a copy of the destination address signed by a cert to give it a human readable name; but thats a lot more potentially vulnerable code on the signing device.
+16:45:53 <gmaxwell> E.g. the transaction to be signed could include extra data for 'proof of identity'. Which could be a copy of a SSL Cert + CA chain + a signature of the destination address using it.
+16:45:55 <helo> an offline signing android device would be able to use a qr-code to import the transaction payload from bitcoin-qt directly. the hard part is getting the signature back to bitcoin-qt
+16:46:30 <gmaxwell> helo: uh, thats not hard at all anymore.
+16:46:37 <gmaxwell> oh you mean the data.
+16:46:39 <gmaxwell> Yea.
+16:47:02 <gmaxwell> (I was going to say 'sendrawtransaction' gets it back in, but you have to get the data there)
+16:47:27 <gmaxwell> I was pondering writing a crazy free space audio modem .. since more PCs have mics than webcams.
+16:47:37 <helo> i guess a pair of android devices... one offline signing, and one online monitoring and transaction generating
+16:47:50 <helo> but that removes bitcoin-qt from the loop entirely
+16:48:25 <gmaxwell> Thats fine too.
+16:48:49 <gmaxwell> though, I'm not sure how well screen displayed QR codes will work, it ends up being a fair amount of data in a lot of cases.
+16:49:23 <MC-Eeepc> so scale of 1 to were doomed
+16:49:38 <MC-Eeepc> how hard is making bitcoin reasonably secure on joe randoms machine
+16:49:41 <lianj> gmaxwell: "We need to provide the scriptpubkey of the inputs we're signing so our offline wallet knows which of its keys to use." * and is able to create the right signature hash with is then signed
+16:50:38 <gmaxwell> MC-Eeepc: you don't— you get joe random to get some pocket sized bitcoin wallet hardware. Which connects to his PC via USB and has a little screen to confirm transactions on it and sign.
+16:50:56 <helo> usb stack exploits :(
+16:50:59 <epscy> MC-Eeepc: it's about as hard as any piece of software
+16:51:09 <gmaxwell> helo: yes, and you design it so there is ~no risk of that.
+16:51:12 <MC-Eeepc> like that bitcoin card thing?
+16:51:43 <MC-Eeepc> tamper proof hardware, encrypted memory etc
+16:51:45 <gmaxwell> helo: e.g. you have a usb stack on a chip that only has an rs232 interface to the microcontroller, and the µc software is written to be super-paranoid robust about its input.
+16:52:08 <epscy> the truth is authentication is hard whatever you are doing
+16:52:19 <gmaxwell> (fortunately, we're talking about 2k LOC of C or so, tops, so it's not terribly hard to make it quite hardened)
+16:52:26 <epscy> if your facebook account gets hacked, that can be very annoying
+16:52:42 <epscy> if your bank gets hacked that can be disastrous
+16:53:05 <epscy> and the bitcoin client is a bit like running your own bank
+16:53:49 <epscy> i'm not certain bitcoin should have general clients at all, we probably need certified hardware
+16:53:54 <epscy> to hold a wallet
+16:54:08 <gmaxwell> epscy: good luck getting anyone to use that system.
+16:54:44 <helo> the general client's convenience is worth it for smaller amounts
+16:54:46 <gmaxwell> It's really a non-issue for small amounts of funds.
+16:54:56 <epscy> well yeah, we are in current position because this is the only way to get bitcoin adopted
+16:55:16 <gmaxwell> someone stealing 1 BTC from you would actually be great news— cheapest security audit EVER. :)
+16:55:46 <epscy> but hypothetically, forget windows, i wouldn't want to store a large amount of coin on a PC running any consumer OS
+16:56:11 <epscy> mac os or ubuntu either
+16:56:11 <helo> it would be neat if anti-virus software included the private key for 0.5 bitcoin :)
+16:57:10 <gmaxwell> epscy: the OS is irrelevant, if the system with the large amount is offline your security is pretty good.
+16:58:42 <weex> http://en.wikipedia.org/wiki/Security
+17:01:25 <epscy> gmaxwell: well it seems like one problem is broadcasting the transaction
+17:01:42 <epscy> at that point you are vulnerable
+17:02:08 <epscy> it would good if you could have a device that you literrally just plug into the network, hit send, then uplug
+17:02:34 <weex> epscy: there are many facets to security, what protects that device?
+17:02:48 <epscy> err certification?
+17:02:55 <epscy> there is money to be made here
+17:02:58 <weex> Perception of security can also increase objective security when it affects or deters malicious behavior, as with visual signs of security protections, such as video surveillance, alarm systems in a home, or an anti-theft system in a car such as a vehicle tracking system or warning sign.
+17:03:03 <epscy> maybe not now, but eventually
+17:03:28 <weex> this bitcoin wallet protected by ADT
+17:03:34 <gmaxwell> epscy: huh?
+17:03:42 <gmaxwell> epsc09:55 < epscy> gmaxwell: well it seems like one problem is broadcasting the transaction
+17:03:46 <gmaxwell> what are you talking about there?
+17:04:08 <epscy> being vulnerable to malware at the point when you need to be online
+17:04:23 <gmaxwell> epscy: Your offline wallet is _never_ online.
+17:04:29 <helo> epscy: i've been running under the assumption that qt code scanning is a safe way to transfer data to/from an offline signing device
+17:04:38 <helo> err qr code
+17:05:09 <gmaxwell> epscy: it writes the signed transaction out, and you shuttle it over to the online wallet in some way (file, QR code+webcam, crazy audio modem), and the online system does the announcement.
+17:05:28 <epscy> what if the online system is comprimised?
+17:05:41 <gmaxwell> epscy: What if? All it can do is a denial of service.
+17:05:41 <epscy> admittedly, I am no security expert
+17:05:57 <epscy> it can't steal coins?
+17:06:06 <gmaxwell> No, it doesn't have access to the private keys.
+17:06:12 <helo> the offline signing machine displays the destination address and amount, which the user can verify out-of-band
+17:06:22 <epscy> hmmmm, ok
+17:06:54 <helo> doesn't have any blockchain access, or knowledge of how bitcoin works aside from parsing out transaction payload details and signing
+17:07:24 <helo> then it boils down to the encryption on teh offline device, and entering the key to decrypt the private keys before signing
+17:10:18 <gmaxwell> ;;ticker
+17:10:18 <gribble> Best bid: 15.1, Best ask: 15.15, Bid-ask spread: 0.05000, Last trade: 15.1, 24 hour volume: 86570, 24 hour low: 13.2, 24 hour high: 15.2
+17:16:01 <jgarzik> gmaxwell: yeah, nuts
+17:18:08 * jgarzik looks at http://bitcoincharts.com/markets/mtgoxUSD.html
+17:18:53 <helo> parabolic since june...
+17:18:56 <jgarzik> http://bitcoincharts.com/markets/mtgoxUSD_depth.html
+17:19:13 <gmaxwell> helo: oh god, not graph chickenbones.
+17:19:26 <vampireb> ;;gpg auth vampire
+17:19:27 <gribble> Request successful for user vampire, hostmask vampireb!~vampireb@blood.vampire.ro. Your challenge string is: freenode:#bitcoin-otc:1a10e752bf3cd9bd19d92b9be9c5f07d5a7aa6c76251c9d7fdbb5ed7
+17:19:46 <gmaxwell> vampireb: er, please do that auth stuff in private.
+17:19:52 <vampireb> sorry
+18:13:44 <BlueMattBot> Project Bitcoin build #15: STILL FAILING in 2 hr 16 min: http://jenkins.bluematt.me/job/Bitcoin/15/
+18:14:27 <Luke-Jr> screw you BlueMattBot
+18:14:37 <Luke-Jr> wtf does that commit have to do with me?
+18:15:12 <gmaxwell> Luke-Jr: it nags me too.
+18:15:23 <Luke-Jr> gmaxwell: I thought it was just supposed to PM those related?
+18:15:29 <Luke-Jr> seems random now
+19:04:50 <amiller> i'm still having trouble using gavinandresen's bitcointools to poke around with the blkindex.dat
+19:05:08 <amiller> db_stat ~/.bitcoin/blkindex.dat    gives: 53162	Btree magic number  9	Btree version number
+19:06:14 <amiller> but this line fails:  db.open("blkindex.dat", "main", DB_BTREE, DB_RDONLY)
+19:06:22 <amiller> DBInvalidArgError: (22, 'Invalid argument -- __db_meta_setup: /home/amiller/.bitcoin/blkindex.dat: unexpected file type or format')
+19:08:17 <amiller> i think i should try to work out which versions of libbdb are being used, since python-bsddb is intended for 4.0-4.8, and i think i read 5.0+ is not backwards compatible
+19:46:56 <jgarzik> heh
+19:47:08 <jgarzik> I wonder if those GLBSE bonds that pay out if pirate disappears will indeed pay out
+19:47:56 <jgarzik> I always thought somebody should do an SD-like intrade site.  No need for logins or anything, just send to an address to speculate on an event.  I think there's one small, crappy, untrustworthy site that does this, but nothing else.
+19:49:15 <gmaxwell> jgarzik: and multisign addresses... with distributed validation.
+19:50:20 <jgarzik> gmaxwell: I have thought seriously about trying to figure out how to do it legally in the US.  If you exclude sports and random events (dice etc.), it is a grey area rather than illegal AFAICS
+19:50:52 <gmaxwell> jgarzik: yea, there are a bunch of people who've wanted to do prediction markets but rapidly run into the legal ambiguity.
+19:50:54 <jgarzik> University of Iowa operates a prediction market with a $500 limit, under a CFTC(IIRC) cover letter
+19:51:35 <gmaxwell> Yup.
+21:28:09 <qwebirc120938> hey, so I have two transactions from about two hours ago. the first one (298 btc) has 9 confirmations. the second one (355 btc) still has 0 confirmations. it was only sent four minutes after the first. anything to worry about?
+21:30:07 <BlueMatt> Luke-Jr/gmaxwell: it nags anyone with a commit since the last success
+21:44:30 <qwebirc120938> what's up with my transaction that hasn't been confirmed for 2.5 hours?
+21:45:18 <gmaxwell> BlueMatt: hm. on my own jenkins install I thought it only nagged between the last success and first failure.
+21:45:33 <gmaxwell> but then again, I don't leave any of its repos failing; so perhaps I wouldn't know.
+21:46:34 <Eliel> qwebirc120938: if there's no fee in the transaction, that's reasonably likely that it could take a while.
+21:47:05 <Eliel> qwebirc120938: if you can provide blockchain.info link to the transaction in question, then we might be able to say more.
+21:47:18 <qwebirc120938> http://blockchain.info/address/16Qge8ePtomVfXU62be71UAQbtPJ7ehXn6
+21:47:28 <qwebirc120938> notice there was another 4 minutes earlier that has 10+ confirmations
+21:48:18 <gmaxwell> it was in a block but it got orphaned.
+21:50:11 <qwebirc120938> what does that mean?
+21:51:44 <Luke-Jr> it's 1.2 KB, but no fee
+21:51:57 <Luke-Jr> probably won't get mined until Eligius finds a block or something
+21:52:34 <qwebirc120938> hmm okay, i will just wait it out i guess
+21:53:24 <gmaxwell> qwebirc120938: it got mined once but that block didn't survive, happens a couple percent of the time. Thats a good sign that it will get mined again somewhat soon.
+21:54:03 <Luke-Jr> Deepbit might
+22:07:29 <BlueMattBot> Yippie, build fixed!
+22:07:30 <BlueMattBot> Project Bitcoin build #16: FIXED in 3 hr 53 min: http://jenkins.bluematt.me/job/Bitcoin/16/
+22:39:31 <amiller> hrm, can't open blkindex.dat with python bsddb3 either, although that supports libdb versions 4.x through 5.1
+22:49:16 <jgarzik> amiller: yeah, I never had any luck with bsddb* either
+22:49:44 <jgarzik> amiller: I was going to add a bdb module to pynode's bitcoin lib, making it easy for everyone to use (a la bitcointools)
+22:50:14 <jgarzik> but it was too difficult to ensure that everyone could open bitcoin's databases.
+22:50:29 <jgarzik> distro versions and compilations just varied too widely, and it failed more often than not
+22:52:15 <amiller> that seems very strange to me, i thought bdb was well established
+22:52:32 <amiller> actually the trend is to move towards leveldb soon, isn't it
+22:53:29 <jgarzik> amiller: it's well established, but there are too many format versions out in the wild
+22:54:03 <Joric> windows distribution of python includes bsddb module by default
+22:57:49 <amiller> jgarzik, if i understand you right, your current stance is to keep blkindex.dat-parsing out of scope for pynode
+22:58:29 <jgarzik> amiller: correct
+22:58:47 <jgarzik> amiller: solely due to this incompatibility issue
+22:59:21 <jgarzik> Joric: bsddb is included in all distros by default.  the question is what version of the underlying database lib it was built against...
+22:59:58 <jgarzik> the problem is "module present, cannot open bitcoin .dat files" not "module missing"
+23:01:43 <Joric> yeah, well, careful with that! i thought theres a problem with indexes not the db itself
+23:02:33 <jgarzik> huh?
+23:03:47 <Joric> i never had any problems with wallet.dat it should be blkindex.dat
+23:08:38 <amiller> bsddb.db.version():   (5, 1, 25)
+23:10:52 <amiller> so that's the same version as the db5.1-util package i'm using, with commands like db_verify and db_stat, which process blkindex.dat just fine
+23:14:07 <amiller> maybe one of those tools will let me read it in and dump it back out again and i can compare version numbers
+23:22:33 <denisx> my pool makes payouts with sums ilke 0.234234 BTC
+23:22:47 <denisx> is that more expensive than rounded to 0.23 BTC?
+23:23:14 <denisx> or a problem for the network or the fees and stuff?
+23:24:49 <jgarzik> denisx: well, people wind up spending 0.23 and have 0.004234 hanging around that they never spend
+23:24:56 <Gladamas> denisx: the number of decimal places doesn't matter really at all, just how many inputs/outputs the transaction has makes a difference (also any outputs <0.01 BTC will require a fee)
+23:25:23 <jgarzik> Gladamas: tiny values do not get spent in practice
+23:25:39 <denisx> Gladamas: but will that produce more  outputs because of the fraction?
+23:25:41 <jgarzik> Gladamas: what service give you anything useful for 0.00000001 BTC?
+23:25:56 <jgarzik> denisx: small values produce more outputs _down the road_
+23:26:05 <Gladamas> jgarzik: not necessarily, I spend to the satoshi when making certain payments to GLBSE and stuff
+23:26:57 <amiller> okay so i just did db_dump | db_load on blkindex.dat
+23:27:06 <denisx> question is: makes it more sense to round my payouts to say 2 digits after decimal point
+23:27:14 <amiller> i got a new database that is 600MB instead of 850MB
+23:27:24 <amiller> i'm able to read the new database in python with bitcointools just fine
+23:27:34 <Gladamas> denisx: thats fine as long as you keep the full decimal value in the db
+23:27:37 <amiller> my guess is i'm using an old shitty version of bitcoind
+23:27:45 <Gladamas> denisx: and dont delete the extra btc's
+23:27:47 <denisx> Gladamas: of course
+23:28:29 <amiller> Bitcoin version 0.3.24-beta
+23:28:33 <amiller> that's not even close to current, is it
+23:29:36 <Gladamas> lol nope
+23:29:40 <Gladamas> 0.6.3 is current
+23:31:58 <gmaxwell> jgarzik: re 1684 ... the fact that it doesn't remove the file when done means that it's going to keep reloading it on every startup..
+23:35:30 <sunshinehappy> bitcoin can't find my openssl even though pkg-config can, swhat should I do?
+23:36:47 <user_> what is the problem with these transactions?: www.blockchain.info/address/13AFvadrSnsAzSXTSguFRCJB6j5nzcAQ7i
+23:36:57 <user_> will be confirmed?
+23:41:39 <sunshinehappy> please help me
+23:41:45 <sunshinehappy> I'm bad at compiling
+23:42:15 <sipa> amiller: you were using 0.3.24? :o
+23:42:58 <amiller> i use wevget as my package manager
+23:43:22 <sipa> wevget?
+23:43:37 <sipa> sunshinehappy: which os?
+23:44:07 <sunshinehappy> GNU/Linux
+23:45:22 <sunshinehappy> it says fatal error: openssl/bn.h: No such file or directory. but pkg-config --cflags openssl says -I/usr/local/ssl/include and I have /usr/local/ssl/include/openssl/bn.h
+23:45:53 <sipa> i doubt bitcoin's makefile will look there
+23:46:08 <sipa> you may need to change the path in the makefile manually
+23:46:10 <sunshinehappy> oh I can edit the make file
+23:46:12 <sunshinehappy> thank you!
+23:48:18 <sunshinehappy> export OPENSSL_LIB_PATH=/usr/local/ssl/lib ; export OPENSSL_INCLUDE_PATH=/usr/local/ssl/include/
+23:48:22 <sunshinehappy> befor running makefile helps
+23:48:29 <sunshinehappy> these paths came from pkg-config output
+23:54:10 <sunshinehappy> export USE_UPNP=-
+23:54:20 <sunshinehappy> but still it says fatal error: miniupnpc/miniwget.h: No such file or directory
+23:54:21 <sunshinehappy> compilation terminated.
+23:54:27 <sunshinehappy> can't I compile without UPNP?
+23:55:35 <sunshinehappy> oh you have to change that variable inside the makefile
+23:56:27 <sipa> make USE_UPNP=
+23:56:44 <sipa> or with a - after it; can't remember
+23:57:37 <sunshinehappy> thanks

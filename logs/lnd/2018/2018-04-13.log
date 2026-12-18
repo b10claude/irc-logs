@@ -1,0 +1,149 @@
+00:12 <roasbeef> aight, getting closer to resolving that close chan issue, making small patch to add some additional logging which will likely help to pin point what's occuring
+00:14 <lndbot> <joaoalmeida> you me to update my node to this commit to get better log ?
+00:14 <lndbot> <joaoalmeida> *you want
+00:14 <roasbeef> are you having the chan close issue? 
+00:15 <lndbot> <joaoalmeida> yep, pierre just posted it on github
+00:15 <lndbot> <joaoalmeida> from eclair
+00:15 <roasbeef> (note that all funds are being restored, but the rpc doesn't reflect the state since there seems to be some bug in updating the state)
+00:15 <roasbeef> oh taht's something diff
+00:15 <lndbot> <joaoalmeida> ahh
+00:15 <roasbeef> that's for updating fees 
+00:15 <lndbot> <joaoalmeida> I see, it’s a diff prob
+00:15 <roasbeef> yeh     
+00:15 <lndbot> <joaoalmeida> I had 1 problem days ago but didnt report yet. So I had this coop channel close
+00:15 <lndbot> <joaoalmeida> my tx didnt broadcast and the channel got removed from DB
+00:16 <lndbot> <joaoalmeida> i have the funds unconfirmed now. I have the logs, just didnt have yet time to filter it
+00:16 <lndbot> <joaoalmeida> At that time, the block explorer was giving a double spend warning. I even posted on mainnet channel the tx I believe
+00:22 <t4sk> Hi, after my PR is reviewed should I force push the changes or add new commits?
+00:27 <roasbeef> t4sk: you famiilar with how fixup commits work?
+00:27 <roasbeef> they'll even be auto rebased and squashed in if set it all up properly 
+00:28 <t4sk> no I am not familiar. I will google it. Thanks!
+00:32 <roasbeef> joaoalmeida: hmm, can happen that both side actually broadcast diff closing transactions 
+00:32 <roasbeef> the code as is rn _should_ catch it though, as we watch for all of them 
+01:38 <roasbeef> heh, found the chan close issue!
+01:38 <roasbeef> one of those closure variable on loop gotchas 
+01:38 <roasbeef> one of the few gotchas in the lang 
+01:38 <roasbeef> we should really write some static analysis tool to catch bugs like this 
+01:39 <roasbeef> there've been many bugs fixed across the past few months, that themselves are linked to instances like this 
+01:41 <lndbot> <conner> Woohoo! 
+01:41 <lndbot> <conner> Yeah range + go func is tricky
+01:42 <lndbot> <conner> Helps also if you limit spawning of goroutines to names functions 
+01:42 <lndbot> <conner> Eliminates possibility of local variable capture since the arguments have to be passed in
+01:42 <lndbot> <conner> Or bound as the receiver 
+01:43 <lndbot> <conner> Named* functions
+01:57 <roasbeef> conner: thing is, this wasn't even a goroutine
+01:57 <roasbeef> just a closure that had delayed execution 
+01:58 <lndbot> <conner> Ah, well same principle :P
+01:58 <roasbeef> https://stackoverflow.com/a/26694016
+01:58 <roasbeef> yeh     
+01:58 <roasbeef> just in my mind, i would only look out for it if there were goroutines involved 
+01:58 <roasbeef> we need to do a clean sweep thru the codebase 
+01:58 <roasbeef> surprised that "go vet" doesn't already catch this
+02:01 <lndbot> <conner> Yeah that’s is strange 
+02:01 <roasbeef> an easy thing to use to guide the sweep is: anytime a sub-system has a config with closure variables, ensure they aren't closing over a range loop iterator
+02:03 <lndbot> <conner> https://github.com/golang/go/blob/master/src/cmd/vet/rangeloop.go
+02:05 <lndbot> <conner> Doesn’t look like it would catch for ; <; ++ loops though
+02:19 <lightningbot3> <conner> TIL, go vet only analyzes go or defer statements *if they are the last statement*
+02:20 <lightningbot3> <conner> for range capture in function literals
+02:20 <lightningbot3> <conner> https://github.com/golang/go/blob/master/src/cmd/vet/rangeloop.go#L76
+02:20 <lightningbot3> <conner> test data confirms https://github.com/golang/go/blob/master/src/cmd/vet/testdata/rangeloop.go
+02:20 <lightningbot3> <conner> so closures are not analyzed at all
+02:35 <roasbeef> Veggen: do you have your externalip patch? 
+04:32 <Veggen> @roasbeef Not completely finished.
+04:33 <Veggen> addexternalip works, but doesn't gossip it before it's triggered by other means, for example by adding a channel.
+04:34 <Veggen> and I was planning to create a deleteexternalip too. And still not completely sure if we should have these as separate RPCs, or if we should bundle together - possibly with other such updating commands :)
+04:35 <Veggen> would be trivial to change alias in the same go, but probably not useful to create own rpc for it.
+04:48 <Veggen> @roasbeef but pushed my changes so far, here: https://github.com/vegardengen/lnd/tree/change-externalip
+06:52 <lndbot> <rob.clark56> <Veggen>. Thanks for adding "lncli --externalip". Looking fwd to testing as it will stop having to unlock the wallet when the IP changes.
+06:53 <lndbot> <rob.clark56> Sorry .. it is lncli --addexternalip
+06:54 <lndbot> <rob.clark56> Question: But .. will LND still be advertising the 'old' --externalip as well?
+07:02 <Veggen> @rob.clark56 first, not sure it will be merged in its current form :) 
+07:02 <Veggen> @rob.clark56 but if it does, that means that logically I need to create a deleteexternalip to match it.
+07:04 <Veggen> @roasbeef wantred not too many RFCs for special cases. So, perhaps it will be something entirely different, like updatenodeannouncement
+07:05 <Veggen> (so that the same command could also change for example the alias, should we have the need)
+07:07 <Veggen> could make updatenodeannouncement with --addexternalip, --deleteexternalip --setexternalip, --setalias
+07:08 <Veggen> problem with making it in different is that it could potentially gossip each and every change if you are adding/deleting several ip-addresses.
+07:23 <BB-Martino> I have a channel that's been in pending_force_closing_channels for very long. I tried to check out the transaction and it's not on the network. There's like 5mil balance pending. Any suggestions?
+07:25 <BB-Martino> *(the closing transaction -- closing_txid": "14f0121bfc785806a224b60a3a8f009babfba06e1ede38a756816199810e886f",)
+07:32 <mlz> BB-Martino, have tried to rebroadcast it?
+07:50 <BB-Martino> mlz: how do I shot web?
+07:50 <BB-Martino> i looked for 'raw' and 'send' and similar words in the help, to no avail
+08:33 <Rick_> Hello.
+08:41 <Rick_> Anyone here ?
+08:41 <lightningbot3> <johan> yep
+11:44 <Bunnyh> Would it be possible, with lightning transactions, to setup a mining pool that pays out every share instantly as they are submitted?
+11:46 <lndbot> <joaoalmeida> yes
+11:53 <Veggen> well. Not if you want to pay it from newly mined coins?
+11:54 <Bunnyh> It would have to be PPS (LPPS !) or SMPPS might work too... I know PPS is asking for trouble really
+12:03 <mlz> BB-Martino, "bitcoin-cli getrawtransaction 14f0121bfc785806a224b60a3a8f009babfba06e1ede38a756816199810e886f" 
+12:04 <mlz> BB-Martino, it should give you a hex string, then "bitcoin-cli sendrawtransaction <hex string>" 
+12:08 <BB-Martino> that doesn't work, I need to get it from LND
+12:08 <Bunnyh> How hard is it to mine blocks on testnet these days? Or is it advisable to set up a custom testnet (now idea if that's even doable easily)
+12:13 <mlz> BB-Martino, ugh it worked for me like that before
+12:14 <BB-Martino> Yeah because your TX was still in the mempool
+12:14 <mlz> BB-Martino, oh.. right 
+12:14 <BB-Martino> It's temporary. Your bitcoind doesn't store all transactions, just those that are connected to its wallet. Which is a different wallet from LND's wallet.
+12:15 <BB-Martino> Submitted an issue just now, we'll see where it goes. I was planning to open a bunch more channels but I don't dare to do that until this one's figured out.
+12:16 <Bunnyh> http://elitehash.net/ that's 500 lines of scripting from me coupled with yiimp, stratum-proxy & bitcored. It would be trivial to convert to clone to a testnet pool and start messing around
+12:20 <Bunnyh> "At the moment, we are primarily developing our Lightning implementation to support the Bitcoin blockchain, but contributors are also working to develop Lightning for other blockchains, such as Litecoin. In addition, Lightning can be used to route payments across two or more blockchains with cross-chain swaps." does this mean that lnd code as it is will definitely not work with any altcoins?
+12:26 <BB-Martino> Can't it already do LTC ?
+12:27 <BB-Martino> I do recall seeing some LTC config params
+12:27 <Bunnyh> I'm unsure after reading that, is it a fork or the same codebase?
+12:32 <mlz> BB-Martino, that tx should be forgotten from mempool by now, if you restart LND would the pending go away?
+12:33 <BB-Martino> nah, this is quite old (2 weeks maybe?) and i've definitely restarted lnd since then
+12:34 <mlz> oh.. 2 weeks.. it's def not in any mempool 
+12:35 <mlz> what happened to my tx was it wasn't confirmed after just a few hours, so sendrawtransaction worked
+12:36 <mlz> what happens lately is because when our tx fee is lower than the bitcoind's "relayfee", the tx doesn't broadcast, unless we change that from bitcoind
+12:53 <Veggen> BB-Martino: there have been a few such issues. In theory, I think it's not really possible to lose funds that way. TX is either submitted or it isn't, and you do have all the keys :)
+12:54 <Veggen> I also have a related issue, that I hope will be solved. going to be a bit patient :)
+12:59 <BB-Martino> It was submitted but it hasn't returned the funds to me, it disappeared and now the money's who knows where.
+12:59 <BB-Martino> But yeah, I can wait, at least LND is running in the meantime.
+12:59 <BB-Martino> But it's something that should not happen or if it happens there should be a fix or a few more commands LND can respond to, to spit out the raw transaction for example would be a good start.
+13:02 <mlz> bitcoin has "abandontransaction", not sure if it works perfectly, but if it does, LND can adapt the same logic 
+13:03 <BB-Martino> for all i know a rebroadcast would help too. an 'abandontransaction' probably wouldn't because it doesn't seem to be trying to re-broadcast it anyway.
+13:03 <BB-Martino> *wouldn't help
+13:04 <mlz> well, "abandontransaction" is for cases like yours right now, to "abandon" the txs that can't be rebroadcast anymore and make them to show up on wallet 
+13:05 <mlz> for a long time, when i had stuck txs i used "zapwallettxes", it worked
+13:06 <BB-Martino> that's all for bitcoind tho... this one needs a special solution in case this happens (whatever 'it' is - yet to be found out)
+13:31 <mlz> LND wallet is "btcwallet" and it has a rescan tool called "dropwtxmgr", but just wait for roasbeef to confirm 
+13:32 <mlz> Veggen, did you try dropwtxmgr with your tx?
+13:32 <mlz> we used this on testnet and it worked great 
+13:32 <mlz> https://github.com/btcsuite/btcwallet/blob/master/docs/force_rescans.md
+13:39 <Veggen> Niope, haven't tried anything like that yet.
+13:40 <Veggen> can I trry it with a copy of the file?
+13:41 <mlz> Veggen, ask roasbeef
+13:41 <Veggen> ok, I'll do a est on testnet first, I guess.
+13:42 <mlz> yea, make a 0 fee tx on testnet, hopefully it won't be mined, then use this tool :D
+17:58 <k1234> So... I think I'm getting DOSed (constant influx of data) from : 69.7.231.35.bc.googleusercontent.com
+17:58 <k1234> anybody else having trouble with this?
+17:58 <k1234> eats up all my bandwith... @ a steady 3.7MB / second
+18:15 <mlz> why do they reverse their IPs do you know?
+18:15 <mlz> that ip is actually 35.231....
+18:16 <k1234_> ???     
+18:16 <Veggen> because they want to have the least significant part first.
+18:17 <Veggen> so the subnet would be all of the 7.231.35.bc.googleusercontent.com domain, presuming 24 bits netmask.
+18:31 <k1234> for the record: the node causing problems for me is called "FACEBOOK" https://1ml.com/node/02ac9c298789d2387d2534481dcc0e4f98fda7b235faac3965861b7be9d090ccc0
+18:33 <k1234> total pain in the ass...
+18:47 <mlz> k1234, what did it do?
+18:48 <mlz> it's a c-lightning node with time lock delta = 14
+18:52 <k1234> neverending stream of data...
+18:52 <k1234> something's f-ed up with it. Look at it's history: something's tweaking on it: https://1ml.com/node/02ac9c298789d2387d2534481dcc0e4f98fda7b235faac3965861b7be9d090ccc0/history
+18:53 <k1234> also capacity...
+18:54 <ChunkyPuffs> Does anybody know if it's possible to run lightning-charge via neutrino?
+18:54 <ChunkyPuffs> Or do you have to have the full bitcoind?
+18:54 <ChunkyPuffs> I will do it, but jesus christ that's a lot of premium ssd storage space.
+18:58 <mlz> neutrino is not ready for mainnet, and it still requires a fullnode to depend on, someone on the slack has been trying to run neutrino on testnet but hasn't been able to because hardly anyone is on testnet right now
+18:59 <mlz> k1234, looks like a spam maniac there
+19:15 <k1234> mlz: yup.
+19:16 <k1234> what work is being done to coordinate blacklists across nodes? is that functionality proposed / incorportaed yet?
+19:16 <k1234> sucks to come back to my computer and find it being spammed 
+20:43 <roasbeef> BB-Martino: looking at the chain, all funds have been swept, so what happened it he remote party also force cloesd, and their txn was confirmed instead 
+20:43 <roasbeef> Bunnyh: thing is most alts are crap, so we don't waste time with em 
+20:44 <roasbeef> k1234: lnd will have auto dynamic banning soon 
+20:48 <Bunnyh> that was kind of implied in the question...
+20:52 <Bunnyh> Whether it _might_ work on other coins, or definitely not, but maybe you haven't even given that a thought :)
+20:59 <mlz> LND is on litecoin chain too, if you still don't know, it's been a huge task for just a small team, they've accomplished a lot for two coins, if you still don't know.. 
+20:59 <mlz> ask not what LND devs can do for your shitcoin...  
+21:05 <Bunnyh> sorry for asking a clarification question about a faq entry.
+21:05 <roasbeef> what faq entry?
+21:07 <Bunnyh> "At the moment, we are primarily developing our Lightning implementation to support the Bitcoin blockchain, but contributors are also working to develop Lightning for other blockchains, such as Litecoin. In addition, Lightning can be used to route payments across two or more blockchains with cross-chain swaps." and I was left wondering whether it's a fork or the same code in LTC

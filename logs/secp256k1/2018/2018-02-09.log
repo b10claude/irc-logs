@@ -1,0 +1,98 @@
+02:26 <droark> Hi. I'm working on a project that needs to use ECDH. (BIP 151 implementation, to be specific.) I wanted to make sure libsecp256k1 is considered safe to use for ECDH. I understand the code and how to use the library. I just want to make sure there aren't any TODOs or weird gotchas. Thanks!
+02:29 <droark> Derp. configure.ac says it's still experimental. Guess I'll have to go with it. Don't want to mess with OpenSSL or other heavyweight libraries.
+04:08 <maaku> droark: bitcoin is still experimental, fyi
+04:08 <maaku> that's the level of conservatism here
+04:09 <maaku> we use ECDH in production at blockstream. i'm not aware of any issues, but others here might know
+05:33 <droark> maaku: That is true! I gave the ECDH module a quick once-over. Nothing looked immediately out-of-place. I'll probably go with it.
+12:47 <andytoshi> the ECDH module might change, it's flagged experimental mainly because of that
+12:48 <andytoshi> but the change will likely be to a more flexible form where you can specify the hash function
+18:07 <droark> Gotcha. Thanks. I noticed the hash thing while going through some of the GitHub issues.
+18:44 <maaku> you should maybe reconsider the word 'experimental'. we've had customers get anxious that our product requires compiling secp256k1 with the --enable-experimental flag
+18:45 <maaku> when in fact all it's doing is enabling APIs that are not normally exposed because they are still an active area of development, not that the underlying feature being implemented is itself experimental
+20:02 <andytoshi> unstable might be a better word, yes, and might be less appealing to the people we want to discourage
+20:02 <andytoshi> "this will cause you more work" rather than "this will enable cool shit that nobody else has yet"
+20:29 <gmaxwell> andytoshi: https://bitcointalk.org/index.php?topic=2816944.msg29913441#msg29913441   am I on drugs, wrt the scheme I give in the "You can attempt" paragraph?  If not, why the heck is no one using that?  e.g. tor's rendezvous stuff now uses a complicated consensus protocol for picking a random value (which controls where HS's rendezvous end up) which responds to hold-up by sticking with the last random
+20:29 <gmaxwell> value.
+20:35 <gmaxwell> Oh this is cute, https://lists.torproject.org/pipermail/tor-dev/2014-January/006053.html   sipa, andytoshi might remember before that I had an idea for a pairing crypto based threshold key hardening scheme.  Where basically some threshold of signers produced a blind BLS signature of some hashed password of yours, as a password cracking rate limiting mechenism.
+20:36 <gmaxwell> This implements a similar scheme in plain discrete log, but it doen't appear obviously blindable.
+20:38 <gmaxwell> The idea is that the signers have some shared secret X, each of the signers has a share of X, X'   they take the message they want to sign and hash it to a curve point, R.  Each computes x' * R and publishes a discrete log equivilence between their share pubkey and the multiplied R.
+20:38 <gmaxwell> Combination of the multiplied Rs is the determinstic signed value.
+20:40 <gmaxwell> I wonder why tor didn't use that, it seems simpler to implement and much more secure than what they did implement.
+20:40 <andytoshi> gmaxwell: the "use a delay function on the blockhash" idea? very clever, i think you never see it in the wild because nobody has delay functions in their mental toolbox
+20:41 <gmaxwell> Nah, the use of secret sharing to prevent holdup.
+20:42 <gmaxwell> The delay function thing I think people don't use due to the lack of cheap to verify determinstic delay functions.
+20:43 <andytoshi> ohh nice!
+20:43 <andytoshi> that's pretty clever, i think people also forget that verifiable secret sharing is a thing
+20:45 <andytoshi> it also makes something of a difficult tradeoff between ability to conspire and ability to holdup
+20:47 <gmaxwell> I think a 2 of 3 scheme is strictly better than the normal e.g. 3 of 3...  even if 2 of the 3 conspire, all they can do is holdup if they don't like the result.
+20:48 <andytoshi> they can reconstruct the other's secret and bias the randomness
+20:50 <gmaxwell> hm.  My proposal is first a,b,c  publish commitments: aG bG and cG ... they do this before any sharing starts.
+20:50 <gmaxwell> They can't open these commitments to anything else.
+20:50 <andytoshi> sipa: what does libsnark mean by constraints? when i run the `test_sha256_gadget` binary that comes with it, it says 27280 constraints .. which is much lower than the 50k+ constraints that is in your sha2 circuit
+20:50 <gmaxwell> Then they start sharing, at that point conspiring parties could abort the protocol when they realize they won't like the result.
+20:50 <andytoshi> gmaxwell: ohh i see
+20:51 <sipa> andytoshi: what input does the gadget have?
+20:51 <andytoshi> i guess they could progressively reveal lower and lower thresholds, and the limit is 1-of-n when everyone reveals their secrets
+20:51 <gmaxwell> requires an extra round that way.
+20:51 <sipa> we have 28400 gates
+20:51 <sipa> for one compression function run
+20:52 <sipa> sorry, 25400 gates
+20:53 <andytoshi> lemme see, i've gotta chase through their source code
+20:53 <gmaxwell> andytoshi: interesting idea there.  the original step of just the commitments is a n of n... then you walk back to 1 of n ... damn thats neat, I don't think I've seen anything like that before.
+20:54 <sipa> andytoshi: the 50000 mult gates was from an earlier run where i gave it a 56-byte input to full SHA256, resulting in two compression runs
+20:54 <andytoshi> right it's only 32k gates
+20:54 <andytoshi> but it's 51k constraints
+20:54 <sipa> i fixed it just before you did the benchmark to a 64-byte input without padding
+20:55 <gmaxwell> That might just be due to QSPs getting xor for free.
+20:55 <gmaxwell> maybe
+20:56 <sipa> right
+21:01 <andytoshi> it looks like they're doing xor with A + B - 2AB
+21:01 <sipa> so are we
+21:01 <sipa> strange
+21:01 <sipa> gmaxwell said they're treating bits differently from ints
+21:01 <sipa> and in the bits model, xor is just addition mod 2
+21:02 <sipa> are you sure they're treating all xors as a+b-2ab?
+21:02 <andytoshi> https://github.com/scipr-lab/libsnark/blob/master/libsnark/gadgetlib1/gadgets/hashes/sha256/sha256_aux.tcc#L80-L95 is what i'm looking at .. still tracing through al the code paths
+21:02 <andytoshi> no i'm not sure
+21:02 <sipa> or just xors on ints
+21:02 <andytoshi> they use a lot of `small_sigma_gadget` and `big_sigma_gadget` in sha2
+21:02 <andytoshi> which looks like it's 32 xor gadgets, which looks liek A + B - 2AB
+21:03 <sipa> wait, that's the libsnark sha2 code?
+21:03 <andytoshi> yes     
+21:03 <sipa> not the jsnark one?
+21:03 <andytoshi> correct
+21:03 <andytoshi> i don't have java on my system
+21:04 <sipa> i think the pinocchio output of jsnark is in my zkstuff repo
+21:04 <andytoshi> i don't know how to use pinocchio output .. or how to get that output from one of these gadget objects
+21:04 <andytoshi> i just want to run some benchmarks and libsnark is making me understand the whole library..
+21:05 <sipa> okay
+21:15 <andytoshi> in jsnark it seems like xor is doing a mult too https://github.com/akosba/jsnark/blob/3d56f6edad92d64dfd35d7de66570c57f6bc611c/JsnarkCircuitBuilder/src/circuit/operations/primitive/XorBasicOp.java
+21:15 <andytoshi> i mean, it says `numMulGates = 1` .. but there is nothing in that code that resembles an xor
+21:15 <andytoshi> is "xor" a basic op in the pinnochio output?
+21:19 <sipa> yes     
+21:20 <sipa> i'm talking to ebfull about this
+21:20 <andytoshi> kk thanks
+22:35 <andytoshi> i think the problem may be that libsnark is using constraints in the sense of https://eprint.iacr.org/2013/507.pdf appendix E "system of rank-1 quadratic equations" vs our constraints which are linear
+22:35 <andytoshi> i'm trying to figure out how these quadratic equations behave..
+22:36 <gmaxwell> andytoshi: in the original pinocchio paper, they show that they can use span programs instead of arithmetic programs on binary circuits, which is analogous to be able to use a lower degree equation for the range proofs.
+22:37 <gmaxwell> They describ decomposing a circuit into a arithmetic part and a binary part, and using range proofs on the wires between them.
+22:39 <andytoshi> oh thanks, i think "rank-1 constraint system" is the same as QAP, and the pinocchio paper has an explanation of how to turn a circuit into a QAP
+22:39 <andytoshi> i think the QAP/QSP trick is different from what we do with rangeproofs, we exploit the fact that we have no variable output wires to get a lower degree
+22:40 <andytoshi> maybe we can steal the QSP trick as well
+22:41 <gmaxwell> I didn't see a way that it could get us smaller proofs, it looked it it would make them larger... though maybe faster to verify.
+22:41 <andytoshi> i don't understand how you're mapping between QAPs and QSPs and "strong" QAPs and QSPs and the bootle language..
+22:44 <andytoshi> ugh the r1cs is actually yet another language
+22:44 <andytoshi> and pinocchio seems to be distinct from all of them
+22:45 <sipa> ebfull told me they're not splitting the problem in a binary and an arithmetic part
+22:45 <andytoshi> yes, i don't see any code that does that in either jsnark or libsnark
+22:46 <andytoshi> what is a "root" for a multiplication gate?
+22:47 <sipa> interesting: you can XOR 2^n bits together with just n multiplication gates.
+22:47 <sipa> just sum them, and binary decompose the output
+22:49 <sipa> unfortunately, SHA2 only ever XORs at most 3 values together, and this is only beneficial at 4
+22:50 <andytoshi> that's a neat trick tho
+22:50 <gmaxwell> there are also other tricks like multiplying N values by a small constant by packing them into a single field element with enough space between them that they can't stomp on each other.
+22:52 <gmaxwell> e.g. if you're going to muliply x,y,z which are 32 bits at by q={0,1,2,3} you can  (x<<72 + y<<36 + z)*q and unpack.
+22:59 <andytoshi> is there an efficient way to unpack though?
+23:01 <sipa> nope, 1 multiplication per bit that is potentially nonzero
+23:06 <gmaxwell> no but if were going to unpack anyways to do boolean things next, the unpack is free.
+23:07 <andytoshi> ah good point

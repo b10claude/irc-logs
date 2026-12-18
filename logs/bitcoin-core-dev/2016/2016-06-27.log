@@ -1,0 +1,149 @@
+09:47:07 <sipa> compiling bitcoind with -flto -O2 -g0 results in a 1.42x smaller binary than just -O2 -g0
+09:47:28 <sipa> (dynamically linked)
+09:47:29 <sipa> i haven't benchmarked to see if there is any performance difference
+09:50:41 <wumpus> lto also improves memory usage during compilation. But memory usage during linking was pretty bad.
+09:50:54 <sipa> it is hard to compile though... it seems ./configure does not allow setting gcc-ar as ar binary
+09:51:33 <wumpus> we've been considering using it for gitian at some point, no idea why we don't yet
+09:52:34 <wumpus> $1/configure --with-incompatible-bdb  CC="${CLANGPATH}/bin/clang " CXX="${CLANGPATH}/bin/clang++" \
+09:52:35 <wumpus>     OBJCXX="${CLANGPATH}/bin/clang++" \
+09:52:35 <wumpus>     AR="${CLANGPATH}/bin/llvm-ar" RANLIB="${CLANGPATH}/bin/llvm-ranlib" \
+09:52:35 <wumpus>     CFLAGS="-flto -O2 -ggdb" CXXFLAGS="-flto -O2 -ggdb" LDFLAGS="-flto -O2 -ggdb -fuse-ld=gold"
+09:52:42 <wumpus> that's my configure line for clang lto
+09:52:49 <wumpus> gcc should be similar?
+09:53:46 <wumpus> the leveldb sub-build used to break overriding AR, but now that it is integrated it just works
+09:53:47 <sipa> ah, the env variables go after ./confiugre?
+09:54:16 <wumpus> the 'official' convention is to put them after, yes, I don't know if it makes a difference in practice
+09:54:26 <wumpus> (but it would depend on the shell then)
+09:54:37 <sipa> /usr/bin/ranlib: leveldb_libleveldb_a-filter_block.o: plugin needed to handle lto object
+09:55:26 <sipa> ah wait
+09:55:28 <wumpus> and you do overlload ranlib?
+09:56:25 <sipa> i set RANLIB=gcc-ranlib, not the full path
+09:56:39 <wumpus> well if you have only one and it is in your path, that should be ok
+09:56:55 <wumpus> I provide full paths because I have multiple toolchains installed, which aren't in the path
+09:57:44 <wumpus> so if it doesn't use your ranlib if you do RANLIB=xxx that's a build system bug
+09:58:48 <sipa> lto memory usage has been significantly improved after 4.8 though
+09:59:44 <wumpus> yes, for 0.14 we should upgrade the build image to ubuntu 16.04, which has gcc 5.3.x
+10:00:05 <sipa> from gcc 4.9 release notes:
+10:00:06 <sipa> Memory usage building Firefox with debug enabled was reduced from 15GB to 3.5GB; link time from 1700 seconds to 350 seconds. 
+10:05:27 <wumpus> we need to upgrade the toolchain for windows too: https://github.com/bitcoin/bitcoin/pull/8249
+10:05:38 <sipa> building with -O2 -g0 -flto here with make -j1 has max res memusage 850MiB here
+10:05:51 <sipa> and that's during compiling of main.o, not linking
+10:06:00 <sipa> linking has max 375MiB
+10:06:18 <sipa> gcc 5.3.1
+10:06:36 <wumpus> ok, nice, so we can start recomming using lto to people that want to reduce compile memory usage and have sufficiantly new compiler
+10:07:06 <sipa> with debug enabled it's likely more
+10:07:25 <sipa> though debugging lto binaries is harder in any case
+10:10:26 <sipa> trying the same without lto
+10:10:43 <sipa> i can't imagine it to use more memory
+10:11:59 <wumpus> it's exactly what I expected, that compiling is faster and uses less memory with lto
+10:14:16 <sipa> lto is purely additive at the compilation stage
+10:14:42 <sipa> it builds normal single-object-optimized assembly output, and internal representation as well
+10:14:52 <wumpus> it emits intermediate code instead of processor code
+10:14:55 <wumpus> so can skip a step
+10:15:09 <sipa> ah, since 4.9:
+10:15:11 <sipa> When using a linker plugin, compiling with the -flto option now generates slim object files (.o) which only contain intermediate language representation for LTO. Use -ffat-lto-objects to create files which contain additionally the object code. To generate static libraries suitable for LTO processing, use gcc-ar and gcc-ranlib; to list symbols from a slim object file use gcc-nm. (This requires that ar, ranlib and nm have been compiled with...
+10:15:12 <wumpus> that's how it is for clang at least, maybe gcc is different in that regard
+10:15:17 <sipa> plugin support.)
+10:15:27 <wumpus> clang -flto .o files are actually llvm bitcode
+10:15:58 <wumpus> ok, so gcc started doing the same
+10:16:19 <sipa> max 995 MiB res when compiling without lto
+10:18:30 <wumpus> which joker is signalling TESTDUMMY on testnet? "errors": "Warning: unknown new rules activated (versionbit 28)" 
+10:18:36 <sipa> trying with gcc 4.8 now
+10:18:40 <sipa> no clue
+10:27:43 <sipa> hmm, has anyone tried using the various sanitizers that gcc now has?
+10:28:08 <sipa> -fsanitize=address -fsanitize=thread -fsanitize=leak -fsanitize=undefined
+10:28:58 <wumpus> I haven't
+10:29:32 <wumpus> would be interesting to try
+10:29:57 <sipa> -fsanitize=address -fsanitize=thread -fsanitize=leak -fsanitize=undefini hadn't even heard about -fanitize=undefined
+10:30:38 <sipa> i hadn't even heard about -fsanitize=undefined
+10:34:57 <sipa> compiling with g++-4.8 fails here:
+10:34:57 <sipa> libbitcoin_util.a(libbitcoin_util_a-util.o): In function `boost::program_options::detail::basic_config_file_iterator<char>::getline(std::string&)':
+10:35:01 <sipa> util.cpp:(.text._ZN5boost15program_options6detail26basic_config_file_iteratorIcE7getlineERSs[_ZN5boost15program_options6detail26basic_config_file_iteratorIcE7getlineERSs]+0x8e): undefined reference to `boost::program_options::to_internal(std::string const&)'
+10:35:13 <sipa> i guess there is something deficient about my g++-4.8 setup
+10:35:39 <wumpus> my guess: ABI conflict between c++ libraries compiled with 5.3 and 4.8
+10:35:50 <wumpus> I'm sure compiling with 4.8 works, as it compiles fine on trusty
+10:36:16 <sipa> yes, indeed
+10:37:37 <wumpus> a depends build with g++4.8 will probably also work on your system
+10:37:49 <wumpus> (as it has no external c++ dependencies)
+10:38:48 <wumpus> (and as long as you skip the GUI, building the depends is very fast)
+10:47:22 <wumpus> doing a depends build with flto would be interesting as well, the final link could optimize use of all the dependencies too, although with qt that will probably be a memory explosion
+11:18:23 <sipa> wumpus: jinx
+13:05:28 <sdaftuar> wumpus: i assume the bit 28 activation on TESTNET is a bip109 thing (nothing to do with TESTDUMMY, which inadvertently reused the same bit)
+13:05:40 <wumpus> okay
+13:05:46 <btcdrak> sdaftuar: correct.
+13:08:38 <gmaxwell> oh I thought that was TESTDUMMY. 
+13:09:42 <gmaxwell> if it were 109 I would have expected it to not trigger BIP9 due to the longer activation window and higher trehshold.
+13:09:49 <gmaxwell> threshold*
+13:11:28 <sdaftuar> it wasn't totally clear to me from the bip, but i assume the semantics specified there called for hte bit to continue to be set after activation:
+13:11:34 <sdaftuar> Miners that support this BIP should set bit 0x10000000 in the block version until 1-Jan-2018. After that date, that bit can be safely re-used for future consensus rule upgrades.
+13:13:32 <gmaxwell> Just so.
+13:19:32 <btcdrak> we should prolly have a switch to mute warnings we specifically want to ignore
+13:19:46 <sdaftuar> https://github.com/bitcoin/bitcoin/issues/8266
+13:20:20 <btcdrak> oh ha! I've been too busy watching brexit :p
+13:22:43 <wumpus> --ignore-testdummy 
+13:23:01 <wumpus> no, #8266 sounds better :)
+13:24:19 <btcdrak> OP_CHECKSPATULAVERIFY <3
+13:24:34 <sipa> ?
+13:24:45 <btcdrak> sipa: see the ticket
+13:25:00 <sipa> han
+13:25:02 <sipa> ha!
+14:00:41 <GitHub117> [bitcoin] laanwj opened pull request #8273: Bump `-dbcache` default to 300MiB (master...2016_06_dbcache) https://github.com/bitcoin/bitcoin/pull/8273
+14:08:16 <GitHub139> [bitcoin] laanwj pushed 2 new commits to master: https://github.com/bitcoin/bitcoin/compare/1922e5a65458...5a06ebbf2d5f
+14:08:16 <GitHub139> bitcoin/master 409f833 jl2012: RPC: Hide softfork if timeout is 0
+14:08:17 <GitHub139> bitcoin/master 5a06ebb Wladimir J. van der Laan: Merge #8258: RPC: Hide softfork if timeout is 0...
+14:08:26 <GitHub19> [bitcoin] laanwj closed pull request #8258: RPC: Hide softfork if timeout is 0 (master...bip9rpcdisable) https://github.com/bitcoin/bitcoin/pull/8258
+14:16:29 <sipa> wumpus: how hard is it to add a python dependency? (specifically: siphash)
+14:16:50 <wumpus> you mean for testing? we'd prefer to not add one, a lot of people stumble on the zmq one
+14:17:19 <wumpus> AFAIK siphash is a single python file, why not just import it 
+14:21:56 <GitHub97> [bitcoin] laanwj closed pull request #8232: Add IRC link to README.md (master...patch-1) https://github.com/bitcoin/bitcoin/pull/8232
+15:03:21 <sipa> wumpus: ok, i'll just copy some code in
+15:12:28 <dgenr8> would it not be a good idea to reserve bit 28 for sizeforks?
+15:15:23 <paveljanik> e.g. reserve it for the softfork to 0.5M?
+15:15:53 <paveljanik> or maybe 0.75M so we finally close these PRs to bump the default block size?
+15:16:14 <sipa> for a hardfork you don't nedd bip9
+15:16:34 <sipa> you can use bip 31 if you really want a means to indicate tgat the rules changed
+15:19:20 <sipa> it's also not very relevant here: currently bit 28 is unusable for anything
+15:26:28 <dgenr8> sipa: to be clear, are you saying you believe block version is unsuitable for signaling sizefork support?
+15:27:19 <sipa> dgenr8: i believe bip9 is unsuitable for hardforks
+15:29:52 <sipa> because it measures miner support, which is not relevant
+15:31:38 <sipa> a hardfork is the ecosystem deciding to switch to new rules; if miners don't follow, that's their own problem
+15:32:15 <dgenr8> so "yes" then? (since not only bip9 but anything in the block header is showing miner support)
+15:32:42 <sipa> if for you a sizefork implies a hardfork, yes
+15:36:07 <dgenr8> I think I detect another rabbit-hole softfork on the horizon
+15:53:23 <btcdrak> dgenr8: what does that mean?
+15:54:19 <dgenr8> I would imagine something like the old adam3us expansion blocks proposal
+16:00:36 <dgenr8> sipa: the ecosystem would follow miners to a larger max block size, just as they are dragged along with all the softforks
+16:00:42 <dgenr8> With either a soft or hard fork, the effect of not following is the same: total inability to validate part of the block
+16:02:52 <dgenr8> the best thing for bitcoin is for you guys to adopt bip109
+16:14:20 <wumpus> bit 28 is the tabboo bit
+16:14:48 <wumpus> this is not the place for hard/soft fork disussion, and certainly not block size discussions
+16:21:59 <wumpus> with the current escalating reindex times, and utxo set size, there's no manouvring room either inside or in expansion blocks to increase transaction space
+16:24:26 <GitHub29> [bitcoin] laanwj opened pull request #8274: util: Update tinyformat (master...2016_06_update_tinyformat) https://github.com/bitcoin/bitcoin/pull/8274
+17:51:04 <GitHub53> [bitcoin] btcdrak opened pull request #8275: Remove bad chain alert partition check (master...partitionalerts) https://github.com/bitcoin/bitcoin/pull/8275
+19:18:43 <gmaxwell> wumpus: So I made this change:
+19:18:44 <gmaxwell> +    nCacheSize = std::min(nCacheSize,(size_t)1024*1024);
+19:18:56 <gmaxwell> in dbwrapper.cpp GetOptions
+19:19:43 <gmaxwell> and a reindex with no txindex, and no signature checking went from 31021.760436 seconds before to 31360.383818000002 seconds after.
+19:20:06 <gmaxwell> (dbcache settings default)
+19:20:19 <gmaxwell> so I think this suggests the leveldb cache is doing almost nothing.
+19:20:43 <gmaxwell> it's a 1% difference to go from the defaults to 1MB. 
+19:22:27 <gmaxwell> going to try 2mb now and see if I can turn that into almost nothing.
+19:32:58 <sipa> gmaxwell: with what dbcache size was your benchmark?
+19:33:26 <sipa> my guess is that the leveldb cache becomes relatively less important as the chainstate cache grows
+19:34:22 <gmaxwell> sipa: the default.
+19:35:22 <gmaxwell> my plan was to determine if leveldb cache could be radically reduced without harming performance. Then give over all that memory to the coincache.
+20:19:17 <morcos> wumpus: RE: #8273: FWIW, I was the one I think who advocated for 300MB for the mempool and I now think that is more than is really necessary.
+20:19:29 <morcos> I haven't seen if the ratio to wire size vs memory size has changed substantially with all the recent mempool changes, but previously 300MB of mempool was roughly 100MB of wire bytes.  I think thats a larger backlog than is necessary to handle normal operation.
+20:20:29 <morcos> Although lowering that is something that may warrant a bit of testing.  There can be these weird feedback loops with eviction and tx time outs, and I wouldn't be sure that say 100MB mempool wouldn't somehow lead to worse network behavior.
+20:23:52 <gmaxwell> morcos: it changed substantially.
+20:23:59 <gmaxwell> it's about 150mb now.
+20:25:34 <morcos> oh, its that much more efficient?  that's nice.  anyway, i'm just mentioning this, b/c i thought i saw discussion about potentially lowering maxmempool in conjunction with raising dbcache in order to not overly affect the total mem footprint.  i'd agree with doing that.
+20:25:50 <gmaxwell>   "bytes": 149293989,
+20:25:50 <gmaxwell>   "usage": 274484752,
+20:27:07 <gmaxwell> for CPFP to work though it does need to be a fair bit bigger than it would otherwise.
+20:28:09 <morcos> gmaxwell: well i should look again, but last time i looked, i never saw it go over 100M of usage for things that weren't spam (defined as those 14kB tx that paid 15000 satoshis in fee)
+20:29:05 <morcos> of course there was occasionally legitmate free or min fee rate txs mixed in with the spam.  but no size mempool will be big enough to reliably include those if they aren't paying higher price thant he spam
+20:29:27 <gmaxwell> A useful question is, what is the probablity that a txn confirms during a measurement window, as a function of the worst 'depth' it expirenced in the mempool. 
+20:31:41 <morcos> I guess what I'm saying put another way is that any tx paying <= 1 sat per byte had an extremely variable chance of ever being confirmed at all
+20:32:09 <morcos> Tx's paying > 1 sat per byte may be interesting to study more, but they seem to have always fit in a 100MB (usage) mempool.
+20:32:18 <morcos> At least thats my casual observation

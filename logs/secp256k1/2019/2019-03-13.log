@@ -1,0 +1,71 @@
+12:45 <real_or_random> hm I think there is a bug in the scratch API. when you create a scratch space, the error_callback is copied in the scratch. if you call set_error_callback later with a new callback, then call into ecmult and it fails to allocate, then the old callback is called
+17:38 <andytoshi> gmaxwell: i'd like that, but i think we do still need to do a validity check before conversion to secp256k1_pubkey
+17:38 <andytoshi> real_or_random: hmm, gross
+17:38 <andytoshi> the lifetime of the scratch space is independent of the lifetime of the context object used to create it
+17:39 <andytoshi> so it makes sense that you'd have to set both callbacks separately .. though there is no facility in the scratch space API for this .. and it's surprising/annoying from a user perspective
+17:40 <andytoshi> i guess the scratch space should not be storing this callback at all
+17:40 <andytoshi> the scratch space functions should take the callback as an arg, and the caller (which has a secp256k1_context* available in every case AFAIK) can give the callback then
+17:42 <andytoshi> yeah, i see, from the POV of the user, the current situation is really surprising. it's unexpected that the scratch space would be maintaining its own callback.
+17:42 <andytoshi> we can change this. it'd be user-invisible (other than fixing the 'bug')
+18:00 <real_or_random> "the scratch space functions should take the callback as an arg, and the caller (which has a secp256k1_context* available in every case AFAIK) can give the callback then" yes I think that's how it should be
+18:32 <real_or_random> argh no, so ... currently scratch spaces are only used for ecmult_multi, which is used nowhere. (so technically yes, the downstream caller has a secp256k1_context available in every case)
+18:33 <real_or_random> but the ecmult_multi functions don't have a secp256k1_context but just the secp256k1_ecmult_context of course. that's somewhat annoying
+18:49 <real_or_random> we could store a pointer to the secp256k1_context in the secp256k1_ecmult_pointer ... I'm not sure that this is the best thing to do though
+18:49 <real_or_random> s/secp256k1_ecmult_pointer/secp256k1_ecmult_context
+18:50 <real_or_random> this will set in stone that a secp256k1_ecmult_context cannot exist without a parent secp256k1_context. but given the callback issues, this seems to be the case anyway
+18:53 <real_or_random> another option is to ignore that problem for now and first change the scratch API to be compatible with preallocated memory, too. this may make things easier. I think the annoying part currently is that the secp256k1_scratch_allocate_frame() allocates more memory if the current scratch space won't suffice. if we need to work with preallocated memory, this is not possible anyway.
+18:54 <real_or_random> though it may still be useful for people who have malloc(). but still, there are certainly interdependencies between fixing the bug and extending the scratch spaces to preallocated memory
+19:29 <real_or_random> andytoshi: anyway it seems somewhat strange atm because the scratch space keeps calling malloc() and free() for every multimultiplication (in allocate_frame and deallocate_frame). or is there a reason for this?
+19:32 <real_or_random> I think it's cleaner to do the malloc() once when the scratch space is created, not only for efficiency. this is the point where the user commits to have memory of a certain size available. otherwise you can get random OOM failures when doing multiplications. I think it's better to get them only at startup time
+19:37 <gmaxwell> +1 I assume that was actually the goal there, otherwise why even have a scratch space.
+19:43 <real_or_random> indeed
+21:51 <andytoshi> it was the goal but there was some difficulty related to resizing that made this impossible
+21:51 <andytoshi> real_or_random: ecmult_multi could take a callback as a parameter
+21:52 <andytoshi> but rather, let's think again about changing the API to use a fixed slab
+21:54 <andytoshi> oh, i see, this looks like we took a series of wrong turns, and actually we can use a fixed slab..
+21:55 <andytoshi> initially we had an API that did some sort of resizing, on the theory that we maybe couldn't predict in advance how big an ecmult we might want to do
+21:55 <andytoshi> then in https://github.com/bitcoin-core/secp256k1/pull/523 we replaced that with the current frame-based approach
+21:56 <andytoshi> which was needed because there's a tension between ecmult_multi (which can use more-or-less arbitrary amounts of scratch space, but always wants to have more) and every other uses of the stack space (which are fixed, and if there's not enough memory then we fail)
+21:56 <andytoshi> and as i recall there was a bunch of iteration on the size estimation functions
+21:58 <andytoshi> but istm that the current API can easily be changed to use a fixed slab (actually i'll try to PR to do that now)
+22:20 <andytoshi> done: https://github.com/bitcoin-core/secp256k1/pull/600
+22:20 <andytoshi> i have no idea what i was thinking not doing this initially .. but i definitely did try and ran into some amount of trouble
+22:21 <andytoshi> real_or_random: what do you think about this? should i actually change it to just take a slab to begin with, rather than mallocking?
+22:22 <gmaxwell> Avoiding mallocs is good, but I do feel a bit iffy about forcing users into an interface where they have to manage the memory needed by a context object we create.
+22:22 <gmaxwell> in embedded land thats mostly unavoidable.
+22:23 <gmaxwell> But in desktop land dynamic language idiots will pass in the buffer then free it when they get the context. :P
+22:23 <andytoshi> lol
+22:23 <gmaxwell> (as an aside, add cookies to these data structures when you make slabs)
+22:23 <andytoshi> it's actually nontrivial in micropython to not do this ... the fscking GC will go behind your back and reclaim any scratch space that you don't explicitly anchor to something it knows about
+22:24 <gmaxwell> (e.g. just some 32/64 bit value at the beginning that you set when its initialize (value should be non-zero and odd ideally), zero when its freed, ... and check on entry before use)
+22:24 <gmaxwell> Yeah, I really don't blame the users (much).
+22:26 <andytoshi> i can do that, though bear in mind this is an opaque data structure so it's pretty hard for the user to mess up its memory
+22:27 <gmaxwell> andytoshi: well for example if you make it so the caller passes in the buffer instead of mallocing ourselves then it is REALLY easy to mess it up.
+22:28 <andytoshi> yeah, definitely .. so ok, i see the value in always doing that, even if we add another API call for embedded users
+22:32 <andytoshi> hmm, in these functions i don't have error callbacks available
+22:32 <andytoshi> wonder how i should do this check
+22:35 <gmaxwell> This is an ongoing question about how the failure callbacks should work.
+22:35 <andytoshi> added a commit that just returns failure, in whatever way makes sense for each of the functions
+22:36 <andytoshi> which isn't great but is probably better than the UB that wolud otherwise be caused
+22:36 <andytoshi> (well, except that a cuople functions are assumed to succeed, and now they're no-ops, and this may itself cause UB..)
+22:40 <gmaxwell> andytoshi: we should avoid creating cases where things like malloc failure return signature validation fails though.
+22:41 <gmaxwell> (we don't want to promote programming gafs into consensus faults)
+22:41 <gmaxwell> "I realize I lost my mind" and "this signature is false" are distinct failure conditions.
+22:44 <andytoshi> yeah .. russell had this problem with simplicity
+22:44 <andytoshi> but since we're not targeting embedded systems there (yet) i told him to just abort()
+22:44 <andytoshi> abort() frustratingly is not available on embedded systems and will cause compile failures if you try to use it
+22:45 <gmaxwell> yea, well on embedded systems you usually infinite loop or so some other similar platform specific thing (reset it) when you need an abort.
+22:45 <gmaxwell> which was sort of the purpose of our callbacks: let the user do whatever makes sense in their enviroment.
+22:47 <andytoshi> hm, so, actually here i can thread the error callbacks into these functions
+22:47 <andytoshi> which is not too bad, it'll mostly just be annoying to change the unit tests
+22:49 <andytoshi> gr, derp, `secp256k1_scratch_space_destroy` is in the public API and does not take a contex object
+22:51 <sipa> i doubt anyone is using the scratch api yet
+22:53 <andytoshi> we use it for bulletproofs in an open PR in secp-zkp .. and by extension the grin people are using it
+22:53 <andytoshi> i'm not too worried about breaking this API tho
+22:53 <andytoshi> it's pretty experimental
+22:54 <gmaxwell> We shouldn't feel too worried about changing the libsecp256k1 api.
+22:54 <gmaxwell> If the change will make it clearly better, do it.
+22:55 <andytoshi> agreed
+23:31 <andytoshi> heh, this was actually a bit invasive. had to also thread the error callback through ecmult_multi and its dispatch functions
+23:31 <andytoshi>  9 files changed, 119 insertions(+), 102 deletions(-)
+23:32 <andytoshi> but i'm happy with the result. pushed to #600

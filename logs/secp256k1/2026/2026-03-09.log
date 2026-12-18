@@ -1,0 +1,70 @@
+15:05 <real_or_random> meeting
+15:05 <remix7531> Hi!
+15:06 <real_or_random> sipa furszy
+15:07 <real_or_random> hebasto: 
+15:09 <sipa> hi
+15:09 <real_or_random> topics?
+15:11 <real_or_random> I have one:  
+15:11 <remix7531> me too
+15:12 <real_or_random> one thing I wasn't fully aware of when introducing the SHA runtime override is that it doesn't work where the user can provide a function
+15:12 <real_or_random> e.g., nonce derivation or hashing the ECDH raw secret
+15:12 <sipa> right, only the internal variants get to make use of the context-dependent SHA override
+15:13 <real_or_random> noticed that in https://github.com/bitcoin-core/secp256k1/pull/1806#issuecomment-4022837213
+15:13 <real_or_random> I'm not sure if there could be a better API design. but it's not trivial, also if we want to keep it backwards compatible
+15:14 <sipa> does that mean we want to introduce a new generation of these functions, which take a new function pointer type, which receives the sha update pointer (or even just the context, and we expose a "do hash updating with this context")
+15:14 <sipa> i don't think we can retrofit this into the current API, it needs new functions
+15:15 <real_or_random> sipa: at the moment, even the built-in variants don't get the override. we can't really check if the user happens to provide a pointer to a built-in function
+15:15 <sipa> i think that's what the code does?
+15:16 <real_or_random> you're saying we check for  NULL?
+15:16 <real_or_random> i.e., if the function ptr is NULL
+15:16 <sipa> https://github.com/bitcoin-core/secp256k1/blob/master/src/modules/ellswift/main_impl.h#L565L572
+15:17 <sipa> are you talking about something else?
+15:17 <real_or_random> no, I think I was simply mistaken
+15:18 <real_or_random> the one in ellswift is a bit different. it doesn't have a "NULL" default value  
+15:18 <real_or_random> but yes, we compare function pointers
+15:18 <sipa> it's effectively implementing a translation table, which for a few well-defined common functions actually invokes an internal different one that is context-aware
+15:19 <real_or_random> in the other instances we also compare to NULL https://github.com/bitcoin-core/secp256k1/blob/1aafe15139976b0142d791aaf4963de3fc1ff736/src/modules/schnorrsig/main_impl.h#L152-L157
+15:19 <real_or_random> yes, indeed.
+15:21 <real_or_random> I think that's pragmatic given the current API, but it feels a bit awkward. if you pass, for whatever reason, a simple wrapper instead of the original function pointer, you suddenly get different performance. and different illegal/error callbacks.   
+15:21 <sipa> yup
+15:22 <real_or_random> I don't know. I'll think a bit more about it, but my feeling is that it's probably good enough now that we have this API
+15:23 <real_or_random> maybe it should be noted somewhere in the docs that the override isn't always active
+15:24 <real_or_random> I believe a simpler API would just have a different API function for each built-in way of hashing, e.g., have secp256k1_ellswift_xdh_bip324 and secp256k1_ellswift_xdh_prefix
+15:25 <real_or_random> and secp256k1_ellswift_xdh could remain an advanced API function that takes a function pointer  
+15:25 <sipa> hmm, yes, indeed
+15:26 <real_or_random> this would avoid having two generations of user-provided functions (or the breakage that comes with them) 
+15:26 <real_or_random> but still not sure if it's worth the hassle 
+15:26 <sipa> indeed, i think what we have is good enough in practice
+15:26 <real_or_random> we have a similar thing already in the schnorrsig module, where we have a simple and an advanced signing function
+15:27 <sipa> it doesn't scale well if we had tons of built-in functions we'd want to optimize
+15:27 <real_or_random> yeah but I believe 99% of users call it with the default
+15:27 <sipa> indeed, or one of the defaults
+15:28 <real_or_random> and the other 1% is people who want the raw ECDH secret and they don't need SHA256 anyway
+15:29 <real_or_random> may still be nice to document the status quo. I think I'll open a "follow-ups" issue that also mentions the other two things I brought up in #1777, so we can keep track of it
+15:30 <real_or_random> remix7531: you had a topic?
+15:31 <remix7531> I have been looking into formally verifying parts of secp256k1's scalar multiplication. secp256k1_scalar_mul_512 uses macros such as muladd. Verification tools like Verifiable C or RefinedC operate on preprocessed code, they are not aware of the original macro definitions.
+15:31 <remix7531> This causes a problem: since macros are expanded inline and do not correspond to actual function calls in the preprocessed code, it is not possible to attach pre/post-conditions to them as you would with regular functions and prove them. This makes the expanded body of secp256k1_scalar_mul_512 very large and hard to reason about modularly.
+15:31 <remix7531> Would it be possible to replace these macros with static inline functions without changing the resulting binary?
+15:31 <remix7531> https://github.com/bitcoin-core/secp256k1/blob/1aafe15139976b0142d791aaf4963de3fc1ff736/src/scalar_4x64_impl.h#L286
+15:33 <sipa> remix7531: i expect that modern C compilers can deal with that without performance impact
+15:33 <real_or_random> I believe these macros have been inspired by OpenSSL, and so they're super old and from a time where macros were sometimes faster than function calls
+15:33 <sipa> but also, i assume you cannot reason over the asm versions of these macros?
+15:33 <sipa> which makes the benefit kind of limited
+15:34 <remix7531> asm reasoning is possible but takes a very long time and I can not do it. 
+15:34 <real_or_random> indeed. I mean, it should be benchmarked, of course, but I also believe that contemporary compilers don't care. and then the "function variant" will be preferable anyway because it's easier to read and gives us type safety etc
+15:35 <sipa> right, if benchmarks show there is no downside on typical supported platform, i see no reason we couldn't replace with function
+15:36 <real_or_random> in any case,  the fact that these are macros should not stop your efforts right now. rewrite them and try to see if you can verify anything 
+15:36 <real_or_random> this should give us more than enough incentive to replace them by functions.
+15:37 <remix7531> Alright. I am still looking into different tools. This is not a constraint then
+15:38 <real_or_random> and even if it turns out that there's a performance penalty (which I don't believe), we could always resort on having a variant where macros are replaced by functions is verified. that will be worth a lot. (and  the translation should be easily verifiable by a human) 
+15:38 <sipa> are you familiar with cryptoline? (i'm not, except that i know that it can reason about asm)
+15:39 <remix7531> I am not aware of cryptoline. There a multiple projects (using different proof assistants) that can reason about asm.
+15:42 <real_or_random> remix7531: does this answer your question?
+15:42 <remix7531> yes. Thank you.
+15:43 <real_or_random> ok, nice :)
+15:43 <real_or_random> other topics?
+15:44 <real_or_random> other topics?
+15:44 <real_or_random> ah sorry, I asked that one already ^^
+15:44 <real_or_random> :D
+15:45 <real_or_random> then end of meeting, I guess
+15:57 <real_or_random> I opened https://github.com/bitcoin-core/secp256k1/issues/1835 as a result of the discussion

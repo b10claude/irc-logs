@@ -1,0 +1,72 @@
+10:03:15 <fiatjaf> _aj_: 
+10:03:17 <fiatjaf> `cltv_expiry_delta` needs to take the `to_self_delay` into account
+10:03:29 <fiatjaf> I don't follow why that's the case though
+10:06:33 <_aj_> fiatjaf: suppose you're sending an HTLC across 4 channels A->B B->C C->D D->E ; each of those channels happen to not be very actively maintained so there's a one week "to_self_delay" on each of them, so everyone has plenty of time to sync up the block chain and do justice txs or eltoo-newer-state txs if there's a problem
+10:07:08 <fiatjaf> ok
+10:07:23 <_aj_> fiatjaf: if your tx has a 4h (or, more generally, less than 4 weeks) locktime, what happens?
+10:08:15 <_aj_> fiatjaf: without layered commitments, the C->D channel gets closed, then it takes a week to actually be able to claim the HTLC by which time the timeout is passed, so even if Dave knows the preimage, he's out of luck because Carol can reclaim the funds
+10:08:16 <fiatjaf> you broadcast the update transaction
+10:08:24 <fiatjaf> oh
+10:09:00 <fiatjaf> why? I thought you could broadcast the settlement transaction, and the HTLC is an output from that, no?
+10:09:04 <_aj_> fiatjaf: with layered commitments, as soon as the C->D state gets dropped to the chain, Dave can reveal the HTLC preimage, at which point Carol can only get the funds if she can do a justic tx (or eltoo newer-state update)
+10:09:11 <fiatjaf> nevermind, I get it, you can't broadcast the settlement transaction
+10:09:25 <fiatjaf> what do you mean by "state"?
+10:09:39 <fiatjaf> update transaction or settlement transaction? (I think these are the terms used in the eltoo paper)
+10:09:47 <_aj_> update transaction
+10:10:03 <_aj_> with layered commitments, the update+settlement txs are effectively combined i think
+10:10:21 <fiatjaf> but how?
+10:10:29 <_aj_> that's what the email describes?
+10:10:30 <fiatjaf> you have a script in there with everything mixed?
+10:10:33 <fiatjaf> haha
+10:10:36 <fiatjaf> ok, I'll try again
+10:10:56 <fiatjaf> to read the email
+10:11:00 <_aj_> iirc, the initial "hey let's close the channel to state X" looks like a 1-input n-output
+10:11:46 <_aj_> you can then claim any of the n-2 HTLC outputs by revealing a preimage or demonstrating the locktime has passed, but can't *actually* take the funds for any of the n outputs until the "1 week" is up
+10:11:57 <_aj_> so there's n UTXOs sitting in the utxo db
+10:13:07 <_aj_> so if you want to go from state X to X+Y, you then have an n-input m-output tx that spends all the n outputs, including the ones that were claimed by revealing a HTLC preimage/etc, and creating m new outputs for state X+Y, and you can then claim any of those HTLCs where the preimage is known, etc
+10:19:38 <fiatjaf> ok, I'm trying but I can't even ask questions at this point
+10:21:10 <_aj_> state X=100 is [Carol: 5000 sat, Dave: 6000 sat, HTLC(2000sat, hash, time, C->D), HTLC(1000sat, hash2, time2, D->C)] say
+10:22:23 <_aj_> so to unilaterally close to that with eltoo layered commitment as i proposed (if i'm remembering it right), you post a tx with 1-input, ie the channel funding tx from way back when, right?
+10:22:43 <fiatjaf> right, but then state Y=101 is [Carol: 5000 sat, Dave: 9000 sat], how do we make state Z=102? does it spend two outputs from Y or 4 outputs from X?
+10:23:04 <fiatjaf> _aj_: right
+10:23:45 <_aj_> and there's immediately 4 outputs: Carol, Dave, and the two HTLCs. None of those can be 100% claimed for another week yet. But the layered commitment says that Dave should be able to reserve the 2000 sat output immediately if he knows the preimage for "hash" to prevent Carol from claiming it in case "time" will have passed before the 1 week does
+10:24:00 <fiatjaf> where do you post the preimages though?
+10:24:01 <_aj_> so Dave reveals the preimage for hash and semi-claims that output immeditely
+10:24:39 <fiatjaf> you edit the presigned transaction to add the preimages? can you do that with anyprevout?
+10:24:54 <_aj_> so 1-input, 1-output, so there's still 4 utxos with values 5000 6000 2000 1000, but the 2000 one is going to Dave or to state 101 or 102 etc
+10:25:04 <_aj_> so suppose Carol has state 102
+10:25:29 <_aj_> and state 102 is [Carol: 8000, Dave: 6000] for simplicity
+10:26:07 <_aj_> so Carol makes a 4-input, 2-output tx, claiming each of the 5000, 6000, 2000, 1000 outputs, and creating 8000 and 6000 outputs
+10:26:41 <_aj_> those outputs have a new relative time lock of a week probably (at least in general if there's more than 2 parties in the eltoo channel)
+10:27:02 <_aj_> but eventually the week passes, and Carol and Dave claim their balances and all is good
+10:27:03 <fiatjaf> ok, but doesn't Carol have to have that tx beforehand? signed by Dave?
+10:27:17 <_aj_> she needs the _signature_ beforehand
+10:27:36 <fiatjaf> no way, this is magic
+10:27:45 <_aj_> but with ANYPREVOUTANYSCRIPT a single signature can sign all those utxos to a single new output despite them having different values
+10:28:01 <_aj_> (where the magic fails is being able to include fees in any of this)
+10:28:56 <fiatjaf> but you can still include fees with anyonecanpay|single, right?
+10:29:15 <fiatjaf> ok, so Dave signs _once_?
+10:29:21 <_aj_> for 1-in 1-out SINGLE works great -- so when Dave's revealing the preimage that works
+10:29:28 <fiatjaf> and then Carol can use Dave's signature for anything?
+10:29:41 <_aj_> Dave signs once per state, and Carol keeps the signature for the most recent state
+10:29:49 <_aj_> and that signature's valid for any prior state
+10:31:23 <fiatjaf> I still don't get where did Dave reveal the preimage
+10:31:31 <_aj_> well, needs a signature for each active HTLC as well, and it might be like 3 rather than 1)
+10:31:55 <fiatjaf> also why can't Carol, having Dave's signature that is valid for anything, rewrite Dave's output to her
+10:32:18 <_aj_> Dave posted state 100, [input: funding tx; output: carol_100, dave_100, htlc1_100, htlc2_100]
+10:32:44 <_aj_> Dave then revealed the preimage for htlc1, by posting a tx: [input: htlc1_100, output: htlc1_100_for_dave]
+10:33:27 <_aj_> Carol has a signature that's ANYPREVOUTANYSCRIPT | ALL so it's only valid for the outputs corresponding to state 102
+10:39:20 <fiatjaf> ok, I think I get it
+10:39:24 <fiatjaf> maybe
+10:41:09 <fiatjaf> but what if Carol has state 102 but Dave publishes state 100 + the HTLC he had in there?
+10:42:06 <fiatjaf> that means each state needs to know how to spend each previous HTLC ever created in the channel
+10:42:27 <_aj_> Carol's tx is either [input: carol_100, dave_100, htlc1_100, htlc2_100, output: carol_102, dave_102] _or_ [input: _, _, htlc1_100_for_dave, _; output: _, _]   (_ = same)
+10:42:43 <_aj_> yes, it doesn't work with HTLCs, only PTLCs
+10:42:56 <_aj_> well it works with HTLCs, but you have to remember every HTLC
+10:43:21 <fiatjaf> ok, I see this is mentioned in the email
+10:43:58 <fiatjaf> how is it different with PTLCs? I don't follow
+10:44:16 <fiatjaf> PTLCs aren't each their own transaction that spends from the state also?
+10:45:07 <_aj_> with PTLCs you reveal the preimage via a signature that you negotiate out of band, you don't need to encode the point/hash into the scriptPubKey
+10:49:11 <fiatjaf> thank you very much
+10:49:45 <_aj_> no worries; glad i'd refreshed on this earlier today...
+11:18:38 <_aj_> rusty: fyi https://lists.linuxfoundation.org/pipermail/bitcoin-dev/2021-July/019243.html

@@ -1,0 +1,65 @@
+07:32 <sanket1729> I don't think there is any safety benefit. Current rust-miniscript does not have to deal with any secret data, which makes coding and reviewing easier in some sense. 
+07:33 <sanket1729> But the new PR from afilini also adds logic for creating partial sigs from extended keys for psbt. 
+07:34 <sanket1729> Right now, the role of rust-miniscript psbt is limited to finalizer where it only finalizes it given partialsigs 
+07:42 <sanket1729> Another benefit that miniscript offers while signer role in psbt is that it can list all keys in the spending script. The signer can then check whether it controls any of those and then sign with them. So, as such there is benefit to miniscript for signers too, not just the finalizer. 
+08:19 <sanket1729> andytoshi: Can you also take a look at this comment https://github.com/rust-bitcoin/rust-miniscript/pull/116#issuecomment-666218638 ? 
+21:03 <andytoshi> sanket1729: i'm not sure what you mean by accepting private keys at the API level?
+21:03 <andytoshi> like, implement Satisfier for private keys?
+21:04 <sanket1729> Yup     
+21:05 <sanket1729> The PR by sgeisler and afilini also adds signing logic for signer in psbt. I wanted your opinion if that should be in the scope of rust-miniscript or not. 
+21:06 <sanket1729> There is some discussion on #116
+21:07 <sanket1729> Maybe, my understand of miniscript will pbst is off. Would appreciate your input on #116 dicussion. The diff is 1000 lines plus, and you don't need look at the PR for following the discussion. 
+21:08 <andytoshi> heh ok, let me get caught up on this
+21:08 <andytoshi> yeah at first glance i'm suspicious of having a Signer trait
+21:17 <sanket1729> My initial understanding was that miniscript is only useful while finalizing. But it can also useful in Signing process. Say there are multiple keys in an input, you want to extract out all pubkeys, see which belong to you and add a partial sig to those. 
+21:17 <sipa> the descriptor notation may be useful to an updater
+21:17 <sipa> the generic signing may be useful to a signer
+21:17 <sipa> and a finalizer
+21:17 <andytoshi> sanket1729: yeah, sure, but the existing library has all the functionality you need for that
+21:18 <sipa> i guess signers could be implemented without miniscript at all; 
+21:18 <andytoshi> i'm really having trouble figuring out what affini was hoping to accomplish with this Signer trait
+21:18 <andytoshi> and i'm also trying to untangle what's going on with `DescriptorKeyWithSecrets`
+21:18 <sipa> but if you want to understand what you're signing, maybe you do
+21:18 <sanket1729> Look at the example `signer.rs`
+21:18 <sanket1729> I think that can help in understanding. 
+21:19 <sanket1729> andytoshi: The existing library indirectly supports that. 
+21:20 <sanket1729> My understanding of what afilini is trying to do is: 1) Creator creates psbt. 2) Signer parses descriptor, figures out which keys are present in it that it controls and partial sig to it. (This is where the Signer trait comes in)
+21:20 <andytoshi> ok, signers.rs uses this object `PSBTSigningContext` which i get the purpose of, and which i could be convinced this library ought to have (beacuse it contains all the data needed to impl Satisfier)
+21:21 <andytoshi> i don't get why there's an Arc involved
+21:21 <andytoshi> or why he has this `SignersContainer` object or why he is using boxed traits inside that
+21:25 <andytoshi> oh i see, the point of `Signer` is to abstract over a normal privkey and a bip32 privkey?
+21:25 <andytoshi> i don't like this
+21:33 <sanket1729> re: About implementing satisfier for private key, public key map, how is that related to psbt?
+21:33 <andytoshi> i don't know, it's all jumbled up in this PR
+21:34 <andytoshi> oh     
+21:34 <andytoshi> the issue is that you can't impl `Satisfier` for a private->public key map
+21:34 <andytoshi> because `Satisfier` has no way to provide a sighash
+21:35 <andytoshi> so to impl `Satisfier`, you need a richer type, which has private keys and also knows how to compute a sighash
+21:36 <sanket1729> Makes sense. The akward part about the current API is that we can't mutate the psbt in `Satisfier`. 
+21:37 <andytoshi> oh that's frustrating
+21:37 <andytoshi> yeah, interesting ... i think this is an API bug
+21:38 <andytoshi> though can't we do something like `struct PSBTSigningContext<'a, 'b> { index: usize, keymap: &'a HashMap<PrivateKey, PublicKey>, psbt: &'b Psbt }`
+21:38 <andytoshi> though can't we do something like `struct PSBTSigningContext<'a, 'b> { index: usize, keymap: &'a HashMap<PrivateKey, PublicKey>, psbt: &'b mut Psbt }`
+21:39 <andytoshi> this will be a bit unergonomic to use because &mut references are annoying to put into structs, but this structure is only ever intended to exist as a local variable
+21:40 <sanket1729> The lookup_sig method has signature (&self). 
+21:40 <andytoshi> if &self has a &mut reference in it you should still be able to mutate through that
+21:41 <andytoshi> hm maybe not actually
+21:43 <andytoshi> actually
+21:43 <andytoshi> i don't think `Satisfier` is the place to mutate the PSBT
+21:44 <sanket1729> Yeah. 
+21:45 <sanket1729> I am thinking the same. That is where the Signer should come in? 
+21:45 <andytoshi> no     
+21:45 <andytoshi> just stick stuff in the PSBT without using any fancy traits
+21:45 <andytoshi> in the finalizer, use `Satisfier` to get a witness from the complete PSBT
+21:45 <andytoshi> and then put that witness into a transaction
+21:47 <sanket1729> So, you are suggesting that rust-miniscript should not care about how the partial sigs are filled in. And that should be the user code
+21:48 <andytoshi> yes     
+21:50 <andytoshi> i posted another comment on the issue
+21:50 <andytoshi> summarizing this
+21:52 <sanket1729> One final point, and I think this is something maybe sipa and achow101 can also help with:
+21:52 <sanket1729> This comment from afilini
+21:52 <sanket1729> I don't know how realistic this is, I was just thinking that maybe some wallets could decide in the future to always include non_witness_utxos and potentially remove witness_utxos entirely to save some space, because after all you can find everyting you need from the non_witness_utxo. If that was the case, PSBTs built by these wallets would be mistaken for non-segwit with the logic I have implemented currently
+21:53 <andytoshi> heh, i think that's a horrible wallet design and we should take zero effort to support it
+21:59 <andytoshi> but i think it's also a moot point, i think the `sighash` function in the PR can have a simpler signature (i added another comment)
+21:59 <andytoshi> where it's not rooting around inside a PSBT to try to compute a sighash
+23:05 <sipa> andytoshi: is the actual script used in liquid today constructed using miniscript?

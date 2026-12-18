@@ -1,0 +1,230 @@
+00:02:28 <phantomcircuit> sdaftuar, sort of, if you have inbound connections from a peer that is itself in sync and announcing blocks then you will get headers, but won't call FindNextBlocksToDownload and thus won't get blocks
+00:02:48 <phantomcircuit> but if you're a listening node in ibd then you don't announce your address so you won't get inbound connections at all
+00:03:10 <phantomcircuit> seems like there's a number of things that should be changed but im unsure of why they're all restricted in the first place
+00:03:28 <phantomcircuit> well the bad headers one i am, but the no address relay im not
+00:04:44 <bitcoin-git> [bitcoin] fanquake pushed 2 commits to master: https://github.com/bitcoin/bitcoin/compare/ee0dc02c6f93...bca5ee6f38f0
+00:04:45 <bitcoin-git> bitcoin/master ffdd7de Hennadii Stepanov: build, qt: Fix regression introduced in #21363
+00:04:45 <bitcoin-git> bitcoin/master bca5ee6 fanquake: Merge #21400: build: Fix regression introduced in #21363
+00:05:16 <bitcoin-git> [bitcoin] fanquake merged pull request #21400: build: Fix regression introduced in #21363 (master...210309-regression) https://github.com/bitcoin/bitcoin/pull/21400
+00:21:00 <sdaftuar> if you're a listening node in ibd, getting incoming connections doesn't really help you much? really what you want is to find a node that has the honest chain. since the way you bootstrap yourself is by relaying your address to outbound peers and hoping that other people get it, you're implicitly assuming the network graph is already connected
+00:21:52 <sdaftuar> so i think it's sufficient for our purposes to just fix relay at the local level, and we can extrapolate out that the network will avoid getting stuck as a result
+00:24:17 <phantomcircuit> sdaftuar, if you're a listening node in ibd and you get an inbound connection and that inbound connection broadcasts a block then you will send the getheaders to that peer which will trigger the full headers sync logic from that peer
+00:24:34 <sdaftuar> right, agreed
+00:24:39 <phantomcircuit> but then you won't request blocks from them and you'll still be screwed, but marginally less screwed
+00:24:46 <sdaftuar> also agreed
+00:24:51 <sdaftuar> so we should fix that
+00:25:10 <phantomcircuit> yes, we should *also* fix that
+00:25:27 <phantomcircuit> but we need to broadcast our address to outbound peers in the first place to get any inbound
+00:25:51 <sdaftuar> while i don't think that harms anything, for the reasons i gave above, i think that is a minor consideration
+00:26:08 <sdaftuar> look at it this way - the miner who produced that block presumably made outbound connections to the network
+00:26:11 <phantomcircuit> thinking about it that might have been why i was able to just rig IBD=false and have my node sync, i instantly got hundreds of inbound connections
+00:26:15 <aj> can you make it so that you start broadcasting your address once you're tip is >= all your outbound peers' tips?
+00:26:26 <sdaftuar> as long as that miner's blocks propagate one hop, we should be able to reason that the blocks will propagate to the rest of the network
+00:26:42 <sdaftuar> or else nothing we do will work, if the network is partitioned
+00:28:08 <sdaftuar> aj: using the block count they give us in their version message?
+00:29:13 <sdaftuar> aj: i think that's more complicated than it needs to be.  it should be okay by now to just always advertise ourselves, i think
+00:29:31 <sdaftuar> because peers have logic to disconnect nodes that aren't keeping up 
+00:31:11 <sdaftuar> phantomcircuit: i would hesitate to try to learn too many lessons about addr relay in Bitcoin based on observations on altcoins
+00:31:48 <sdaftuar> my perspective for now at least is that the heuristics we use mostly seem to work, but whether they work on vastly different looking network graphs is totally unclear
+00:32:51 <sdaftuar> (mostly an aside, i think the gating of addr relay on IBD is not too significant either way)
+00:33:50 <aj> sdaftuar: yeah, i guess block count would be fine as a heuristic. probably right that advertising all the time is fine though
+00:34:07 <phantomcircuit> sdaftuar, well for sure if we don't advertise our address we're unlikely to get inbound connections
+00:38:21 <sdaftuar> phantomcircuit: of course. i think that is solving a distinctly different problem than block sync not working, and its worth noting that fixing block sync causes nodes to leave IBD, which mitigates these other IBD-related issues
+00:38:31 <sdaftuar> that said i'm all in favor of pulling out the IBD gating wherever we don't need it
+00:54:46 <phantomcircuit> sdaftuar, actually it looks like we might? call FindNextBlocksToDownload
+00:54:51 <phantomcircuit> (fFetch && !pto->m_limited_node) || !::ChainstateActive().IsInitialBlockDownload()
+00:55:05 <phantomcircuit> fFetch is the 'nice' node logic
+01:01:46 <sdaftuar> fFetch will be false for inbound peers, if you have any outbound peers
+01:06:30 <sipa> indeed
+01:15:05 <bitcoin-git> [gui] jarolrod opened pull request #243: qt: fix issue when disabling the auto-enabled blank wallet checkbox (master...create-wallet) https://github.com/bitcoin-core/gui/pull/243
+01:24:14 <bitcoin-git> [bitcoin] sdaftuar closed pull request #20726: p2p: Add DISABLETX message for negotiating block-relay-only connections (master...2020-12-negotiate-block-relay) https://github.com/bitcoin/bitcoin/pull/20726
+01:30:44 <sipa> sdaftuar: :(
+01:34:21 <phantomcircuit> sdaftuar, indeed
+05:29:38 <shesek> do you think that regularly polling `getblockchaininfo` (say, every 5 seconds) to track syncing progress could have a noticeable effect on syncing times? it appears that it needs to lock cs_main
+05:34:47 <sipa> it does, but i don't think it will affect sync progress
+05:35:06 <sipa> it'll just block while it can't grab the lock, but that won't interfere with actual syncing
+05:43:39 <shesek> sipa, thanks for clarifying
+05:50:06 <phantomcircuit> shesek, getbestblockhash is a better target to see if you need to call getblockchaininfo
+05:52:42 <shesek> phantomcircuit, this is to display progress to the user, I'm polling getblockchaininfo until headers==blocks && !ibd
+05:56:53 <phantomcircuit> shesek, ah ok
+06:01:06 <shesek> has a pruneuntil=<height/time> config option been discussed before?
+06:01:09 <shesek> one currently has to start syncing, wait until the chain is indexed sufficiently, then issue `pruneblockchain`. it would be nice if this could be configured from the get-go without ongoing interaction, and also if it could prune before the height is reached to keep the peak disk usage down
+06:02:19 <luke-jr> shesek: you could accomplish that with prune locks
+06:03:04 <luke-jr> #19463
+06:03:06 <gribble> https://github.com/bitcoin/bitcoin/issues/19463 | Prune locks by luke-jr · Pull Request #19463 · bitcoin/bitcoin · GitHub
+06:03:10 <luke-jr> also related #20827
+06:03:11 <gribble> https://github.com/bitcoin/bitcoin/issues/20827 | During IBD, prune as much as possible until we get close to where we will eventually keep blocks by luke-jr · Pull Request #20827 · bitcoin/bitcoin · GitHub
+06:06:47 <shesek> nice, they both seem pretty useful
+06:10:21 <shesek> I think that users would typically want to specify a timestamp though, while prune locks works in terms of block heights
+06:10:38 <sipa> i don't understand why you'd want a timestamp?
+06:10:39 <shesek> it is possible to somehow ask bitcoind for the height around some timestamp?
+06:12:13 <shesek> sipa, I want to let users choose how much unpruned data they want to save to enable wallet rescans, they'll typically be thinking about this in terms of a date rather than height
+06:13:55 <sipa> ah, ok
+06:14:07 <shesek> I made bitcoin wallet tracker support both, users can either `--prune-until 2021-03-10` or `--prune-until 673960` (this is with trying `pruneblockchain` repeatedly until it doesn't fail)
+06:15:00 <shesek> could this have a negative effect on syncing times, btw? `pruneblockchain` also has to scan headers to translate the timestamp into an height
+06:17:07 <luke-jr> shesek: well, the idea is that when you make a new backup, you'd update the prune lock for that wallet's backup
+06:17:09 <luke-jr> shesek: so it won't prune until all your wallets have a backup recent enough
+06:17:10 <luke-jr> and if a reorg occurs, it will shift backward prune lock start heights
+06:17:11 <luke-jr> so in theory, this should avoid pruning ever pruning too much
+06:19:34 <shesek> this is also about enabling the future possibility of doing wallet rescans, say a user could choose to keep around everything since '18, when they first joined bitcoin, so it'll cover all their wallets for sure
+06:23:33 <shesek> basically just trying to offer some middleground between not being able to rescan at all and keeping everything
+06:33:30 <bitcoin-git> [bitcoin] MarcoFalke pushed 2 commits to master: https://github.com/bitcoin/bitcoin/compare/bca5ee6f38f0...ceb6df391f28
+06:33:31 <bitcoin-git> bitcoin/master fad0ae6 MarcoFalke: doc: Rename fuzz seed_dir to corpus_dir
+06:33:31 <bitcoin-git> bitcoin/master ceb6df3 MarcoFalke: Merge #21388: doc: Rename fuzz seed_dir to corpus_dir
+06:33:55 <bitcoin-git> [bitcoin] MarcoFalke merged pull request #21388:  doc: Rename fuzz seed_dir to corpus_dir  (master...2103-docInputDir) https://github.com/bitcoin/bitcoin/pull/21388
+06:57:38 <bitcoin-git> [bitcoin] fanquake opened pull request #21403: build: set --build when configuring packages in depends (master...explicitly_set_depends_build) https://github.com/bitcoin/bitcoin/pull/21403
+07:26:03 <bitcoin-git> [bitcoin] MarcoFalke pushed 3 commits to master: https://github.com/bitcoin/bitcoin/compare/ceb6df391f28...eea6196c3d80
+07:26:04 <bitcoin-git> bitcoin/master 4866934 fanquake: rpc: remove calls to CWallet.get()
+07:26:05 <bitcoin-git> bitcoin/master 7c90c67 fanquake: rpc: refactor rpc wallet functions to take references instead of pointers
+07:26:06 <bitcoin-git> bitcoin/master eea6196 MarcoFalke: Merge #21331: rpc: replace wallet raw pointers with references (#18592 reb...
+07:26:21 <bitcoin-git> [bitcoin] MarcoFalke merged pull request #21331: rpc: replace wallet raw pointers with references (#18592 rebased) (master...18592_rebased) https://github.com/bitcoin/bitcoin/pull/21331
+09:43:02 <bitcoin-git> [bitcoin] MarcoFalke pushed 2 commits to master: https://github.com/bitcoin/bitcoin/compare/eea6196c3d80...7cdadf91d513
+09:43:03 <bitcoin-git> bitcoin/master a6b0fe2 John Newbery: [net processing] Remove unused CNode.address member
+09:43:03 <bitcoin-git> bitcoin/master 7cdadf9 MarcoFalke: Merge #21395: Net processing: Remove unused CNode.address member
+09:43:22 <bitcoin-git> [bitcoin] MarcoFalke merged pull request #21395: Net processing: Remove unused CNode.address member (master...2021-03-remove-address) https://github.com/bitcoin/bitcoin/pull/21395
+09:49:05 <bitcoin-git> [bitcoin] fanquake opened pull request #21404: refactor: Remove MakeUnique<T>() (master...remove_makeunique) https://github.com/bitcoin/bitcoin/pull/21404
+09:49:45 <bitcoin-git> [bitcoin] fanquake opened pull request #21405: compat: remove memcpy -> memmove backwards compatibility alias (master...remove_memcpy_back_compat) https://github.com/bitcoin/bitcoin/pull/21405
+12:43:20 <bitcoin-git> [bitcoin] vasild opened pull request #21407: i2p: limit the size of incoming messages (master...limit_RecvUntilTerminator) https://github.com/bitcoin/bitcoin/pull/21407
+13:01:06 <vasild> jonatack: how big is ./oom-da39a3ee5e6b4b0d3255bfef95601890afd80709? Can I get it in order to reproduce?
+13:03:21 <vasild> "base unit: 0000000000000000000000000000000000000000", does it contain just a bunch of zeros? I tried with a file that contains 20 zero bytes, but it executed without errors
+14:00:18 <jonatack> vasild: it is an empty file.... -rw-r--r--  1        0 Mar 10 13:20 oom-da39a3ee5e6b4b0d3255bfef95601890afd80709
+14:01:11 <vasild> executes without issues here: Executed /tmp/oom in 1 ms
+14:01:28 <vasild> can you reproduce?
+14:01:33 <jonatack> do you also get OOM with?  src/test/fuzz/fuzz ../qa-assets/fuzz_seed_corpus/
+14:01:46 <jonatack> FUZZ=i2p src/test/fuzz/fuzz ../qa-assets/fuzz_seed_corpus/
+14:02:25 <jonatack> (i don't have the fuzz build anymore, testing another PR, will re-check a bit later)
+14:05:44 <vasild> I did not try but this usage looks strange: ../qa-assets/fuzz_seed_corpus/ does not contain any seeds, just subdirectories, shouldn't that be ../qa-assets/fuzz_seed_corpus/i2p/ ?
+14:06:39 <vasild> I run it like "src/test/fuzz/fuzz /some/new/empty/directory"
+14:07:27 <vasild> anyway, I ran it over the weekend (~2 days) without seeing any issues
+15:35:19 <luke-jr> jnewbery: CI is supposed to merge PRs to master before running tests.. it should never require a rebase O.o
+15:44:14 <jnewbery> luke-jr: hmmm, i'm not sure that's working on #19391. It doesn't look like _any_ Cirrus CI jobs have been run on it
+15:44:15 <gribble> https://github.com/bitcoin/bitcoin/issues/19391 | RPC/Mining: Clean out pre-Segwit miner compatibility code by luke-jr · Pull Request #19391 · bitcoin/bitcoin · GitHub
+15:44:50 <jnewbery> only travis and appveyor. I guess that's because the branch is from before cirrus was a thing
+15:45:15 <aj> i think it's just that the last update to the PR was before cirrus was a thing?
+15:47:30 <jnewbery> I think it's generally useful for reviewers to rebase on master fairly regularly. If you don't then they either have to rebase it themselves, or building takes forever since everything needs to be recompiled
+15:49:36 <aj> you don't have to rebase, just "git checkout origin/master; git merge pull/origin/12345"
+16:02:30 <bitcoin-git> [gui] MarcoFalke merged pull request #229: Fix regression with initial sorting after pr205 (master...210227-sort) https://github.com/bitcoin-core/gui/pull/229
+16:02:50 <bitcoin-git> [bitcoin] MarcoFalke pushed 2 commits to master: https://github.com/bitcoin/bitcoin/compare/7cdadf91d513...63314b8211d7
+16:02:51 <bitcoin-git> bitcoin/master c524dc5 Hennadii Stepanov: qt: Fix regression with initial sorting after pr205
+16:02:52 <bitcoin-git> bitcoin/master 63314b8 MarcoFalke: Merge bitcoin-core/gui#229: Fix regression with initial sorting after pr20...
+16:05:58 <bitcoin-git> [bitcoin] luke-jr closed pull request #19391: RPC/Mining: Clean out pre-Segwit miner compatibility code (master...gbt_rm_versionforce) https://github.com/bitcoin/bitcoin/pull/19391
+16:06:09 <luke-jr> hmm, surely there's some way to trigger a CI re-run
+16:06:18 <bitcoin-git> [bitcoin] luke-jr reopened pull request #19391: RPC/Mining: Clean out pre-Segwit miner compatibility code (master...gbt_rm_versionforce) https://github.com/bitcoin/bitcoin/pull/19391
+16:07:07 <MarcoFalke> EDITOR=true git commit --amend && git push ... ... -f
+16:07:47 <luke-jr> MarcoFalke: yeah, but that's ugly :P
+16:08:25 <MarcoFalke> git commit --allow-empty -m empty && git push ... ... && sleep 15 && git push ... HEAD~:... -f
+16:08:37 <luke-jr> >_<
+16:08:48 <hebasto> nice progress with #21376 -- 2 ACKs already :)
+16:08:51 <gribble> https://github.com/bitcoin/bitcoin/issues/21376 | depends: Qt 5.12.10 by fanquake · Pull Request #21376 · bitcoin/bitcoin · GitHub
+16:08:51 <luke-jr> I thought DrahtBot did it somehow
+16:36:34 <jnewbery> aj: good tip with the git merge. As a reviewer though, I want the thing I review to be as close as possible to the thing that master would be if the branch is merged, which for this project is the branch rebased on master. Probably doesn't make that much difference though
+16:38:07 <hebasto> jnewbery: also `git fetch origin pull/12345/merge`
+16:40:28 <luke-jr> jnewbery: actually, what aj suggested is the closest thing (aside from the commit message and PGP sig)
+16:44:55 <queip> anyone knowing wallet code around? if you don't mind I wanted to confirm, is Core quaranteed to correctly load and show history/ballance if you load many wallet files, of which some are the same wallet but older backup of it.  does the fact same key exists in many wallets is not bugging out some assumptions in code
+16:45:09 <queip> (if you load it all at once)
+16:45:44 <luke-jr> queip: you can't load more than one at a time
+16:47:07 <queip> luke-jr: you mean, loading older backup -wallet=wallet1.dat  while also loading new version of it -wallet=wallet2.dat is not allowed?
+16:47:11 <luke-jr> right
+16:47:21 <queip> is it safe (detected and refused)?
+16:47:23 <jnewbery> luke-jr: oh yes, you're right
+16:47:34 <luke-jr> queip: yes, for bdb wallets
+16:47:51 <queip> luke-jr: do the wallets contain some internal UUID set on creation?
+16:47:57 <luke-jr> queip: yes
+16:48:01 <queip> oh great
+16:48:17 <luke-jr> the experimetnal descriptor wallets / sqlite are missing this at the moment
+16:48:18 <queip> including old (but post 2011) versions?
+16:48:24 <luke-jr> see #20205
+16:48:27 <gribble> https://github.com/bitcoin/bitcoin/issues/20205 | wallet: Properly support a wallet id by achow101 · Pull Request #20205 · bitcoin/bitcoin · GitHub
+16:48:31 <queip> interesting
+16:48:39 <luke-jr> queip: I'm not sure when the safe detection was added
+16:53:01 <MarcoFalke> I generally merge/rebase a pull before review if I want to test it. My ccache is populated with latest master, so applying changes on top of master will make it compile faster
+16:53:56 <luke-jr> nice tip, I should do that
+16:54:33 <luke-jr> gcmw() { git checkout --detach origin/master && git merge "$@"; } ? :p
+16:55:07 <sipsorcery>     
+16:55:30 <MarcoFalke> just git rebase/merge bitcoin/master (not a lot to type with auto-complete)
+16:59:56 <jnewbery> MarcoFalke: yes, same
+17:04:42 <jonatack> same, I usually rebase unless it was just rebased
+17:31:23 <jeremyrubin> Who runs drahbot?
+17:32:27 <jeremyrubin> it might be nice to add an annotation when drahbot lists conflicts for last commented date (was looking at #21404 for this)
+17:32:29 <gribble> https://github.com/bitcoin/bitcoin/issues/21404 | refactor: Remove MakeUnique () by fanquake · Pull Request #21404 · bitcoin/bitcoin · GitHub
+17:32:45 <sipa> MarcoFalke: ^
+17:33:31 <MarcoFalke> What is an "annotation"?
+17:34:14 <jeremyrubin> when drahbot comments with the lists of PRs conflicting, a label that shows when the PR was last updated
+17:34:34 <MarcoFalke> There is a dropdown "edited <". For example: https://github.com/bitcoin/bitcoin/pull/21244#issuecomment-782685008
+17:34:42 <MarcoFalke> It shows the last time the comment was edited
+17:34:59 <jeremyrubin> no I'm saying that for every PR listed
+17:35:10 <jeremyrubin> it might be convenient to show if it's something that's stale or not
+17:35:35 <jeremyrubin> If you look at https://github.com/bitcoin/bitcoin/pull/21404#issuecomment-795722299
+17:35:58 <jeremyrubin> + jnewbery's comment: Concept ACK, although I agree with Marco that we should wait for drahtbot to tell us how many PRs this conflicts with, and hold back if any of those are important and close to being merged.
+17:36:53 <jeremyrubin> recency of PR update as a proxy for importance
+17:37:44 <MarcoFalke> Oh you mean each conflict pr in the list would have a (last updated: date). That is certainly possible, but would need to be updated on probably every run
+17:37:58 <MarcoFalke> you mean inverse proxy? ;)
+17:38:21 <jeremyrubin> 'heuristic'
+17:39:17 <MarcoFalke> For example #20966  is important, but it doesn't have any comments (apart from "Needs rebase" and "Rebased")
+17:39:18 <jeremyrubin> it's not super important, I've found myself wanting this before though when I get random conflicts. I could see how it would be annoying to have to go back through and filter updates by drahbot/non drahbot etc
+17:39:19 <gribble> https://github.com/bitcoin/bitcoin/issues/20966 | banman: save the banlist in a JSON format on disk by vasild · Pull Request #20966 · bitcoin/bitcoin · GitHub
+17:40:27 <jeremyrubin> MarcoFalke: is drahbot open source somewhere?
+17:40:56 <MarcoFalke> The code is too ugly to make open source
+17:41:11 <MarcoFalke> You'd be able to write nicer code in less than 5 minutes
+17:41:13 <jeremyrubin> invite me to the repo I could take a look... 
+17:41:30 <jeremyrubin> Maybe counting commit tagged ACKs for the current git tip could be a good heuristic too?
+17:42:07 <jeremyrubin> MarcoFalke: not the hugest fan of devops-y stuff so it would probably take me > 5 mins :)
+17:42:48 <MarcoFalke> Yeah, the ACK would be a good idea
+17:42:56 <MarcoFalke> *ACKs
+17:43:53 <jeremyrubin> Maybe also adding the ability for maintainers / PR author to comment clearack if they think the acks need to be invalidated (e.g., someone finds a bug)
+17:43:59 <jeremyrubin> don't need to get too fancy
+17:44:21 <jeremyrubin> but I think improving the tooling a bit could help deduplicate a lot of replicated manual work
+17:44:28 <MarcoFalke> heh, all I know about devops is how to write a loop in bash. DrahtBot is basically a `while true; ./label_rebase.py ; done`, where the python script just imports a github api library and then tags all pulls needing rebase...
+17:45:01 <MarcoFalke> That's what NACK is for
+17:47:37 <jeremyrubin> I think NACK is ambiguous between NACK this and all bugfixes of this v.s. "the current ACKs should be invalidated"
+17:47:47 <jeremyrubin> But I guess it's not too important
+17:48:11 <MarcoFalke> Concept NACK / Approach NACK are about the concept/Approach
+17:48:20 <MarcoFalke> NACK commit_id is about a specific id
+17:48:32 <MarcoFalke> (at least that's how I use it)
+17:48:41 <MarcoFalke> Probably should be documented as such
+17:48:41 <sipa> yes
+17:48:45 <jeremyrubin> yeah 
+17:49:53 <jeremyrubin> Could be nice to have an @admiralackbot that has a documented ACKs API to better collate and style conform what ACKs have been used... GH also has builtin "approved changes" but I don't find it explicit enough for my tastes
+17:50:29 <jeremyrubin> Maybe I'll hack one together if people like the idea of having something like that
+17:53:12 <bitcoin-git> [bitcoin] MarcoFalke opened pull request #21408: doc: Explain how NACK commit_id works (master...2103-docNack) https://github.com/bitcoin/bitcoin/pull/21408
+17:53:13 <MarcoFalke> sipa: jeremyrubin: ^ 
+18:02:27 <jeremyrubin> MarcoFalke: there's some annoying things with how git works that it probably makes sense to clarify around e.g., rebase + push -f that would make NACK id stale that we should clarify NACK <id> becomes NACK untill explicitly lifted
+18:02:34 <jeremyrubin> I made a comment as such but it feels... overkill
+18:03:29 <MarcoFalke> jeremyrubin: You can re-NACK (just like a re-ACK)
+18:04:03 <jeremyrubin> I think on the balance it's safer to require re-ack, but not to require re-nack
+18:04:07 <MarcoFalke> Also, if you use the GitHub NACK feature, the merge button will turn red (instead of green)
+18:04:17 <MarcoFalke> Even after rebase
+18:05:28 <MarcoFalke> I think it is safe to assume a NACK is "sticky" until unsticked (no need to document that)
+18:05:45 <achow101> queip: if you load multiple wallets with the same keys, it will handle them independently. It will show all of the same transactions, although the timestamps of those transactions may differ. If you copy the wallet file, for bdb wallets, we don't allow you to load the copies due to caching (and other) issues with bdb itself. There is no other reason that loading duplicate wallets would be disallowed.
+18:05:46 <MarcoFalke> Obviously to be on the safe side, I'd still encourage to re-NACK if needed.
+18:06:11 <MarcoFalke> If the documentation is too verbose, chances are less people will read it
+18:15:57 <MarcoFalke> what about adding labels to denote the number of ACKs?
+18:16:43 <MarcoFalke> which color are ACKs?
+18:17:52 <MarcoFalke> https://github.com/bitcoin/bitcoin/labels/1%20ACK
+18:22:02 <jeremyrubin> love that idea, it's simple
+18:23:49 <jeremyrubin> if people abuse it we can make it only count ACKs on a list (just for the tooling, people could add themselves) but I think ACK labels are great
+18:24:08 <luke-jr> MarcoFalke: the label should be coloured lime green /s
+18:24:41 <MarcoFalke> luke-jr: Did that
+18:24:43 <luke-jr> lol
+18:24:49 <jeremyrubin> a different shade though
+18:24:59 <jeremyrubin> (jk)
+18:25:54 <luke-jr> jeremyrubin: wait, you mean it should be key-lime green?
+18:26:35 <jeremyrubin> Mmm was thinking chartreuse actually 
+18:27:53 <luke-jr> wut
+18:28:16 <jeremyrubin> it comes from the french liquor chartreuse, which comes from "charter house", where a charter can be a conferrence of privilege.
+18:34:15 <jonatack> nah, these liquors usually were made by monks or nuns
+18:34:53 <jonatack> this one by carthusian monks located in the chartreuse mountains near the french alps
+20:19:28 <wumpus> it's an interesting idea but i'm not really sure using labels for something like counting acks is a good idea, it really goes aside of the idea of labeling
+20:20:20 <wumpus> there are already so many labels
+20:21:39 <wumpus> ui-wise it's basically a more limited version of what bitcoinacks is doing but without the names
+20:23:28 <wumpus> (and no- please don't create acked-by-wumpus acked-by-sipa etc labels xD)
+20:26:02 <sipa> ACK
+20:26:05 <sipa> (no such labels)
+20:38:50 <wumpus> just 'number of acks' is also such an easy metric to game, if you're going to merge it's probably more important to pay attention to the rest
+21:04:27 <bitcoin-git> [bitcoin] jonatack opened pull request #21410: test: increase rpc_timeout for fundrawtx test_transaction_too_large (master...give-test_transaction_too_large-more-time) https://github.com/bitcoin/bitcoin/pull/21410
+21:19:23 <bitcoin-git> [bitcoin] jonatack opened pull request #21411: test: add logging, reduce blocks generated in wallet groups test (master...wallet_groups-test) https://github.com/bitcoin/bitcoin/pull/21411
+22:04:51 <fanquake> I agree with wumpus, not sure about the value of “n ACKs” labels.
+22:05:44 <fanquake> Also, please don’t have drahtbot start adding and removing ACK labels because some spam/unknown accounts drive by and drop ACKs on things. That’s just more noise.
+22:07:17 <fanquake> I think jeremyrubin idea of having some sort of last updated time in the conflict comment is a good one.
+23:02:14 <phantomcircuit> wumpus, thoughts on removing zmq? afaict 100% of the users of it are using it in a way that is either dangerous or requires low interval polling anyways
+23:31:42 <bitcoin-git> [bitcoin] glozow opened pull request #21413: [rfc] add option to bypass contextual timelocks in testmempoolaccept? (master...2021-03-bypass-timelocks) https://github.com/bitcoin/bitcoin/pull/21413

@@ -1,0 +1,980 @@
+00:03:40 <etotheipi_> sipa: gmaxwell: you were talking about undo data... would this be equivalent to "UTXO-tree diff data?"
+00:04:40 <etotheipi_> so rather than representing it as "undo data", it would be "here's the full UTXOs that were removed since last block and the full UTXOs that were added"
+00:05:20 <etotheipi_> I guess it would be the same thing... I just think it should be "full-diff" data, useful for updating your tree between blocks, that happens to also work as "undo data"
+00:05:39 <sipa> well blocks are forward diffs
+00:05:56 <sipa> undo data is the part that is missing from blocks to have backward diffs
+00:06:57 <etotheipi_> well, I'm saying... just make it the data you need to go both forwards AND backwards, and it isn't really "undo data", it's "here's what you need to advance or rewind one block"
+00:07:38 <etotheipi_> perhaps it's more of a marketing distinction
+00:10:43 <sipa> if you ahead behind, and i give you forward diff data, you can calculate the backward diff yourself
+00:10:50 <sipa> *are
+00:11:07 <sipa> if you are ahead, and i give you backward diff data, you can calculate the forward diff yourself
+00:11:33 <etotheipi_> my point is, why should those two be different?
+00:11:48 <etotheipi_> why not just have a single "packet" of data that has its hash included in coinbase script
+00:11:57 <sipa> what's the point?
+00:12:00 <etotheipi_> it serves all purposes
+00:12:19 <sipa> making it bidirectional makes it significantly larger, and you already have the forward diff anyway
+00:12:47 <etotheipi_> so there's no desire for nodes to be able to simply update their tree without downloading block data?
+00:13:29 <sipa> in general, i suppose you can distinguish 4 data classes: position data (txids, prevout txids + pos#), authentication data (txin scripts), forward diffs (txouts), backward diffs (txouts spent)
+00:13:43 <sipa> blocks contain all but the backward diffs
+00:14:02 <sipa> undo files contain only the backward diffs (not the position data, which would make it standalone)
+00:14:32 <gavinandresen> sipa: your turbo-qt build is working perfectly
+00:14:37 <etotheipi_> for the same reason we're talking about blockchain compression on disk, this is blockchain compression on the network level (why send full blocks if a node only requests the minimal information?)
+00:15:04 <sipa> etotheipi_: yeah, the network side of things in a world where we have authenticated UTXO stuff... i haven't thought enough about that
+00:15:31 <sipa> right now, undo files for me is exactly what is needed to be able to do block disconnects when you already have the blocks themself
+00:15:46 <etotheipi_> I was pondering whether it would be possible to further extend the UTXO-trie technique for lite-nodes
+00:16:02 <etotheipi_> so they can not only get their balance, but update it with minimal download on each block
+00:16:21 <etotheipi_> if each block is 1 MB (or more, in the future), that's still a lot of data for a smartphone
+00:16:47 <etotheipi_> and if that forward-diff data is structured in a tree, too, they might be able to request just address-specific forward-diff data from a peer
+00:16:49 <sipa> right, you want an efficiently-computable diff of a filtered view of the indexed UTXO set?
+00:17:03 <etotheipi_> with the same security
+00:17:22 <sipa> the security is independent, as they can check the resulting root merkle hash after updating
+00:18:51 <sipa> gavinandresen: great
+00:18:53 <etotheipi_> it's not independent... the node needs to be able to know that it's little diff-branch is valid without downloading all transactions
+00:19:43 <sipa> etotheipi_: right, i'm just seeing it as a diff between two authenticated (=with merkle hashes) trees
+00:19:59 <sipa> etotheipi_: the diff would contain the merkle data for added tree nodes
+00:28:48 <etotheipi_>  sipa: how about this:  the forward diff data and backward diff data is stored in two different "branches" ... it's trivial for miners to include both, and nodes only have to download the branch that they want
+00:29:02 <etotheipi_> (and the root hash of the other)
+00:30:13 <sipa> etotheipi_: not sure, but i think you're confusing things
+00:31:12 <sipa> etotheipi_: if a light client wants to get a diff between two filtered UTXO trees (the one he has, and the one he wants), just send the diff (list of added/removed nodes in the tree)... if the tree is authenticated, the resulting oen will be as well
+00:31:38 <sipa> etotheipi_: doesn't even matter whether they are on the same chain or not
+00:31:53 <etotheipi_> sipa: but the goal is to not have to redownload all the authentication data for the new true
+00:32:08 <etotheipi_> if you're doing that, you don't need the diff data
+00:32:12 <etotheipi_> *new tree
+00:32:54 <sipa> well if some subtrees didn't change, you don't need to download anything for those subtrees... data nor merkle hashes
+00:34:52 <sipa> etotheipi_: i'm trying to see what you want to achieve
+00:35:34 <etotheipi_> sipa: minimizing the amount of data that the litest of nodes needs to advance its state
+00:36:19 <sipa> so you want to have forward/backward diff data, that is by itself authenticated AND indexed?
+00:36:32 <sipa> so you can select subsets of it in an indexed way
+00:36:36 <sipa> that doesn't lose authentication
+00:36:55 <sipa> you're going to push one hell of a computation to miners!
+00:37:12 <sipa> and verified by every node
+00:37:55 <sipa> etotheipi_: i'm not sure i like the idea of indexing the same data in multiple ways
+00:38:08 <sipa> i think blocks should just commit to the state they cause
+00:38:37 <sipa> if someone wants diffs between (subsets of) state, compute the diff between the subtrees of state
+00:39:27 <sipa> committing to the undo data is not for lightweight client access, it's to prevent nodes from getting stuck (in a pre-indexed-UTXO-tree world)
+00:39:58 <sipa> but i'm a bit too tired now to think clearly about this, i think
+00:46:31 <gmaxwell> etotheipi_: the stuck issue is this: Say you're all pruned up, and a reorg comes and you need to reverse to get back on the right track. You need to get the undo data again to roll back.  It would be nice if you could get it and also not degrade the security model at all just because you were pruned.
+00:47:03 <sipa> yeah, so this is for "fully validating, archiveless nodes"
+00:53:42 <etotheipi_> sipa: gmaxwell:  I'm not discounting/doubting the usefulness of the "undo" data, I'm pointing out that it takes very little effort to simultaneously communicate forward diffs as well, which will open up avenues for much lighter devices
+00:55:33 <sipa> etotheipi_: no, you want it to be indexable, constructed into a tree, and merkleized
+00:56:55 <etotheipi_> well, I was pointing out that if it was that (which is trivial computationally), then it's also trivial to add an extra branch at the top level to include forward data that maybe no one downloads, but it cost you basically nothing to produce it
+00:57:36 <sipa> *everyone* would download it
+00:57:47 <sipa> well, no, not download, but at least construct
+00:57:51 <etotheipi_> sipa: no, they can produce that themselves
+00:57:56 <sipa> agree
+00:58:01 <etotheipi_> only lite-nodes would download it
+00:58:12 <etotheipi_> and you're then sending them 2 kB instead of 1 MB
+00:58:24 <etotheipi_> well, maybe not that little, but yo uget the point
+00:58:54 <BTCOxygen> Luke-Jr: Hi
+00:58:58 <BTCOxygen> Luke-Jr: Are you here?
+00:59:18 <etotheipi_> it potentially reduces network bandwidth, and gives lite nodes a chance to keep up without downloading full blocks
+01:00:05 <etotheipi_> %s/bandwidth/traffic
+01:00:50 <BTCOxygen> etotheipi_: Yeah, when it comes to 3G,4G connection bandwidth matters
+01:00:51 <etotheipi_> or some gray-area-of-nodes to update their own full- or partial-trees with less data xfer
+01:01:08 <sipa> etotheipi_: yes, perhaps
+01:01:25 <sipa> etotheipi_: not sure whether it's a use case meaningful to optimize for
+01:01:41 <sipa> etotheipi_: in any case, not for any time soon... :)
+01:01:51 <BTCOxygen> Luke-Jr: Please send me a PM when you get here
+01:01:53 <etotheipi_> sipa: what's the real cost of it?
+01:02:08 <sipa> etotheipi_: requiring the world of full nodes to validate it
+01:02:30 <BTCOxygen> etotheipi_: 4G comes with 10GB of bandwidth per month
+01:02:32 <etotheipi_> that validation is negligible compared to everything else
+01:02:57 <BTCOxygen> currently downloading the whole blockchain will take 40% of the bandwidth
+01:02:59 <sipa> etotheipi_: perhaps
+01:03:23 <etotheipi_> the cost-to-benefit seems staggering, to me
+01:03:58 <etotheipi_> just keep it in mind...
+01:10:34 <Scrat> will ultraprune nodes keep growing at the same rate as it grows now? or will it only log transactions for addresses in the wallet
+01:10:52 <sipa> Scrat: forget that name, it is confusing
+01:11:09 <sipa> a full node serves the block chain, so it needs the block chain data
+01:11:50 <Scrat> my face http://thejesuscodpiece.files.wordpress.com/2010/07/azzht.jpg
+01:12:37 <sipa> what "ultraprune" does is change the database and validation engine to be a lot faster, and need less memory to be fast
+01:13:33 <sipa> it also permits a model where a node does not store the block chain itself anymore, but that's isn't implemented yet
+01:14:25 <Scrat> so in theory you would benefit from deleting the database and starting over every once in a while. assuming you dont want to waste gigs and the transactions per block keep growing
+01:14:55 <sipa> no, no
+01:15:01 <Scrat> ok I;m dumb
+01:15:23 <sipa> currently, the client stores the block chain + a database that stores where every transaction can be found in that block chain, and which outputs were already spent
+01:15:41 <sipa> that block chain is the blk000?.dat files; that database is blkindex.dat
+01:16:35 <sipa> in 0.8, we'll still have the blk000?.dat files (with a slightly different name, and in a subdir, but that isn't very important), and another type of database: one that only stores the unspent transaction outputs in the current state
+01:17:04 <sipa> that other database is currently around 150 MB is size
+01:17:16 <sipa> and it's all you need to validate transactions and blocks
+01:17:43 <sipa> but it still downloads full blocks
+01:17:49 <jine> sipa: Will that improve the verification-speed of blocks?
+01:17:56 <sipa> jine: very significantly
+01:18:01 <jine> Cause afaik that's what takes most of the cpu/iops currently.
+01:18:35 <jine> Which seems to be the major limitation as of now. I'm on 250/100mbit with gbit against a few of my own nodes, on a fast SSD-disk - and it still takes ages to verify blocks :/
+01:19:01 <jine> sipa: Sounds good then :)
+01:19:22 <sipa> jine: i can reverify the entire chain (if i disable signature checking, which is 2 orders of magnitude slower than the rest, and the bottleneck after the last checkpoint) in 10 minutes or so on my laptop
+01:19:29 <Scrat> ok sipa. so how much does 0.8 fully synced up and started from clean slate weigh right now
+01:20:13 <jine> sipa: Ah, i c.
+01:20:14 <sipa> Scrat: 5.2 GB
+01:21:18 <jine> Scrat: about 600mb less then.
+01:21:59 <sipa> 5375800 KiB to be precise
+01:22:02 <Scrat> the mode where it just stores the balance would be awesome
+01:22:05 <Scrat> oh shit I said balance
+01:22:07 <jine> sipa: But that doesn't make sense, if we're going to replace blkindex with something that's ~150mb
+01:22:10 * Scrat wears chain mail
+01:22:15 <sipa> jine: nice catch
+01:22:17 <jine> As blkindex currently is about 1.5GB.
+01:22:24 <sipa> jine: there's also something called 'undo data'
+01:22:37 <sipa> jine: which is necessary to disconnect blocks
+01:22:45 <Scrat> "unspent coins" :p
+01:22:45 <jine> I seriously need to start reading the backlog in this channel + the mailing list :D
+01:22:55 <sipa> as the database only stores the current state, and not the history
+01:22:56 <jine> sipa: Ah, i c.
+01:23:39 <sipa> undo data is around 8 times smaller than the actual blocks
+01:23:51 <sipa> and is really only needed for reorganisation
+01:24:39 <sipa> Scrat: having nodes that don't store history isn't a technical problem (it's hardly more than just deleting the block files, in the current code), but there could be repercussions on the network
+01:25:00 <sipa> Scrat: as it means new nodes would need a way to find peers that do have history, which won't be just any peer
+01:25:11 <Scrat> yeah indeed
+01:25:54 <jine> Which in the end would more or less centralize the entire network.
+01:26:16 <jine> A few super-nodes with history, and the rest being dummy-clients just trusting them.
+01:26:25 <jine> Not so great imo. :)
+01:26:26 <sipa> ah, there you're wrong
+01:26:27 <etotheipi_> I'm not sure it's exactly like that
+01:26:38 <sipa> they don't need to trust the archive nodes at all
+01:26:51 <Scrat> jine: well, when the blockchain approaches the TB mark. what then?
+01:26:56 <jine> They don't?
+01:27:05 <jine> Scrat: By then, lets hope we have cheaper storage? ;)
+01:27:07 <sipa> we're still talking about fully validating nodes
+01:27:17 <jine> sipa: Ah, my bad then, sorry.
+01:27:18 <sipa> they just don't remember history
+01:27:43 <sipa> there are other models of course
+01:27:44 <Scrat> it will be cheaper for sure. just not following "moore's law"
+01:28:06 <sipa> you have SPV nodes, even right now, which don't validate the block data, only block headers
+01:28:08 <Scrat> but it will be bigger than anything else you can install on your computer
+01:28:15 <etotheipi_> if Bitcoin is still around in 50 years, then nearly every node will be one of these "pruned" nodes
+01:28:24 <etotheipi_> they can still do complete validation
+01:28:31 <etotheipi_> gracefully forgetting the past as they go
+01:28:49 <etotheipi_> and there will be a few nodes that still archive it for various reasons
+01:28:57 <etotheipi_> (historians, probably)
+01:29:13 <Scrat> well yeah sipa I thought that ultraprune only referred to that (the node that doesn't store history). thanks for the explanation
+01:30:07 <Scrat> I mistakenly thought*
+01:31:07 <sipa> yeah, that's why i stopped using that name :)
+01:35:19 <aethero> Anyone looking for some bounties?
+01:36:47 <aethero> https://www.ziggap.com <--- Hack it. Get coins. https://bitcointalk.org/index.php?topic=134386
+01:37:07 <dparrish> please do
+01:37:08 <jine> aethero: Seems illegal.
+01:37:22 <dparrish> nah it's legit ;)
+01:37:25 <dparrish> even the frontpage says so
+01:37:28 <dparrish> cause i added that text to it
+01:37:41 <jine> Så wait, 10 BTC for each "string"?
+01:37:46 <jine> so*
+01:37:48 <jine> Whatever that is.
+01:37:56 * jine gets to work.
+01:38:07 <dparrish> yeah they're hidden in places like root's homedir on the servers and in the database
+01:38:17 <aethero> No hints parrish :)
+01:38:20 <dparrish> there was one that was just text on the ToS page, but that got found quickly
+01:38:33 <dparrish> no hints? boo!
+01:38:53 <dparrish> ok they're in totally different places to what i just said :p
+01:40:50 <jine> I haven't found anything except poor settings so far. :D
+01:41:08 <dparrish> poor settings?
+01:41:10 <dparrish> tell me omre
+01:41:11 <dparrish> more
+01:42:32 <lianj> whats the point about auditing if you know the wholes?
+01:42:44 <jine> For one, invest a few hours in setting up IDS, blocking external SSH, disabling nginx-version, adding HSTS-header and setup a firewall to block obvious portscans.
+01:43:12 <jine> That will fight off a lot of the skiddes.
+01:43:48 <jine> Disabling external SSH and similar is a good way to (start) protecting against 0-day sploits.
+01:44:27 <dparrish> yeah i will, but right now I *want* people to find vulnerabilities
+01:44:39 <dparrish> HSTS header is good one though, i'll do that
+01:44:45 <dparrish> and ngnix-version
+01:45:00 <jine> Well, if you want to *help* me find vulns, please PM me your root-pwd? ;P
+01:45:04 <dparrish> but at the moment, ssh is staying open cause if someone finds a vulnerability there, I want to know about it :)
+01:45:08 <dparrish> root pw? i've got no idea
+01:45:10 <dparrish> i don't use passwords
+01:45:23 <dparrish> key auth only
+01:45:35 <jine> Then turn off pwd-auth in sshd.
+01:45:36 <jine> :)
+01:45:46 <jine> sshd_config to be more precise.
+01:45:50 <dparrish> yeah ok :)
+01:46:05 <jine> I haven't found anything but poor configuration and settings so far, as i said :P
+01:46:18 <jine> I usualy get paid to search, not paid to find :(
+01:46:30 <dparrish> heh
+01:46:53 <lianj> m(
+01:47:08 <dparrish> I *think* we're going to get an external audit done of the code after this bounty phase
+01:47:16 <aethero> Yup.
+01:47:18 <aethero> We are.
+01:47:40 <dparrish> i gtg, back in a few hours
+01:48:25 <jine> dparrish: You should.
+01:52:06 <jine> Turn on 2-fact auth on your google account to :)
+01:54:23 <etotheipi_> sipa: I have no idea if this is persuasive to you, but it most certainly matters for my address-indexed UTXO trees
+01:54:24 <jine> Both the @ziggap.com account and the @gmail.com account used as an alt-address.
+01:55:01 <etotheipi_> sipa: I just realized that even if I wanted to redownload all the new authentication data for my wallet and redownload all the UTXOs (which is a small download, btw), that's a privacy issue
+01:55:50 <etotheipi_> however, if I only do it once, and then simply transition my states from new block data, then I only reveal my addresses the first time I download (which may have been a while ago)
+01:56:12 <sipa> etotheipi_: but you were just talking about address-indexed diffs!
+01:56:25 <sipa> so you'd have to ask for diffs for particular addresses
+01:56:40 <etotheipi_> sipa: yes, I was just talking about that
+01:56:48 <etotheipi_> and I'm taking a step back/compromise
+01:57:05 <sipa> i should learn to read
+01:57:17 <etotheipi_> if instead you just have a two node merkle tree:  hash(forwarddata)||hash(backwarddata)
+01:57:33 <etotheipi_> then you don't need to do any merkle stuff for that
+01:57:35 <etotheipi_> it remains simple
+01:57:43 <etotheipi_> but you do enable bulk downloads of just the forward diff data
+01:57:57 <etotheipi_> so that lite nodes can update themselves with a fraction of the download, if they don't want to compromise privacy
+01:58:10 <sipa> i'm not following
+01:58:24 <etotheipi_> my point is that I'm using a lite node because I don't want to download a lot of data
+01:58:36 <etotheipi_> downloading 1 MB every 10 min is a lot of data
+01:58:51 <sipa> how can a lite node not compromise privacy if it needs to query an address-indexed datastructure remotely?
+01:59:09 <etotheipi_> sipa: it only needs to access that address-indexed structure once, a long time ago
+01:59:24 <sipa> ok, so you're talking about non-indexed forward diff data
+01:59:33 <etotheipi_> it can then "follow the blockchain" afterwards for a fraction of the full block data
+01:59:42 <etotheipi_> yes
+01:59:58 <etotheipi_> I can synchronize once every night at home
+02:00:10 <sipa> "a fraction" here means something like 1/6
+02:00:15 <etotheipi_> is it?
+02:00:31 <etotheipi_> for some reason I thought it would be more...
+02:00:34 <sipa> it means the entire block without txin scripts
+02:00:47 <sipa> you need prevouts, txouts, txids
+02:01:10 <etotheipi_> err... less
+02:01:21 <sipa> how so?
+02:01:27 <sipa> ah :D
+02:01:32 <etotheipi_> heh
+02:01:47 <sipa> i thought you were claiming you needed less
+02:02:23 * sipa .sleep();
+02:02:42 <etotheipi_> sipa: well still think about it
+02:02:47 <etotheipi_> I think it 's worth it
+02:02:50 <etotheipi_> definitely worth considering
+02:03:32 <sipa> etotheipi_: i agree it may be worth considering, but certainly not for this use case
+02:04:21 <etotheipi_> sipa: but if you're going to go through the effort of adding blockchain validation rules (like requiring correct undo data digest in coinbase), then you might as well cover current and future usecases
+02:04:50 <gmaxwell> etotheipi_: thats not actually what he's talking about right now.
+02:05:05 <etotheipi_> gmaxwell: I thought that was the ultimate goal of it
+02:05:23 <gmaxwell> AFAIK sipa's current concern is the on disk format for the undo data, as he didn't want a format which precluded network transmission of it.
+02:05:26 <etotheipi_> sipa: go to sleep, I'll bug gmaxwell about it
+02:05:28 <etotheipi_> :)
+02:06:56 <sipa> etotheipi_: you're proposing several things (forward and backward data, indexed in a tree or not, merkleized or not), and several use cases that use several combinations
+02:07:52 <sipa> etotheipi_: if you're going to push for all combinations that may be useful at some point, it's going to cost more than just trying to cover the cases where it actually may give a significant advantage (sorry, a constant factor compressed on-the-wire is hardly worth it, imho)
+02:08:52 <etotheipi_> sipa: it's not all combinations... it's accommodating a use case that's clearly, feasibly useful
+02:09:09 <sipa> etotheipi_: if you only have a merkleized indexed forward diff (which is already duplication), and go for the use case you present here, they'll need to download the prevouts/txouts/txids data + address index + tree overhead + merkle data; i'm not even sure that will be smaller than the original block in the first place
+02:09:32 <sipa> so you do need a different version of the system for the use case you described now, w.r.t the one you described earlier
+02:09:45 <gmaxwell> I think the thinking that got us to this discussion: We need validation of the utxo database to prevent silent failure. One way to do that would be to undo and redo the last N blocks at start, if the db is broken we'll likely discover that for enough N. But for that we need to know if the undo data is reliable, it ought to have a checksum/hash. If it has one it would be good if that hash could be shared over the network and potentially commit
+02:10:01 <gmaxwell> Out of that very narrow use case, you're talking about boiling the oceans by comparison. :)
+02:10:56 <etotheipi_> sipa: I see your point about a constant factor of 1/6... but is that not useful nonetheless?
+02:11:01 <etotheipi_> the cost seems absolutely trivial
+02:11:15 <gmaxwell> on a related subject, my confidence in the viability of committed utxo sets is also starting to falter generally. :( My thinking previously was that they could be made close enough to free (other than software complexity) that they've be viable as enforced network rules and thus trustworthy.
+02:12:03 <etotheipi_> I'm not connecting to your previous comment... downloading an address-indexed DB is not part of this discussion -- whether you're operating with a full chain, lite chain, gray-node partial chain.... it's still 83% compression of data to transfer
+02:12:31 <etotheipi_> I mean, it's not specific to address-indexed DB... it could be any lite/pruned node
+02:12:54 <gmaxwell> But on further reflection I realized that the UTXO set can— in theory— by partitioned fixed size hash tables that have almost no overhead and O(1) lookup near O(1) updates. No merkelized structure can be anywhere near as cheap.
+02:13:46 <sipa> etotheipi_: someone who maintains a fully validating node, needs the full blocks anyway
+02:13:51 <etotheipi_> gmaxwell: I don't follow
+02:13:52 <gmaxwell> especially if you wanted things like address ordered structure _and_ txid ordered structure. I don't know that making full nodes much much more expensive to run fundimentally can be justified by making semifull nodes possible. :(
+02:15:17 <etotheipi_> gmaxwell: I agree it won't be free for the full-node to operate it
+02:15:28 <etotheipi_> but I think the benefit is epic, and shared by all nodes
+02:16:14 <sipa> etotheipi_: talking about an at-most-constant-factor benefit for some hypothetical mode of operation in some future, with unclear ideas about the priorities and problems at that point... no
+02:16:20 <etotheipi_> new users no longer have to compromise between security and convenience... you can now import a new wallet with 100 address for 250kB download
+02:16:40 <etotheipi_> sipa: I don't see why it's hypothetical
+02:16:45 <sipa> etotheipi_: inho, a new user shouldn't need to import a wallet in the first placwe
+02:16:47 <gmaxwell> Even a constant factor inefficiency isn't bad, but this isn't a constant factor cost. It turns things from O(1) ish time complexity into O(ln txouts)*(constant factor) time complexity.
+02:16:57 <sipa> he creates a new wallet, and perhaps sends some coins to it
+02:17:26 <sipa> etotheipi_: that's what i mean by hypothetical
+02:17:32 <etotheipi_> sipa: you no longer has to search the blockchain for your transactions
+02:17:46 <etotheipi_> you don't have to worry about missing things between booting (unless you consider my privacy issue and download diff data instead)
+02:18:03 <sipa> etotheipi_: yes, that's a measly benefit if nobody needs to search the blockchain in the first place
+02:18:10 <sipa> not saying it's one way or another
+02:18:13 <sipa> i don't know the future
+02:18:24 <sipa> i'm just saying that we don't know how things will be used in the future
+02:19:10 <gmaxwell> sipa: you should sleep.
+02:19:17 <sipa> yeah :p
+02:19:19 <etotheipi_> gmaxwell: technically, if you're using a trie-based structure, it's O(1)
+02:19:31 <grau> may i jump in guys ?
+02:19:33 <gmaxwell> etotheipi_: storage, not access latency.
+02:19:37 <etotheipi_> oh
+02:20:00 <etotheipi_> so it's O(NlogN) instead of O(N)
+02:21:04 <gmaxwell> For N operations, yea. well N log M (M being the txo set size) vs O(N)  (plus constant factors)
+02:21:22 <etotheipi_> what's up, grau?
+02:21:48 <grau> i should also better sleep, but wake up with the question you might be able to answer
+02:21:55 <grau> should i continue?
+02:22:03 <gmaxwell> We'll be here later too.
+02:22:05 <grau> with what I did
+02:22:42 <grau> i spent most of my free time a bit of my health and a lot of my family on this for months
+02:22:56 <grau> i received lots of headwind and learned a lot
+02:23:10 <grau> now i am asking if is should continue...
+02:23:45 <gmaxwell> grau: people seem interested in your work— that said, holy crap, don't let working on anything bitcoin adversely impact your health!
+02:23:55 <etotheipi_> grau, I can sympathize a bit
+02:24:06 <etotheipi_> but it's mostly just "family", not so much health
+02:24:43 <etotheipi_> I don't know exactly what you're discomforts are, but if it's rewarding for you, do it
+02:24:59 <etotheipi_> my own advice on it is this:  I have spent tons of time on Armory
+02:25:14 <etotheipi_> and I'm constantly anxious to fix every bug and implement every feature directly in front of me
+02:25:24 <etotheipi_> and I neglect my (now-)fiance
+02:25:38 <etotheipi_> and don't visit my parents as much as I should
+02:25:59 <grau> thanks a lot
+02:26:02 <etotheipi_> two things changed that (1) Talking to them about it -- they know I'm an OCD kinda person and I'm doing something I like, we compromise
+02:26:31 <grau> bye
+02:26:33 <etotheipi_> (2) I realized that these things actually aren't critical... that feature I could change in 1 hour... it can wait a day or two and really no one will be affected
+02:26:57 <etotheipi_> ...okay
+02:27:56 <etotheipi_> did I say something wrong?
+02:28:07 <sipa> i think he just went to sleep :)
+02:28:22 <etotheipi_> or am I just a terrible at supporting stressed out people?
+02:28:33 <etotheipi_> sipa: what are you doing still here?
+02:28:43 <sipa> a good question
+02:28:46 <etotheipi_> :)
+02:29:16 <etotheipi_> meh, I guess I'm looking at Bitcoin with from the eyes of usability, and wondering how these "hypothetical" features *won't* be used
+02:29:20 <etotheipi_> this seems like the future to me
+02:30:08 <etotheipi_> and by future, I mean, Bitcoin's long-term future could depend on making almost-full-security lite nodes, and minimizing the data to sync
+02:32:48 <etotheipi_> there certainly won't be much bitcoin future (at least in the direct consumer market) with Bitcoin-Qt as-is
+02:33:24 <sipa> there's little doubt about that :)
+02:33:59 <etotheipi_> maybe reduced-security lite nodes are sufficient for the world to embrace it
+02:34:44 <sipa> people are fleeing to blockchain.info and electrum already... i wish they'd flee to SPV nodes instead
+02:35:24 <gmaxwell> electrum is at least closer to spv now.
+02:35:29 <sipa> true
+02:36:11 <etotheipi_> if we had started with this authenticated, address-indexed UTXO, I don't think we'd be having this discussion
+02:36:16 <gmaxwell> it needs more review and more strenghtening still, I'm sure... but at least thats better. My concern is is that I think webwallets are outpacing electrum substantially still.
+02:36:25 <etotheipi_> armory, eletrum and others would be using this
+02:36:31 <etotheipi_> and wouldn't have to centralize
+02:36:33 <gmaxwell> I'm absolutely sure that you're ont right there.
+02:36:45 <gmaxwell> 'cause otherwise it would just electrum vs spv.
+02:37:19 <etotheipi_> gmaxwell: what do you mean?
+02:37:29 <gmaxwell> And it's not... blockchain.info got like 40k additional wallet accounts last month or something crazy like that.
+02:38:08 <gmaxwell> etotheipi_: electrum already has all the usability advantages you're hoping for there (at lower bandwidth costs too), and its not the most popular option by far.
+02:38:11 <jine> dparrish: Talk wth aethero later, and ask me if you have any questions about what i found. :) (No, no security issues, just inconsistencies)
+02:39:45 <etotheipi_> gmaxwell: I don't thing that's a meaningful metric
+02:39:48 <jine> I just found that I'm missing a feature in firebug. I want to export something from the network-tab with http-requests. Is that really impossible? :(
+02:39:56 <jine> I hate when this happens :P
+02:40:24 <gmaxwell> etotheipi_: it's the "would we be having this discussion" metric, I think.
+02:40:36 <etotheipi_> gmaxwell: the point is that there would be "no need" for electrum
+02:40:45 <etotheipi_> not to say we don't need alt clients
+02:41:08 <etotheipi_> but the benefits that it touts would be available without having to centralize anything
+02:41:16 <gmaxwell> etotheipi_: I know, but that wouldn't address sipa's point. Electrum is less of a concern than sipa was crediting it for being in any case.
+02:42:20 <gmaxwell> etotheipi_: yes, and it doesn't matter, because people are choosing a fully centeralized solution over electrum which is almost decenteralized (it just trusts the servers to not DOS attack it by hiding transactions, and not to network isolate it from hearing the longest chain headers)
+02:43:09 <etotheipi_> gmaxwell: to make sure we're talking about the same thing... I thought electrum came with pre-hardcoded servers that were to be trusted
+02:44:23 <gmaxwell> etotheipi_: I raised hell, electrum was improved. Electrum is now a SPV client which has a list of servers that it uses because they can do fast by-address queries for it. (they also give it the headers)
+02:44:42 <gmaxwell> (previously they were fully trusted for everything except the private keys, and the communication was all cleartext too)
+02:45:22 <etotheipi_> okay... I still wouldn't call that decentralized
+02:45:50 <gmaxwell> I think the https is still unauthenticated, and it doesn't consult multiple sources to make sure its on the longest chain, etc.. still room to improve. And the index is subject to dos attack through false negative responses.
+02:46:33 <gmaxwell> But it won't take much to improve it greatly (E.g. consult multiple sources, blacklist ones that hid data). Not as good as what you want.. but not so bad.
+02:46:58 <gmaxwell> Meanwhile people choose webwallets over it on a massive scale.
+02:47:53 <gmaxwell> Users do not care about security because their metric for security is something like "have I heard of anyone getting ripped off this way yet". It's just no something most people use in picking an option.
+02:48:36 <etotheipi_> gmaxwell: some people
+02:49:35 <etotheipi_> gmaxwell: I'm thinking... and it's an interesting philosophical discussion
+02:49:41 <gmaxwell> evidence suggests most— besides security is a lemon market. It's really costly to figure out this stuff when it's not totally secret (as it often is on centeralized things)
+02:49:45 <etotheipi_> I'll have to ponder this...
+02:50:25 <etotheipi_> I do agree that there is a large market for webwallets
+02:50:38 <etotheipi_> but to me, it feels like "linux"
+02:50:42 <gmaxwell> plus as you may have noticed, it's a lot easier to monetize a centeralized service than it is for distributed software— better funding means more polish which is often a proxy for security.
+02:50:44 <etotheipi_> sure, you don't have Linux on the desktop
+02:50:53 <etotheipi_> but the world relies on it
+02:51:15 <etotheipi_> it still benefits us to improve the baseline kernel, even if yo udon't have a linux machine sitting at home
+02:51:32 <gmaxwell> Part of what inspired me to go beat on poor thomasv was that he made a merchant/daemon version of electrum and people started rapidly picking it up.
+02:52:14 <gmaxwell> Someone was telling at someone else in #bitcoin earlier that if you want to accept bitcoin on your website you're a fool not to use an API (meaning one of the centeralized services).
+02:52:26 <Scrat> :)
+02:52:30 <gmaxwell> But sure, I agree, good infrastructure is good even if regular users don't use it... but does bitcoin use its point?
+02:52:39 <gmaxwell> Yea, it was Scrat doing that! :P
+02:52:46 <gmaxwell> s/use/lose/
+02:53:11 <etotheipi_> gmaxwell: part of Bitcoin is "choice"
+02:53:20 <gmaxwell> 'cause it's going to be a bloodbath when some overzealous regulator shuts down blockchain.info because they don't like its integrated laundering service or whatever.
+02:53:33 <etotheipi_> it doesn't preclude people using third-parties, it is about the fact that people have another option than using third parties
+02:53:38 <lianj> gmaxwell: if you dont want to care or handle and secure a bitcoin process just to accept bitcoins, youre a fool not to use an api
+02:53:38 <gmaxwell> etotheipi_: note I don't suggest forbidding things (Even if it were possible)....
+02:54:06 <etotheipi_> and using a single data point in time "right now people are flocking to webwallets" is not sufficient for claiming that the world will only use them forever
+02:54:07 <gmaxwell> lianj: our community is 'fools' that we haven't made a foolproof decenteralized solution easy.
+02:54:44 <etotheipi_> it certainly wouldn't hurt to have a client option that has virtually no download requirement and gives them everything they need
+02:54:52 <gmaxwell> lianj: everyone using a small set of API's is an impending receipy for disaster. I'm not aware of a _single_ bitcoin bank like service which is independantly audited and insured for their business, not to mention the large regulatory oversight risk.
+02:55:30 <gmaxwell> etotheipi_: well thats why electrum's option was interesting, and why it worred me that it was needlessly insecure. Fortunately thats been improved.
+02:55:36 <Scrat> but this is easy to solve (relatively). just a few callbacks on bitcoind. this isn't a protocol rework that does your head in
+02:55:39 <lianj> if person x runs his webshop, god forbid even in php, and WE want him to also accept bitcoin, he will prolly not setup anything even if it if so easy
+02:56:02 <gmaxwell> etotheipi_: they won't use them forever, they'll use them until the next massive adverse event... and the question is after that how many of them will use bitcoin at all? :P
+02:56:07 <Scrat> php sucks so much dick for async stuff it ain't even funny
+02:56:45 <lianj> gmaxwell: would a insurance make you feel better? for a third party wallet service?
+02:56:57 <gmaxwell> lianj: having easy to deploy infrastructure (and well communicated standards and best practices) also means that there can be more diversity in centeralized api options, which also would reduce the systemic risk.
+02:57:31 <etotheipi_> gmaxwell: I just feel it's being treated as a black-and-white problem... because grandma won't download an app to her phone means it's not worth optimizing that case... and this isn't optimizing a case, this is optimizing the baseline interaction with the network
+02:57:33 <gmaxwell> lianj: I think independant auditing is more important than insurance, but insurance can be helpful too... but it's something the I think we're too immature to really have now.
+02:57:33 <lianj> true
+02:58:12 <gmaxwell> etotheipi_: part of what sipa was pointing out though was that your optimization was not free at all. It would create a lot of computational and storage redundancy for full nodes.
+02:58:30 <gmaxwell> So if the case it helps is rare and not helped much, and the cost it imposes is common it may be a net loss.
+02:59:03 <etotheipi_> gmaxwell: we both understand cost-to-benefit... we just disagree about the costs and benefits and the source of that disagreement
+02:59:11 <gmaxwell> Esp since you can still build non-committed electrum like servers to answer queries... so the benefit you need to compare to is the benefit over that.
+02:59:41 <etotheipi_> gmaxwell: thanks... this is all great food for thought
+02:59:45 <gmaxwell> (and the non-committed case at least has the benefit that no one is forced into running one just to make queries cheap for people who choose not to)
+02:59:48 <gmaxwell> yea, mee too.
+03:00:02 <etotheipi_> I will get back to Armory development
+03:00:14 <etotheipi_> and I'm sure I'll have revelations about this as I'm falling asleep 3 nights from now
+03:00:20 <gmaxwell> :P
+03:00:21 <Scrat> whats the gist?
+03:00:24 <Scrat> are light clients evil?
+03:01:05 <etotheipi_> Scrat: it's just a debate about cost of improving lite clients vs the benefit (which gmaxwell says is not much, because people just use third-parties, anyway)
+03:01:22 <etotheipi_> (it's not quite that simple, but it's the gist)
+03:02:56 <gmaxwell> well, over which of an infinite number of ways of improving lite clients best justfiy their costs.
+03:03:14 <gmaxwell> E.g. the electrum way improves lite clients but it does so with less security than a committed address index on every full node does.
+03:03:44 <gmaxwell> But OTOH, the latter imposes costs on every full node (debatable how much) while the former is purely opt in.
+04:21:51 <paybitcoin> hello
+04:21:57 <paybitcoin> does anyone have any testnet coins?
+04:22:13 <paybitcoin> that they could send me, maybe?
+04:25:07 <etotheipi_> paybitcoin: sure
+04:25:11 <etotheipi_> send me a testnet addr
+04:25:14 <paybitcoin> oooh yay
+04:25:24 <paybitcoin> mwPdgnjfq1WGPmTJwSSEcyukp5ZJ2oucFX
+04:25:41 <paybitcoin> just about to try to figure out how to turn on CPU mining :/
+04:26:02 <etotheipi_> been there, done that :)
+04:31:58 <paybitcoin> just got it, thanks!!!
+04:37:14 <jgarzik> 0.8-~3-weeks: 15695 jgarzik   39  19 1847m 823m  22m S 103.0 10.6  37255:27 bitcoind
+04:37:20 <jgarzik> 0.7.1-something:  1069 jgarzik   39  19 1523m 582m 2672 S 13.7 10.2   5517:50 bitcoind
+04:37:55 <jgarzik> 0.8.~3-weeks: 4437 jgarzik   39  19 3245m 1.7g  15m S 98.8 43.7  37538:18 bitcoind
+04:38:10 <jgarzik> latter surprisingly large
+04:38:45 <jgarzik> both 0.8* have ~100 connections
+05:13:36 <MobPhone> gmaxwell did you get the file
+05:13:47 <MobPhone> my chain is still going lol
+06:22:59 <jine> paybitcoin: Need more testnet coins, just tell me. :)
+07:28:36 <gladoscc> OK, I get the No information available about transaction error... when I call listtransactions(50).
+07:32:14 <gladoscc> More concerning is that I deleted wallet.dat to start afresh and it did not automatically generate a new wallet.dat ???
+07:33:21 <stealth222> what version are you using?
+07:35:56 <gladoscc> 0.7.2
+07:36:01 <gladoscc> not 0.8
+07:36:12 <stealth222> what does the debug.log say?
+07:37:00 <gladoscc> noting useful, a truckload of ACCEPTED
+07:37:05 <stealth222> before that
+07:37:09 <stealth222> when you first start it up
+07:37:43 <stealth222> it shouldn't even get to the network if it can't find or recover a wallet.dat
+07:37:57 <gladoscc> oh, I just realized I was checking in root's home folder
+07:38:00 <gladoscc> I still have a wallet.dat
+07:38:13 <gladoscc> but the problem is listtransactions returns an error..
+07:38:19 <stealth222> what's the error?
+07:38:28 <gladoscc> No information available about transaction
+07:38:43 <stealth222> what was the exact command you entered?
+07:40:32 <gladoscc> listtransactions "myaccount" "50"
+07:45:12 <stealth222> are you sure you're using listtransactions and not listrawtransaction?
+07:46:26 <gladoscc> yes
+07:47:06 <stealth222> listtransactions doesn't return that error. listrawtransaction does
+07:47:45 <gladoscc> but I *am* calling listtransactions
+07:48:03 <stealth222> what happens if you call listtransactions with a txid as a parameter?
+07:48:17 <gladoscc> Wait
+07:48:21 <gladoscc> Does getrawtransaction return this error?
+07:48:24 <stealth222> yes
+07:49:03 <gladoscc> Ok, then it is getrawtransaction then. I'm calling those via PHP so I guessed it was listtransactions based on when the Fatal error occurred, and uncommenting that stopp dthe error.
+07:49:15 <gladoscc> so, I'm calling getrawtransaction on a txid returned by listtransactions.
+07:49:47 <gladoscc> the txid exists.
+07:50:34 <stealth222> put some tracers in the code and display the txid on which it is giving you the error
+07:51:50 <gladoscc> I don't think the actual transaction is the problem, I can query it fine on blockchain.info
+07:52:00 <gladoscc> corrupted blockchain?
+07:52:33 <gladoscc> I have already deleted the blockchain so it redownloads, but I somehow have the balance BEFORE the blockchain is fully downloaded
+07:55:36 <gladoscc> deleted wallet.dat properly, seems to work now
+17:07:31 <gavinandresen> Dev team: I'm trying again to get more QA testing happening, feedback appreciated: http://tinyurl.com/a5nukqy
+17:27:40 <jgarzik> http://www.wired.com/threatlevel/2013/01/coder-charged-for-gambling-software/
+17:33:58 <Luke-Jr> wow
+17:36:17 <gmaxwell> lemme guess: new york, right
+17:36:18 <gmaxwell> ?
+17:36:54 <kinlo> americans are so stupid, that's the first reaction that I get from reading such articles
+17:36:55 <Luke-Jr> right ;)
+17:39:19 <Luke-Jr> "Stuart has tried to obtain a copy of the affidavit used to get the search warrant, but it's currently sealed." <-- wtf?
+17:39:20 <helo> oklahoma has similar laws
+17:39:38 <helo> but there aren't many programmers there
+17:39:44 <gavinandresen> wow, I think I'll have to put a google alert on"Robert Stuart" and keep track of what happens....
+17:40:17 <TD> who is this?
+17:40:40 <TD> http://www.dayonepatch.com/index.php?/topic/73898-write-gambling-software-go-to-prison/
+17:40:41 <TD> ?
+17:40:53 <Luke-Jr> [17:10:57] <jgarzik> http://www.wired.com/threatlevel/2013/01/coder-charged-for-gambling-software/
+17:41:20 <Luke-Jr> kinlo: there are stupider things going on elsewhere in the world too <.<
+17:41:49 <gmaxwell> Luke-Jr: go look at the ACLU appelbaum filings (the few that aren't themselves sealed)— NY district courts have a problem with overly sealing stuff and even failing to docket the sealed documents. I expect they're eventually going to get beaten down by the US supreme court, but it'll probably be years before that happens.
+17:41:49 <kinlo> true, it's not to particularly pinpoint the americans :)
+17:41:59 <kinlo> but still, I get that feeling :p
+17:42:26 <TD> "He says the New York district attorney’s office tried to strong-arm him into a plea agreement that would have had him hacking into the systems of his software clients in order to obtain the usernames and passwords of gamblers "
+17:42:42 <TD> wtf
+17:42:50 <TD> the US is going downhill
+17:42:59 <Luke-Jr> TD: you just realized this? :P
+17:43:07 <TD> not at all. just bears repeating.
+17:43:09 <TD> each step along the way
+17:43:35 <gmaxwell> kinlo: I don't agree. For all the dumb things we have in america, we also get a lot of things deeply right. For example we actually regard freedom of speech as an actual right. This is distinct from many developed nations (e.g. the UK) and has profound policy and practice impacts.
+17:43:47 <andytoshi> TD: watch what happens when the US federal government's currency has real competition
+17:43:52 <andytoshi> i bet they get their act together real quick
+17:44:00 <andytoshi> (though new york is maybe a lost cause)
+17:44:11 <TD> hardly
+17:44:19 <andytoshi> there's no bitcoinistan to invade
+17:44:23 <TD> the USG wipes its ass with the constitution. what was ITAR and EAR about if not direct censorship of cryptographers
+17:44:38 <TD> when the courts struck down ITAR as unconstitutional, it was simply re-passed again under a new name
+17:44:43 <MC-Eeepc> greg is right
+17:44:46 <gmaxwell> TD: ITAR was quite comfortably dismantled by the courts for that reason.
+17:44:54 <rozani> greg is a freak
+17:45:15 <kinlo> gmaxwell: I'm not going to discuss things in depth here, but I feel there are plenty of examples where your freedom of speech really is not honored
+17:45:21 <TD> i don't think a process whereby the legislature routinely passes blatantly un-constitutional laws and then dares people to take them on is "deeply right". they know full well only 1% of supreme court cases get actually heard
+17:45:22 <MC-Eeepc> here the local university to me just formally issued a warning over posting drunken shenanigans on facebook, lest it affect your career or even get you arrested
+17:45:26 <gmaxwell> TD: and meanwhile but AU and NZ copied the ITAR restrictions word for word without copying the caselaw, and don't have the underling basis in right to overturn them on their own.
+17:45:33 <andytoshi> MC-Eeepc: greg is very right ... you should see the anti-speech travesties we have in canada
+17:45:53 <andytoshi> we have actual federal bodies called "human rights tribunals", which run their own kangaroo courts
+17:46:04 <andytoshi> to prosecute people who say bad things about islam
+17:46:23 <andytoshi> they have their own laws, appoint their own people, attack whoever they want
+17:46:34 <TD> sounds a lot like financial regulators :)
+17:46:43 <gmaxwell> TD: a lot of things (including ITAR) get fixed by district courts. And the supreme court not taking a case just as well upholds a lower court ruling. Everything above a trial court makes binding precedent. (thoug the scope of the binding increases as you go up)
+17:47:01 <andytoshi> TD: yes, my point :) the problems in the US seem to me to be caused (nearly) exclusively by cheap money
+17:47:03 <TD> well, i hope this case gets struck down by the courts
+17:47:15 <rozani> go hit up craigslist, greg, and you might find someone who will at least pretend to be human for you
+17:47:40 <gmaxwell> I'm certantly not arguing that it's all well and good, it's just important to also reconize that there are balances and many places are worse.
+17:47:44 <TD> sure
+17:47:48 <gavinandresen> TD: unfortunately, if it looks like he'll win they will most likely drop the case so there is no firm precedent
+17:48:11 <MC-Eeepc> charged with promoting gambling in New York because authorities say his software was used by others for illegal betting in that state.
+17:48:12 <TD> ah yes. that seems to be distressingly routine. i was pointed to the case "saleh vs the us treasury" the other day. it ended the same way.
+17:48:18 <MC-Eeepc> oh boy oh boy
+17:48:22 <MC-Eeepc> thats very interesting
+17:48:25 <gavinandresen> ... just the chilling effect of maybe the next guy having to hire lawyers and spend lots of money to defend himself
+17:48:25 <MC-Eeepc> very interesting indeed
+17:48:58 <TD> sometimes i wonder if the AML laws are building what is functionally equivalent to censorship of speech, just operating on a different level. if you look at how the AML infrastructure works it can be compared quite closely to the chinese firewalls. there are keyword stoplists applied to wire transfers, etc.
+17:49:12 <gmaxwell> MC-Eeepc: his life is made less fun there by the fact that his income there was fairly remarkable for just a software developer. No doubt the prosecutors believe him to be a business partner who was 'only a developer' only on paper.
+17:49:25 <TD> a bit like that scene from the matrix, "what use is free speech, if you cannot ….. organize"
+17:49:47 <MC-Eeepc> TD thats why were here bro lol
+17:50:05 <gmaxwell> TD: yes. money really is speech too. I'm made sad about people bitching about citizen's united, not because it wasn't a crappy case but because they're making crappy arguments against it.
+17:50:26 <MC-Eeepc> also pertintent since money has been ruled to indeed be speech in the US
+17:50:27 <andytoshi> TD: we've won the encryption fight, thanks to the clinton adminstration. what we need to do now is popularize it
+17:50:45 <TD> yeah. i've debated citizens united with a guy i work with a few times. same thing. the outcome seems so suboptimal but the arguments against it are poor, so the solution must lie elsewhere (delegated voting, or whatever)
+17:51:21 <MC-Eeepc> what are the bad arguments?
+17:51:26 <gmaxwell> TD: I try to get people to read the ruling and the dissent, its quite thouhtful.
+17:51:27 <gavinandresen> I wonder if the left would like citizens united more if it was a group spending money on a Bush-bashing movie (instead of a Clinton-bashing movie)
+17:51:30 <TD> the NY DA really sounds out of control in this article. quite amazing.
+17:52:12 <gmaxwell> TD: yes, NY DA being out of control (and especially agressive wrt gambling) is well know, this is what made me surprised about the location of some bitcoin site owners…
+17:52:33 <gmaxwell> (specific bitcoin site owners, I'm not saying bitcoin in general of course)
+17:52:40 <gavinandresen> NY is the financial capital of the US....  for better or worse.
+17:52:42 <TD> indeed
+17:52:45 <TD> i was thinking the same thing
+17:52:56 <TD> fireduck is in the UK, i think, but not the owners
+17:53:15 <gmaxwell> (NY has a very long and complicated history with gambling)
+17:53:59 <gmaxwell> MC-Eeepc: the bad arguments are the strawmen ones where people make fun of the imposition that money is speech and that corporations are people as though they are insane and obviously false positions.
+17:54:32 <TD> MC-Eeepc: the basic issue is the one we just stated …… if you can "speak" but the finance you need to actually make that speech heard is illegal, then do you really have freedom of speech?
+17:54:41 <TD> MC-Eeepc: if a tree falls in the forest and nobody hears it, etc
+17:54:57 <gavinandresen> I think we'll see a shift in attitude in the US towards gambling over the next 10-20 years.  Mostly because I know lots of old people who love to go to casinos, and as they get older I bet they'll want casinos closer to home.
+17:55:02 <gavinandresen> ... or in their homes....
+17:55:07 <gmaxwell> MC-Eeepc: but they aren't false positions— there is a need for balancing, but if you take the position that money is never speech and corporations never have the rights of people, then you deny people the ability to organize and effectively communicate. "You have free speech, but we're going to make sure you're alone and broke so your speech is powerless"
+17:55:41 <MC-Eeepc> yeah ok
+17:55:45 <TD> MC-Eeepc: so the bad argument was something like, "lots of money in politics is distorting our democracy"  (this may or may not be the case, but let's assume it's true) …. "therefore we must regulate the use of money for political speech"
+17:55:57 <TD> MC-Eeepc: there's a genuine problem there, but the solution being proposed is not the correct one.
+17:56:04 <MC-Eeepc> but the reality is that the legislature is shot through with corporate money and works about as ell as youd expect
+17:56:24 <TD> in that sense, I guess I agree with gmaxwell that the USA came to the right conclusions in that case. the judicial system is one area where (outside of patent litigation), I still have some confidence
+17:56:28 <gavinandresen> TD: <gavin puts on an occupy tinfoil hat> Exactly! the solution is to get rid of money!
+17:56:31 <TD> haha
+17:56:36 <TD> like in star trek
+17:56:42 <MC-Eeepc> if money is speech and the answer to speech is more speech from elsewhere......
+17:56:44 <gmaxwell> But at the same time you shouldn't let the richest players saturate the media using all their money so that only they have a voice... so it makes sense to have some kind of balancing act.  So that much is good, but you can't define a good balance if you're busy calling people evil for saying that free speech need free(dom) for money too.
+17:56:46 <TD> "how was the Enterprise funded? oh, we don't have money here in the future. we just decided to do it"
+17:57:18 <gmaxwell> TD: well, not totally crazy. Lots of software systems that have no marginal cost get created by people or companies "deciding to do it".
+17:57:19 <TD> MC-Eeepc: the issue then may be that the legislative branch needs serious reform. google [liquid democracy] for some ideas.
+17:57:20 <MC-Eeepc> gmaxwell the internet is that balance
+17:57:30 <MC-Eeepc> or it would be if they would just leave it the fuck alone
+17:57:47 <TD> an open source warp drive? i could get behind that :)
+17:58:05 <TD> still, judicial power seems to have its limits. witness the judges statement in the recent drone secrecy case
+17:58:11 <gmaxwell> MC-Eeepc: it's part of it, but a lot of the internet is for profit too. Should I be able to pay all the major sites to suppress your views that disagree with mine?
+17:58:16 <gavinandresen> the internet didn't take off until farsighted people who thought they could get filthy rich jumped in and started building companies
+17:58:23 <gavinandresen> turns out they were right, and they are filthy rich....
+17:59:11 <MC-Eeepc> i stil think you guys should get up on a constitutional amendment about campaign funding
+17:59:55 <gmaxwell> MC-Eeepc: it'll happen eventually, and then in 30 years get undone.. then in 30 more years get fixed again.. etc.
+18:00:08 <MC-Eeepc> i mean, after i saw chris dodd get on the telly and openly threaten obama about his "donations" after the sopa thing
+18:00:26 <andytoshi> MC-Eeepc: if there were any serious candidates, maybe you'd be right
+18:00:40 <TD> MC-Eeepc: the reason people spend money on campaigns isn't because congress can literally be bought. it's because the choices offered to voters are so often minimally distinguishable that it all boils down to a knifeedge decision driven as much by personalities as anything else.
+18:00:43 <andytoshi> in 2012 there were some serious media problems, that -weren't- caused by campaign funding
+18:00:52 <MC-Eeepc> what the hell have you got to do to get an amendment done anyway
+18:00:55 <TD> MC-Eeepc: the real solution to solving campaign funding may be to change how voting is done, so representatives are less important.
+18:00:57 <MC-Eeepc> seems herculean
+18:01:00 <TD> but i don't anticipate that happening anytime soon
+18:01:08 <TD> MC-Eeepc: 75%, i thought?
+18:01:31 <TD> by the way, in switzerland there is a ton of political advertising
+18:01:37 <gmaxwell> Well, some places use alternative voting systems which disenfranchize minority candidates less.
+18:01:47 <gmaxwell> (e.g. the aussies with the ranked ballots)
+18:01:50 <TD> literally all the time. but you don't see people here complaining about it because the political advertising and campaign money is being spent to argue issues, not people
+18:02:13 <MC-Eeepc> swizerland is the pimp daddy of the world
+18:02:34 <gmaxwell> TD: one of the things critical to citizens united is that you can't really seperate funding for issues vs people.
+18:02:45 <TD> they do here because there are so many referendums
+18:02:56 <MC-Eeepc> that article is crazy
+18:03:05 <MC-Eeepc> what is it with your public prosecutors
+18:03:10 <TD> i can name several referendums that happened in the past 6 years but couldn't name my local politicians for the life of me
+18:03:14 <MC-Eeepc> carrer building or what
+18:03:14 <gmaxwell> TD: ah, switzerland is big on referendums?
+18:03:15 <TD> (not that i can vote anyway :))
+18:03:17 <TD> very
+18:03:19 <TD> it's famous for it
+18:03:40 <gmaxwell> Some US states use them, but at most I think they're only about equal in attention to the politicians.
+18:03:53 <MC-Eeepc> i think a petition of 100,000 guarantees a referendum on anything
+18:03:55 <TD> switzerland is structured a little bit like the USA is (theoretically). there's a somewhat weak federal government and most power lies with the cantons, which are like mini states
+18:04:01 <TD> except more the size of counties than states
+18:04:25 <MC-Eeepc> they have the canton system
+18:04:33 <MC-Eeepc> its like 13 federated states
+18:04:54 <MC-Eeepc> a lot of them even geopraphically seperated by mountain ranges etc
+18:04:58 <MC-Eeepc> some say that why its so stable
+18:04:59 <TD> switzerland is a really inspiring country in many ways. i wish i could take part more.
+18:05:04 <MC-Eeepc> compartmentalised
+18:05:47 <gmaxwell> (as an american I'm pretty ignorant about a lot of things outside of the US, I've been to switzerland but didn't know anything about its system of government)
+18:05:54 <TD> gavinandresen: i wouldn't rely on older people for gambling law reform, given that the big problems seem to be around internet gambling
+18:06:08 <MC-Eeepc> ha loud american tourist :)
+18:06:17 <TD> gmaxwell: switzerland comes up a lot in US gun control debates because it marries very high levels of gun ownership with very low levels of homicide and mass shootings
+18:06:19 <gmaxwell> MC-Eeepc: I pretend to be canadian when travling abroad!
+18:06:22 <TD> amongst other things
+18:06:28 <MC-Eeepc> heh
+18:06:35 <TD> hah. i've done that too. in slovakia. it turned out they didn't like the brits much.
+18:06:54 <TD> my canadian accent sucks, but they couldn't really tell the difference :)
+18:07:03 <phantomcircuit> gmaxwell, coward
+18:07:13 <MC-Eeepc> yeah its the law for each houshold to have a service rifle isnt it?
+18:07:33 <TD> something like that
+18:07:50 <MC-Eeepc> such a beautiful, free country
+18:08:01 <MC-Eeepc> also tax haven of the world
+18:08:09 <TD> however there are restrictions on ammo
+18:08:19 <TD> it's not quite as simple as "everyone can have whatever guns they want" either, far from it
+18:08:47 <TD> the wikipedia article on it is useful. the laws changed recently as part of entering the schengen zone
+18:08:52 <MC-Eeepc> no one service rifle per household, gun safe all that etc
+18:10:14 <TD> one of the referendums i remember was about tightening gun controls (rejected). the adverts had a scary cartoon of a moustachioed gun-toting "badass guy" holding a gun with the line, "Weapon monopoly for criminals? Say NO" which is pretty typical for political advertising here
+18:10:22 <TD> there are adverts for individual candidates too of course.
+18:10:31 <TD> but the issue ads are way more memorable
+18:11:56 <aethero> https://bitcointalk.org/index.php?topic=134386.0
+18:12:07 <aethero> Hack it. Get coins. ZIGGAP.com is mine by the way.
+18:13:15 <phantomcircuit> aethero, 80.5 BTC isn't enough to seriously interest... anybody
+18:13:30 <aethero> You dont think so?
+18:13:37 <gmaxwell> aethero: I didn't even bother to load the webpage.
+18:13:57 <aethero> $1000 bucks?
+18:14:10 <gmaxwell> It will probably interest some people however, so I don't fully agree with phantomcircuit.
+18:14:14 <MC-Eeepc> nice to see political ads are peurile the world over
+18:14:53 <MC-Eeepc> we recently had a referendum on AV system, and the conservatives did ads that said "she needs a new hosptial not AV" with a surgeon holding a newborn baby
+18:15:02 <MC-Eeepc> AKA vote no to AV or the baby gets it!
+18:16:03 <MC-Eeepc> phantomcircuit doesnt get out of bed for less than 10 gees these days ;)
+18:27:47 <TD> MC-Eeepc: that was the UK, right
+18:27:56 <TD> MC-Eeepc: i think a lot of people took the piss out of that ad
+18:28:19 <MC-Eeepc> http://www.newstatesman.com/blogs/steven-baxter/2011/02/voting-system-baby-gets
+18:28:26 <MC-Eeepc> yep good old tories
+18:29:09 <MC-Eeepc> currently rather successfully shifting the blame for the shitty economy onto the disabled and other undesirables
+18:29:16 <phantomcircuit> MC-Eeepc, $1000 isn't a large enough prize for maybe finding something
+18:29:46 <phantomcircuit> i would calculate the expected hourly wage for that to be like maybe $5/hr
+18:33:16 <gmaxwell> phantomcircuit: I think its better than not doing something like that though.
+18:33:46 <phantomcircuit> sure
+18:33:51 <phantomcircuit> better than nothing i suppose
+18:39:44 <drdoolittle> I have a paypal tool which can be fully customized with good programming...pm if interested..
+18:39:55 <drdoolittle> ;;voiceme
+18:43:37 <Luke-Jr> …
+18:46:14 <TD> gavinandresen: i was thinking we should make outputs of zero value with [OP_FALSE] standard, and teach the client to automatically remove them from the utxo set.
+18:46:23 <TD> gavinandresen: in case one day we want to fund mining through assurance contracts
+18:46:29 <TD> it seems like a relatively simple and uncontroversial change
+18:48:45 <TD> also (more controversially) [<data> OP_FALSE]
+18:48:53 <TD> so it goes into the block chain but not the utxo set
+18:49:05 <gmaxwell> I don't see why they'd need to be made standard.
+18:49:23 <gavinandresen> getting them relayed/mined would be the point
+18:49:38 <TD> because you want them to be available to all miners
+18:49:53 <gmaxwell> There is no application for them today, however.
+18:50:10 <gavinandresen> If we build it, the applications will come....
+18:50:18 <gmaxwell> Exactly. As it stands making them available would just enable using the p2p network for IM.
+18:50:21 <gmaxwell> :P
+18:50:32 <TD> well, focus just on the [OP_FALSE] case then
+18:50:40 <TD> that doesn't seem to have any cost or possible side effects
+18:50:55 <gmaxwell> Why OP_FALSE and not OP_RETURN?
+18:51:03 <jgarzik> I hate OP_IF </offtopic>
+18:51:04 <TD> OP_RETURN works, yes
+18:51:13 <gavinandresen> bleuch, OP_RETURN is disabled
+18:51:30 <gavinandresen> I think OP_FALSE is much clearer semantics:  "this is never true"
+18:51:31 <TD> but i think if the outputs are immediately considered as spent, then their cost is much lower. so it gives people a way to embed hashes more cheaply than abusing other types of output
+18:52:00 <gmaxwell> But sure, I generally agree with the UTXO pruning of unspendable outputs... though I think care should be taken to figure out how this would interact with normative UTXO talk.
+18:52:07 <gavinandresen> I agree with TD.
+18:53:07 <gmaxwell> If you want to talk controversial, I think I also think we should autoprune zero value outputs.
+18:53:12 <gavinandresen> I think making <data> OP_FALSE standard if <data> is 32 bytes or less is the right thing to do.
+18:53:29 <gmaxwell> TD: enbedded data can be handled much more cheaply on the input side though.
+18:54:01 <gmaxwell> But both cases have the unfortunate problem of still needing the data to verify the block in the first place. (though at least size limits can mean it was pre-hash compressed if large)
+18:54:36 <TD> input data is only cheaper because it doesn't sit in the UTXO set. if an output never enters that set, they are equivalent
+18:54:49 <TD> gmaxwell: that's a forking change though because they are spendable today.
+18:54:59 <TD> and they may have uses, also. but we went round that before.
+18:55:05 <Luke-Jr> if the outputs are automatically spent, it's a softfork
+18:55:42 <gavinandresen> sure, but soft forks are a lot harder to roll out than changes to IsStandard
+18:56:07 <gmaxwell> gavinandresen: But IsStandard changes do not need deployment in advance of usage, whereas softforks do.
+18:56:19 <gavinandresen> gmaxwell: I thought that is what I just said :)
+18:56:28 <gmaxwell> Ah. :P
+18:56:57 <gmaxwell> I can have a pool accepting OP_FALSEs in 10 minutes, and people using them in 15...  "addnode this IP."
+18:57:28 <TD> the point is not to whitelist certain pools. it's to incentivize all miners. and the most effective way to do that is to allow relaying. that means upgrading all nodes, which takes time
+18:57:39 <TD> and will take longer and longer times as the project goes on
+18:57:44 <gmaxwell> forrestv: since you're the resident crap output maker, :P do you have an opinions on what form an unspendable data packing output should take?
+18:58:47 <gmaxwell> TD: It's only a matter of time before we get some massive parasitic bitcoin p2p network child porn trading tool or whatever, I'd rather break fewer things by not enabling a lot of new message types without knowing how we'd flood control them in advance.
+18:59:25 <gmaxwell> (break fewer things when we're forced to turn off relaying of message types where we can't control the flood)
+19:01:34 <gavinandresen> transaction fees are our flood control mechanism.  If they're broken, then that is what we should fix.
+19:01:49 <TD> storing files in the block chain will never make economic sense. so the only possibility is trolling. nodes run in jurisdictions where the police are easily trolled can enable pruning and the "bad data" just gets automatically deleted
+19:01:49 <jgarzik> ...thus my proposed in pullreq + forum ;)
+19:01:56 <jgarzik> *proposal
+19:01:59 <jgarzik> increasing dust fees
+19:02:18 <jgarzik> TD: not true
+19:02:28 <gmaxwell> TD: who said anything about the blockchain? Thats incidental. Right now someone could abuse the relay network for anonymous messaging.
+19:02:33 <jgarzik> TD: other possibilities exist, namely, it is technically possible and already exists
+19:02:43 <TD> anonymous messaging is pretty much the point of the p2p network :)
+19:02:49 <jgarzik> TD: bootstrapping cost is low, if you have an existing network
+19:02:56 <jgarzik> which we do
+19:03:05 <gmaxwell> No, the point of the p2p network is enabling the bitcoin currency to work.
+19:03:48 <phantomcircuit> gmaxwell, to be fair robust messaging is a prerequisite to that
+19:04:03 <phantomcircuit> although i would hardly call the current network anonymous
+19:04:11 <gmaxwell> someone using it as an IM or file trading network is at odds with that purpose, and if someone starts doing it at large scale we're going to have to filter out more of the relaying.
+19:04:43 <phantomcircuit> that would be a comically inefficient thing to do even today
+19:05:05 <gavinandresen> gmaxwell: I actually disagree-- I think leveraging the bitcoin p2p network as a messaging network could make it explode even faster.
+19:05:10 <gmaxwell> Inefficient for the bitcoin users who eat the externalized costs, not so much for the guy sending the messsages.
+19:05:14 <gavinandresen> gmaxwell: that doesn't mean that the messages get stored in the blockchain....
+19:05:46 <jgarzik> still burdens the network, making bitcoin-the-currency more difficult to use
+19:06:06 <gmaxwell> gavinandresen: if the messaging and the other stuff is seperable at least it can avoid burdening bitcoin the currency. But using transactions for that doesn't achieve that.
+19:06:15 <gavinandresen> well, maybe we can design it so it is opt-in, or opt-in-if-you-have-the-bandwidth
+19:06:54 <gmaxwell> gavinandresen: I do agree there. But ... this is such an enormous project. If you note: nothing like that exists at all, except .. Uh jgarzik whats that thing called?. And not for lack of demand.
+19:07:19 <gmaxwell> (that python/qt bitcoin inspired flooding based anonymous IM system)
+19:07:31 <TD> bitmessage
+19:07:34 <gmaxwell> Thanks.
+19:07:48 <gavinandresen> gmaxwell: I plan on getting back to https://gist.github.com/4073937   someday (but payment protocol first)
+19:07:48 <TD> i really doubt anyone is going to build an IM network where al you can do is floodfill 32 byte messages
+19:08:11 <gmaxwell> TD: you just send lots and lots of them, each 'spending' the unconfirmed output of the last.
+19:08:52 <TD> i didn't say it's impossible, just unlikely
+19:09:47 <gmaxwell> I think it's P=1, in fact. As I've run into people on IRC trying to do it and bouncing off the reference client's refusal to make zero value outputs with sendmany.
+19:10:27 <gmaxwell> Fortunately, I guess, so far the people trying were not sufficiently competent and motivated to actually compile their own copy of the software.
+19:10:59 <jgarzik> TD: SatoshiDICE already uses bitcoin blockchain for IM :(
+19:11:13 <TD> anyway, fine, let's restrict my proposal to just [OP_FALSE]
+19:11:21 <jgarzik> TD: and their behavior for losing bets is definitely a flood-fill
+19:11:54 <gavinandresen> TD: any reason to say OP_FALSE  ...and... zero-valued output?  If people want to burn bitcoins....
+19:11:55 <gmaxwell> And pays for the privileged! ... and yes, I agree with gavin that actually having some kind of IM might be productive simply because it would keep some of that out of the blockchain.
+19:12:14 <TD> gavinandresen: i don't think we want to encourage coin-burning?
+19:12:38 <gmaxwell> The non-standard rules have sometimes saved people from very expensive mistakes.
+19:12:39 <gavinandresen> TD: we shouldn't encourage it, but should we make the code a little more complex to try to discourage it?
+19:13:01 <gavinandresen> gmaxwell: good point on expensive mistakes....
+19:13:34 <gavinandresen> I suppose an extra check in the IsStandard() code is trivial enough to be worth it
+19:14:24 <gmaxwell> (when it works it doesn't leave evidence but we have an example where it failed: the big MTGOX coin burning that only worked because of their programatic interface to trigger eligius to mine any txid they wanted.)
+19:15:19 <jgarzik> at the same time: (1) increase fees on dust, (2) provide non-blockchain anonymous IM
+19:15:29 <jgarzik> carrot + stick
+19:15:55 * jgarzik was surprised at the lack of negative reaction on the forum and mailing list, to the fee increase proposal
+19:16:04 <gavinandresen> jgarzik: you didn'
+19:16:13 <gavinandresen> jgarzik: you didn't ask the SD folks directly, did you?
+19:16:17 <gmaxwell> maybe we should put out a call for people to work on non-blockchain anonymous IM.  We may gain some more developers who are interested specifically in that and who have expirence in relevant techniques.
+19:16:18 <jgarzik> gavinandresen: no
+19:16:54 <gavinandresen> gmaxwell: tying the messages to transactions, so fees control spam problems, is really important IMHO
+19:17:18 <jgarzik> gavinandresen: evorhees posted on reddit, quote, "it's not like "dust" or spam transactions are even occurring at all."
+19:17:27 <jgarzik> gavinandresen: if SD cannot even admit they are creating dust, what is the point?
+19:17:35 <gmaxwell> gavinandresen: mining POW can also be employed... and would help bootstrap people who don't yet have bitcoin into that ecosystem.
+19:18:10 <gavinandresen> gmaxwell: but mining POW and fees are equivalent on a meta-level.  And it seems to me using fees is simpler.
+19:18:30 <gavinandresen> (and has the advantage of helping secure the network)
+19:18:55 <kjj> new message type, client only relays signed messages when the signing address has paid fees in the last N blocks?
+19:19:08 <gavinandresen> anyway, the messaging+transactions conversation isn't something I think we should think hard about right now
+19:19:12 <gmaxwell> gavinandresen: Both do. There is a small degree of non-equivilance in that to increase IM volume if fees are your only issue you must increase transaction volume— potentially transactions purely for the purpose of paying for IMs.
+19:19:33 <gavinandresen> I would like to think hard about getting a 0.8 release out sometime this year....
+19:20:16 <gmaxwell> gavinandresen: I saw your testing message post. Thats critical. Sipa just mostly completed one of my 0.8 must-happen items (the self checking).
+19:20:43 <gavinandresen> Item next at the top of my TODO list: get code signing certificates for the OSX and Windows binaries.  I'm working on that now.
+19:20:59 <gmaxwell> We probably need to talk some about 0.8 scoping. There are a number of inflight changes that I'm suspecting should be skipped for 0.8 but I don't want to discourage new contributors with long merge windows.
+19:21:07 <gavinandresen> Quick sanity check:  nobody has objections to the certificates being officially owned by Bitcoin Foundation, Inc. ?
+19:21:20 <gmaxwell> sounds fine to me.
+19:21:22 <TD> it's an Inc?
+19:21:29 <gmaxwell> Better check with atlas (lol).
+19:21:43 <gavinandresen> yes, Foundation's official name is an Inc.
+19:21:56 <kjj> yeah, the troll brigade will whine.  but who else is in a position to do it?
+19:22:05 <TD> i thought that was reserved for companies, rather than registered charities.
+19:22:24 <gavinandresen> Alternative is a certificate that belongs to Gavin Andresen (or Jeff Garzik or ... somebody...)
+19:22:28 <kjj> Inc. is for any incorporated (chartered and registered) entity
+19:22:33 <TD> ok
+19:22:37 <TD> sounds good to me
+19:22:54 <TD> so you got the DUNS number?
+19:22:57 <gavinandresen> yes, you are an Inc. and then you register for non-profit status (Foundation will be a 501(c)6 )
+19:23:09 <gavinandresen> and yes, DUNS number arrived yesterday
+19:23:26 <jgarzik> gavinandresen: ACK on B.F. holding certs
+19:23:29 <jgarzik> hah
+19:23:30 <gmaxwell> In particular, there are major wallet code changes and the bloom filtering pulls. I'm concerned that they're a distraction for 0.8, at the same time 0.8 needs mostly time and testing, and rewarding people who submit code with a short pipeline should also be a priority.
+19:23:38 * jgarzik just got his DUNS number for Dunvegan Space Systems
+19:24:44 <TD> i'd like to see bloom filtering in 0.8 - it's low risk and we can do some more testing on it real soon. but in the worst case, if it ships in a broken state then sans exploits, it's as if it hadn't shipped at all
+19:24:55 <TD> as all it does is add new commands to the protocol
+19:24:58 <D34TH> jgarzik, bitcoins in space?
+19:26:07 <gavinandresen> Anybody have bandwidth to write a fuzz-tester for the bloom filtering code?
+19:26:11 <MC-Eeepc> whats a bloom filter
+19:26:26 <gavinandresen> judy bloom, famous teenager author....
+19:26:30 <gmaxwell> TD: yea, 'sans exploits' being key.
+19:26:39 <gavinandresen> ... also invented bloom filters.  (little known fact)
+19:26:43 <gavinandresen> (that isn't actually true)
+19:26:49 <TD> it uses the same deserialization logic as all the other commands
+19:27:19 <gmaxwell> TD: I'm not arguing that its atypically risky.
+19:27:25 <gavinandresen> I'd like to see a fuzzer throw all sorts of almost-correct filters at it for 24 hours or so and see the code not crash.
+19:27:46 <D34TH> gavinandresen, how much bandwidth we talking
+19:27:50 <TD> a filter is just a few fields, one of which is a bitfield
+19:27:52 <D34TH> i have quite a bit
+19:27:53 <TD> there isn't much to fuzz
+19:28:09 <gavinandresen> D34TH: I mean programming-time bandwidth, not network bandwidth
+19:28:18 <D34TH> sadface
+19:28:24 <gmaxwell> I think a fuzzer is a requirement, regardless. In general we should probably adopt a postion that full coverage and fuzzing is required for any new network exposed feature.
+19:28:42 <gavinandresen> I think I still have the fuzzing branch I used to test the BIP16 code....
+19:28:48 <kjj> isn't every possible bitfield a valid request though?
+19:29:33 <gmaxwell> kjj: obviously we don't expect it to fail, it would be very surprising that it exists. You perform fuzz testing in order to catch the unexpected.
+19:31:41 <gavinandresen> gmaxwell: RE: wallet changes:  I think the policy should be "we're testing constrained; get a good test plan written, then round up testers and get it tested and it'll get pulled."
+19:32:30 <kjj> sounds very reasonable
+19:33:19 <gavinandresen> and if a little bit of funding would help motivate people to help write a test plan or test, we should think about using some of our Foundation grant to chip in for that.
+19:33:21 <gmaxwell> Okay, thats consistent with what I'd already suggested to stealth222 (next work on adding tests).
+19:34:27 <gmaxwell> I've been somewhat surprised at how little interest people seem to have in simply trying out new things (testing is more than just trying out— but if you're not willing to even try, you're not going to test either).  I don't actually understand whats creating this situation.
+19:35:17 <kjj> I wouldn't read anything into low attendance/participation for at least another month
+19:35:24 <gmaxwell> (I mean, this is not consistent with the expirence I'm having in some non-bitcoin projects. Relative to the number of users I see more people interested in trying out prerelease stuff, e.g. for a lossy audio compressor)
+19:35:33 <jgarzik> on 0.8
+19:35:44 <jgarzik> I think getting the current code out to users is highest priority
+19:35:51 <jgarzik> higher priority than bloom filtering or wallet updates
+19:36:03 <jgarzik> 0.7 is really creaking
+19:36:12 <jgarzik> pushing users away from satoshicode
+19:36:48 <gmaxwell> We also have reported database corruption from windows users on 0.8 that we don't know the cause of.  But we also have reported database corruption with 0.7 that we don't know the cause of. :-/
+19:36:51 <jgarzik> I'm concerned that 0.8 takes forever as it becomes an "everything I want it to be" release
+19:37:21 <jgarzik> if bloom filter is ready, let's pull it today
+19:37:29 <jgarzik> but let's not block 0.8 for bloom filtering
+19:37:36 <gavinandresen> I agree with jgarzik
+19:37:37 <TD> matt has done a lot of testing and written quite thorough unit tests
+19:37:42 <TD> i'm going to do some testing also soon
+19:38:03 <gavinandresen> we should be tieing up loose ends to get to a rc1 asap
+19:38:21 <TD> well, could we at least do a fast 0.9? bloom filtering is getting really important for spv clients
+19:38:35 <jgarzik> TD: have it ready soon, and it will get pulled soon ;p
+19:38:42 <TD> i was hoping we could say "upgrade to 0.8, it's important for network performance"
+19:38:51 <gavinandresen> I think we can have bloom filtering in 0.8rc1....
+19:38:56 <gmaxwell> gavinandresen: we should pull sipa's checking pull sooner rather than later, as it'll help increase confidence that 0.8 is correct.
+19:39:00 <TD> AFAIK it is ready, as in the code works on both sides. i'll do some local testing soon
+19:39:33 <gmaxwell> I think we can have bloomfiltering too. It may need some additional tests, but I actually haven't looked at what it has right now. Matt has done a lot of excellent testing automation work.
+19:40:23 <gavinandresen> speaking of matt's excellent testing automation work... I think he should get some of the 70 BTC that was donated to the Bitcoin Testing Project.  Anybody object if I send him 20 ?
+19:40:24 <gmaxwell> The other gate on bloomfilter is really another implementation. :( But if no one is volunteering then perhaps we should look the other way and if it turns out to be flawed we can replace it.
+19:40:31 <jgarzik> gavinandresen: ACK
+19:40:33 <gmaxwell> gavinandresen: I strongly support that.
+19:41:04 <jgarzik> The important thing to get right with bloom filtering is the on-wire format.  Implementation bugs can be dealt with during -rc etc.
+19:41:06 <Diapolo> for that pull tester alone he should get it ^^
+19:41:11 <gavinandresen> cool, I'll send them before he has a chance to say he doesn't want them
+19:41:17 <jgarzik> hehe
+19:41:19 <gmaxwell> (I dunno if paying people for testing will help, but I can tell you paying some people and not others for testing will hurt! :P)
+19:41:28 <gmaxwell> (even if they insist they don't want them)
+19:41:29 <TD> gmaxwell: it's implemented in bitcoinj
+19:41:42 <jgarzik> TD: and picocoin/libccoin
+19:41:59 <gmaxwell> TD: yes, but I consider bitcoin + bitcoinj 1.5 implementations.
+19:42:03 <gmaxwell> but I didn't know about picocoin.
+19:42:06 <gmaxwell> Concern removed.
+19:42:17 <TD> jgarzik: cool. i thought picocoin didn't have a wallet yet
+19:43:02 <jgarzik> TD, gmaxwell: it's mostly on the libccoin side, as it is intended to be used internally as well as externally: picocoin has fork-based process separation between wallet and network, and I plan to pass a bloom filter between the two
+19:43:22 <jgarzik> note future tense "plan to".  the bloom filter is implemented w/ tests on libccoinc
+19:43:26 <jgarzik> picocoin, not so much
+19:44:21 <jgarzik> TD: picocoin has always had a wallet, from day one.  not a very useful one... but picocoin is a SPV wallet client.
+19:44:28 <TD> ok
+19:45:10 <jgarzik> the underlying bitcoin lib, libccoin, is much more expansive.  It supports picocoin as well as other apps (including the nascent block relay daemon "brd")
+19:45:29 <jgarzik> libccoin passes all the JSON tests shipped w/ bitcoin/bitcoin.git
+19:46:03 <jgarzik> picocoin is half-built, very much still under construction.  it can receive payments to a wallet, but not send (or even enumerate very well)
+19:47:00 <jgarzik> still, for bitcoind, bloom filtering not should be a blocker for 0.8.  it is on the "nice to have, if ready" list.  and it sounds like it is ready.
+19:49:39 <kjj> is the reported database corruption in 0.8 better, worse, or the same as in the old BDB versions?
+19:50:00 <kjj> as in, wallet corruption, or not?
+19:51:48 <Diapolo> worse than BDB seems impossible? ^^
+19:52:11 <gmaxwell> kjj: no, never wallet.
+19:52:32 <gmaxwell> As far as we know the BDB corruption issues seems to be related to unclean shutdowns, and doesn't seem to create (much) forking risk.
+19:52:49 <gmaxwell> With 0.8 we have less information.
+19:53:09 <kjj> is a 0.8 DB corruption more or less annoying to recover from than in BDB?  As in, is the usual remedy to delete the index and start over?
+19:53:50 <gmaxwell> the annoyance of the corruption isn't a consideration for me (though it's less), the concern is that it might come along with forking risk.
+19:54:15 <grau> Hi, Would you please clarify does 0.8 moves away from BDB or stores an index of BDB in LevelDB?
+19:54:31 <gmaxwell> an index of bdb??
+19:54:33 <kjj> as in, some nodes might get funny ideas about the top of the chain and think that the rest of the network is building on bogus hashes?
+19:54:40 <gmaxwell> In 0.8 BDB is only used for the wallet.
+19:55:03 <grau> exuse i never tried to parse the binary store
+19:55:15 <grau> its just a dump?
+19:55:22 <gmaxwell> kjj: that would be the less bad case. Worse is corruption that would permit building a bogus block.
+19:56:13 <gmaxwell> grau: the blocks themselves have never been stored with bdb. They're just seralized to disk just like they are on the wire, one after another.
+19:56:28 <kjj> gmaxwell: would the bogus chain be accepted by nodes other than the one with the funny corruption?
+19:56:52 <grau> ok, so it is a wire dump. Thanks I thought that weould also be indexed store
+19:56:56 <gmaxwell> kjj: if the cause is systemic e.g. a flaw in the software then potentially yes.
+19:57:04 <kjj> ahh
+19:57:26 <kjj> hmm.
+19:57:35 <gmaxwell> grau: BDB is used in <0.8 to index that data. 0.8 largely does not index that data (it indexes only the block locations).
+19:59:17 <gmaxwell> kjj: we've had and fixed bugs in git that could result in accepting an invalid chain, so it's not purely hypothetical.  Though it would seem to me that the evidence we have now merely suggests some leveldb durability or atomiticiy problems on windows, though its a bit dangerous to assume.
+19:59:32 <grau> ok, thats different. I use leveldb both to store and index, btw using diffrent access paths e.g. by address and by hash
+19:59:41 <grau> you might want to take a look
+19:59:43 <gmaxwell> We do not index transactions anymore in 0.8.
+19:59:59 <aethero> gmaxwell are you alive?
+20:00:06 <aethero> obviously :)
+20:00:09 <aethero> May I PM?
+20:00:12 <gmaxwell> And for storing its quite hard to be more efficient than what we do, especially since we no longer access block data except to initilize peers.
+20:00:49 <kjj> well, my thought was that if 0.8 is being held up by serious issues, we should merge some smaller stuff in as the next 0.7.x release while we continue work (testing) on the leveldb
+20:01:08 <kjj> but the situation sorta splits my decision criteria down the middle.
+20:01:21 <gmaxwell> aethero: it's a free country. But in the past I've had a habbit of ignoring PM's from people who make a point of bragging in public that they want to have a private conversation with me.
+20:01:45 <aethero> That wasn't bragging. It's considered polite to ask..
+20:01:45 <gmaxwell> kjj: the things in 0.8 are the most important things happening for the software by far. If we can't get them out in a timely fashion the rest is pointless.
+20:01:52 <grau> its efficient for store, but is it efficient to look up utxo?
+20:02:11 <gmaxwell> grau: we don't use the blockchain data to look up transactions.
+20:02:30 <kjj> gmaxwell: I'm inclined to agree, but if it needs more testing, it needs more testing, and another 0.7.x release won't necessarily have a huge impact on that
+20:02:44 <grau> gmaxwell : you assume utxo in memory?
+20:04:36 <gmaxwell> grau: no, it's seperate from the blockchain, in a special highly compacted form that includes only the data needed for validation.
+20:05:34 <grau> gmaxwell : can it be more compact than the output part of transactions?
+20:05:39 <gmaxwell> Yes.
+20:06:17 <kjj> gmaxell: can you think of anything we could do to provide ourselves with reasonable assurance that the new code won't allow bogus blocks to fall in?
+20:07:06 <grau> i will look into thanks, hate reading c++ if than rather c.
+20:07:44 <kjj> the most obvious way is also the high risk way: release, see what happens.  perhaps retagging it from pre-0.8 to 0.8rc1 will get it into enough hands to build confidence, while still limiting the potential damage
+20:09:16 <gmaxwell> kjj: releases don't actually increase confidence enormously for that partiuclar concern, because the type of bogosity could be so obscure that it wouldn't happen naturally.
+20:10:06 <helo> should the 0.8 previews be set to testnet only?
+20:10:11 <gmaxwell> The best work is the work that bluematt has already done, which in fact caught one of those issues, — the blocktester. Improving it further would be helpful.  Though it's only likely to catch blockchain state determinstic failures.
+20:10:19 <gmaxwell> helo: no one will test them.
+20:10:23 <gmaxwell> (if thats done)
+20:22:46 <kjj> gmaxwell: ok, does improving on that work require time, or effort, or both?
+20:23:17 <grau> gmaxwell: where can I find that blockester please?
+20:25:37 <jgarzik> grau: raw block data ("block" messages) are stored in on-wire format in sequential access data files
+20:25:59 <jgarzik> grau: BDB (< 0.8) or leveldb (>= 0.8) stored indices into this data
+20:26:15 <jgarzik> grau: 0.8 also optimizes storage of the UTXO set
+20:27:20 <gmaxwell> jgarzik: well 0.8 indexes a _lot_ less of that data. It really only indexes the block IDs. Then it seperately keeps the utxo data.
+20:28:02 <grau> jgarzik : thanks. gmaxwell explained. I have to test the branching of the chain. gmaxwell recommends blocktester of bluematt, would you please point me to it?
+20:29:07 <gmaxwell> grau: The tool is here https://github.com/TheBlueMatt/test-scripts but I don't know if thats the best location for it.
+20:29:15 <gmaxwell> So I was looking in my logs to see if there was a better url.
+20:29:20 <grau> i store by hash in leveldb and also store hash by address since want to support query by that. this is certainly slowe but i think a string use case
+20:29:56 <jgarzik> grau: ping bluematt... don't know offhand
+20:30:15 <jgarzik> grau: yes, optional indices can add useful queries
+20:30:35 <jgarzik> grau: sipa has mentioned an optional bitcoind index, storing all (Hash) -> (transaction)
+20:30:45 <jgarzik> well really (hash)->(transaction offset)
+20:31:02 <jgarzik> that would permit queries on spent transactions, which many have requested
+20:31:23 <grau> jgarzik: I store hash->block, hash->tx and out address->tx
+20:32:01 <grau> where address is both sent and received
+20:33:16 <grau> i mean address->tx hash
+20:33:46 <jgarzik> grau: BTW it is nice that you are on IRC
+20:34:13 <jgarzik> grau: several protocol changes have been first discussed here.  it is good to have alt-implementation developers listening.
+20:34:33 <grau> thanks, will listen :)
+20:35:58 <grau> bloom filter is not my interest the moment. but BIP32 is what I think needed by my "customer"
+20:37:19 <gmaxwell> If you will not implement bloom filters but you are implementing a full node, then that would be an argument against us adopting it. It would be helpful to know if you're opposed to it and why, or if it just isn't your current priority.
+20:38:13 <grau> do not read much about it. I just mean I do not see it important at the moment
+20:38:27 <gmaxwell> OK.
+20:40:12 <jgarzik> The general idea of bloom filters is making it easier to support thin clients (SPV clients).  Full nodes will transmit fewer bytes to clients, using less bandwidth, if a client installs a bloom filter.
+20:40:36 <jgarzik> And for thin clients on mobile phones, that means less bandwidth used on a potentially poor mobile connection :)
+20:41:37 <grau> Yes, I got the concept and like it.
+20:44:35 <jgarzik> Fraudulent certs in the wild again, LWN reports: http://lwn.net/Articles/531346/rss
+20:45:28 <grau> Serving lots of SPVs is a particular role of a full node. I focus on uses of a full node that connect bitcoin with other systems.
+20:51:12 <gmaxwell> I wonder if we could also use bloom filters in the reference client for bandwidth limiting. E.g. if you have limited your bandwidth, send peers orthorgonal random bloom filters to reduce the number of INVs they send you. (but still send normal GETBLOCKs rather than MSG_FILTERED_BLOCK).
+20:56:00 <grau> gmaxwell: sounds risky if filter are orthogonal, you might miss a lot if one client is a zombie. Or you also ramdomly disconnect to reset filter.
+20:56:33 <ThomasV> gmaxwell: doesn't that increase the processing work for the peers who need to filter?
+20:56:40 <gmaxwell> grau: missing transaction messages isn't terribly risky though, as you'll find them when the transactions end up in a block... at least so long as only ratelimited nodes do it.
+20:57:14 <gmaxwell> ThomasV: the filter is really cheap, probably (hopefully?) cheaper than the sha256 operations required to send the inv messages that will get skipped.
+20:57:25 <grau> gmaxwell: ok until all transactions get a block
+21:00:09 <ThomasV> gmaxwell: ok, but a given node will receive different filters from its various peers. I guess that scales at least linearly
+21:01:10 <jgarzik> Can't do it for all peers, either.  SPV clients will just ignore filter* messages.
+21:01:33 <gmaxwell> spv clients don't relay third party transactions.
+21:01:48 <gmaxwell> (and if they do, they're DOS multipliers)
+21:02:28 <grau> Do SPV clients identify themselves as such in version message ?
+21:02:45 <jgarzik> !NODE_NETWORK
+21:02:45 <gribble> Error: "NODE_NETWORK" is not a valid command.
+21:02:48 <jgarzik>  !NODE_NETWORK
+21:04:10 <MC-Eeepc> spv dont contribute back to the network in any way then?
+21:04:58 <gmaxwell> wrt the broken node risk if they're orthorgonal, you could also make them only partially orthorgonal, e.g. every bit is sent to two peers, but not all peers...
+21:05:08 <gmaxwell> MC-Eeepc: they contribute to the network by being users of it.
+21:05:27 <gmaxwell> Ideally supporting a connection, esp a filtered one should be so cheap and scalable that its a non-issue.
+21:05:36 <gmaxwell> Though our current network code doesn't make that the case.
+21:07:03 <grau> you basically assume a random partitioning of the network. I wonder if some protocol could even gove hint to real partitioning, so one can recognize those nodes that add more to reach
+21:07:56 <gmaxwell> grau: yes/no, I'd only propose this for network leaf nodes which are resource constrained.. where their alternative would be to run a SPV node that doesn't validate or relay.
+21:09:51 <kjj> a SPV leaf node isn't likely to be asking for a full inventory anyway, will it?
+21:10:57 <kjj> so the nodes that are asking for inventory will be regular multi-connected nodes, so it shouldn't matter if any of those peers provides less than a full set, provided that it gets a full set from everywhere
+21:12:27 <kjj> so a node should be fine if it protects itself by advertising a masked filter, provided it does so somewhat randomly to reduce the chances of a peer getting a degenerate mask set
+21:20:41 <gmaxwell> I don't really know if its worth thinking about, INVs are very low volume.
+21:26:18 <xenland> Is there a default encoding enforced on the Sign message dialogue in the GUI? or does it default to Qt?
+21:26:19 <jgarzik> pretty much
+21:26:36 <xenland> (UTF-8)
+21:26:44 <xenland> ^for example.
+21:37:18 <Diapolo> Qt should be UTF-8 afaik
+21:41:07 <Diapolo> gmaxwell: CheckDiskSpace() is called right before pre-allocating new space for undo or block files ... is that really different as before it checked before appending to the block files (for every block AFAIK)?
+21:42:02 <gmaxwell> Diapolo: yes, it really is.
+21:42:27 <gmaxwell> Diapolo: what it does now basically doesn't get run during runtime. The database takes space too, not just the blockfiles.
+21:42:58 <Diapolo> gmaxwell: indeed it is, but to be honest that check before was only saving us by chance then
+21:44:15 <gmaxwell> Diapolo: it got called every block before, so it's a lot closer. Don't feel bad: all code that isn't tested is broken and we have no tests for it.
+21:44:26 <TD> gavinandresen: btw, could you hold off merging matts work until he gives the OK
+21:44:35 <gavinandresen> TD: sure
+21:44:48 <TD> i'm testing it now and found some issues :( hopefully they can be fixed quickly
+21:45:44 <xenland> Diapolo: thanks mate.
+21:46:26 <Diapolo> gmaxwell: I don't feel bad, just wanted to understand and clarify ;)
+21:49:58 <Diapolo> gmaxwell: perhaps the buffer to ensure we don't run out of disk space should be just raised, so the first check on startup is sufficient until undo or block files get touched the next time or do we have a background thread, which could do that check periodically?
+21:53:24 <kjj> how deep do you feel like we need to go into this?  my choices would be 1) a note in the docs that it will die silently and horribly if you run out of disk space, 2) die loudly if less than 5 GB free is ever detected, 3) careful thoughtful checking of free space
+21:54:38 <MC-Eeepc> do bloom filters operate in sort of the same way as dht works
+21:54:43 <helo> no
+21:55:04 <helo> read the wikipedia entry, it's simple enough
+21:55:37 <jgarzik> MC-Eeepc: a bloom filter is an abstract data type, like a b-tree or hash table
+21:57:28 <helo> seems like it would be pretty hard to know if unused disk space falls below some amount
+21:57:48 <Diapolo> kjj: we should take care of disk space and I guess it can be done just by requiring a large enough amount of free space during startup
+22:00:50 <jgarzik> really it's low disk space that should be detected, prior to wallet and block writes
+22:01:11 <jgarzik> < 10 MB is danger zone, as BDB and level might write ~1MB or so "unexpectedly"
+22:01:37 <Diapolo> jgarzik: we check for 50MB + X for each check, which occurs on startup and during every extension of undo and block files
+22:02:24 <MC-Eeepc> oh its only for spv nodes
+22:02:36 <MC-Eeepc> seems sensible then
+22:06:40 <MC-Eeepc> let it be known that i support the gist of bip 37, if not the details
+22:06:56 <MC-Eeepc> (because im too dumb to understand them)
+22:09:35 <MC-Eeepc> why do the bips start at 10 anyway
+22:12:22 <kjj> 2 through 9 were rubbish
+22:12:52 <jgarzik> random genjix allocations, unfinished projects that never made it to BIP stage
+22:13:19 <Luke-Jr> AFAIK 2-9 were reserved for revisions of 1
+22:13:36 <Luke-Jr> don't know if that was explicitly said or an assumption of mine tho
+22:21:22 <MC-Eeepc> ultraprune never actully got made a bip??
+22:21:39 <Luke-Jr> MC-Eeepc: ultraprune doesn't change anything standardized
+22:21:59 <MC-Eeepc> oh
+22:24:14 <MC-Eeepc> 36 seems excitinmg
+22:24:34 <MC-Eeepc> like an api for the p2p network itself?
+22:42:58 <gmaxwell> Diapolo: db cache can be set to gigabytes.
+22:43:24 <gmaxwell> darn, just missed him.
+22:43:48 <gmaxwell> jgarzik: right now we have a 50 MB check IIRC.
+22:44:04 <gmaxwell> So for the wallet just putting in some more space checks is sufficient.
+22:44:43 <jgarzik> I wonder if leveldb does any mmap-based reading or writing.  that can be crash prone if not done very carefully.
+22:45:41 <gmaxwell> I assume what we're going to have to do is keep track of how much unflushed data we might have and add that to the check. ... either that or add dbcache of safty to the check which is fairly obnoxious.
+22:49:49 <jgarzik> current code flushes almost immediately, and does leveldb batch writes
+23:23:06 <gladoscc> How can I get a list of transactions of a specified, external address?
+23:35:26 <gladoscc> umm anyone?

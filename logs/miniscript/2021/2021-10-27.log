@@ -1,0 +1,78 @@
+04:05 <jeremyrubin> sipa the point would be more or less "if repeated keys detected, add codeseps"
+04:06 <jeremyrubin> and then you eliminate the malleability issue and instead turn it into an efficiency thing 
+04:06 <sipa> just don't repeat keys then :p
+04:06 <sipa> that's even cheaper
+04:07 <sipa> and key generation is trivial
+04:07 <sipa> codeseps aren't sufficient to avoid the issues repeated keys cause
+04:07 <jeremyrubin> well let me put it to you then, why does codesep exist in Taproot script at all?
+04:07 <sipa> in general
+04:08 <sipa> good question; i think the answer is: to not remove existing functionality
+04:08 <jeremyrubin> what other issue is there?
+04:08 <jeremyrubin> i thought it was just and(pk(A), pk(A)) can be malleated
+04:08 <sipa> well, that's a dumb example :p
+04:09 <jeremyrubin> "minimum reproduction of the issue"
+04:09 <sipa> but yes, that's the issue, but if you have malleability arising from multiple if/else branches simultaneously, codeseps aren't sufficient
+04:10 <jeremyrubin> ah, but it would be any repetition i think, not just within a branch?
+04:10 <jeremyrubin> E.g., OR(PK(A), PK(A)) you'd still generate a codesep for
+04:11 <sipa> that you should just replace with pk(A), if you're going to make such modifications
+04:11 <jeremyrubin> maybe in policy
+04:11 <sipa> we're talking about policy, i assume?
+04:11 <jeremyrubin> but i think for miniscript it should be able to have an underlying script representing such things...
+04:11 <sipa> miniscript itself needs to be roundtrippable
+04:12 <sipa> ah, yes, i agree
+04:12 <sipa> do you understand what i mean by multiple parallel if/else branches?
+04:12 <jeremyrubin> not really
+04:12 <jeremyrubin> script is single threaded
+04:12 * jeremyrubin is obtuse
+04:13 <sipa> haha
+04:13 <sipa> miniscript isn't ;)
+04:13 <sipa> but let me try to give an example
+04:13 <jeremyrubin> as in compilation can be parallelized?
+04:14 <sipa> no i mean, miniscript isn't executed, it's a language to describe scripts; it has no operational semantics
+04:14 <sipa> you can think of it as a circuit too if you like, that does everything at once
+04:14 <sipa> but this is besides the point
+04:14 <jeremyrubin> ah that's fair. let me propose this to you as an example of something that would make me Very Happy
+04:15 <jeremyrubin> we add 2 new keytypes with 1st class support in Ms, a CodeSepKey and a HDKey
+04:15 <sipa> and(or(pk(A),pk(B)),or(pk(C),pk(D)),or(pk(D),pk(A)))
+04:15 <sipa> (think of this as miniscript, not policy, with the necessary wrappers to make it typecheck)
+04:15 <sipa> and with or()'s that are or_i's
+04:16 <sipa> you have 8 combinations paths through the branches
+04:16 <sipa> actually, think of them as c:or_i(pk(A),pk(B) etc
+04:17 <sipa> so the checksig is outside the branch
+04:17 <sipa> oh nvm, codesep would work here
+04:17 <jeremyrubin> HDKeys, if included >1 time, derive a new unique key per instances using public derivation. Codesep keys just generate a codesep where included. Thus Miniscript stays 'pure' about describing what you wanted, but policy can do the job of translating normal keys to codesep keys and doing the repetition checks.
+04:17 <sipa> yuck, layer violation :p
+04:18 <jeremyrubin> As far as "why not repeat", there are certain optimizations you cannot do if you force folks to generate unique keys for polocy
+04:18 <sipa> how so?
+04:18 <jeremyrubin> E.g., consider something that is like this: or(multi(2, [A,B,C]), and(Older(10), A))
+04:19 <sipa> miniscript compiler doesn't do any common subexpression elimination
+04:19 <sipa> so if you write a key multiple times in the policy, it'll appear multiple times in miniscript
+04:19 <jeremyrubin> (policy)
+04:20 <sipa> you should just replace A with A' and you're good, i think, in this case
+04:20 <jeremyrubin> i don't think that's great
+04:20 <sipa> why not?
+04:20 <sipa> more private too
+04:21 <jeremyrubin> well policy should allow repeated keys because policy should, under taproot, try to expand a bunch of the possibilities into unique clauses
+04:22 <sipa> that's fair
+04:22 <sipa> but nothing is lost in that context if you replace the key, either
+04:22 <jeremyrubin> actuall it is
+04:22 <jeremyrubin> you can't optimize the same in certain cases
+04:22 <jeremyrubin> since you don't know that A and A' are known by the same signer
+04:23 <sipa> how would that let you optimize?
+04:23 <sipa> and optimize what?
+04:23 <jeremyrubin> e.g., consider or(multi(2, [A,B,C]), and(Older(10), A) v.s. or(multi(2, [A,B,C]), and(Older(10), D)
+04:23 <jeremyrubin> err maybe that's not the best example
+04:23 <jeremyrubin> 1 sec
+04:26 <sipa> i think i see it
+04:27 <sipa> and(or(2,A,B,C),or(1,C,D)) for example; a potential compiler could map each of the 6 paths to separate script leaves
+04:27 <sipa> and the ones which involve two Cs could "deduplicate" them
+04:28 <jeremyrubin> yes i think that's a good example
+04:28 <sipa> then again, if you're using musig based aggregation, it doesn't hurt to have a key twice for anything on-chain
+04:28 <jeremyrubin> and there might even be cases where certain times you can deduplicate and then certain times you cannot
+04:28 <jeremyrubin> but i'm less sure of that
+04:30 <jeremyrubin> in any case, if i had to sum up my feeling it's that from a policy PoV we should allow dups since in many cases it's the best way to express the logic, and then i think there are cases where you can't do musig or whatever and then might need a codesep
+04:30 <jeremyrubin> and then that generally solves the 'no repeated key' issue since we at least have a way to make a valid thing with the same key twice. hopefully you don't write that miniscript by hand or otherwise avoid it if you can, but in some things it does come up
+04:33 <jeremyrubin> anyways not the most critical thing, but it would get rid of a quirk of policy if we could support something like that. I think previously sanket1729_ and i talked about how for taproot anyways if you can 'cleave' the key repetitions anyways it's fine for taproot malleability, this would just be expanding that a bit for corner cases
+04:33 <jeremyrubin> gtg for the night :)
+06:50 <_aj_> sipa, jeremyrubin: repeated pubkeys might make more sense in the context of anyprevout's "OP_1" that lets you cheaply use the internal pubkey which then might be useful in an or_taproot_mast( and(ipk, pk(ORACLE)), and(ipk, older(100)) ) -- and you're pre-signing txs via musig with the ipk
+06:51 <_aj_> (perhaps only relevant with anyprevout still, since everything else commits to the script anyway)

@@ -1,0 +1,100 @@
+00:23 <zmnscpxj__> no way to open multiple channels. given our architecture it is not easy to implement. and we argue it is undesirable for both the Lightning and Bitcoin networks
+00:43 <MrHash> ok @zmnscpxj__ thanks, i'll try setup a different way to test, as for invoice limit is that fixed for now?
+00:43 <zmnscpxj__> invoice and channel limits are considered separate things. we are not quite sure it is safe in general to lift invoice limits yet
+00:44 <zmnscpxj__> though maybe.... hmmm
+00:44 <zmnscpxj__> with mpp, we can retain the payment limit and lift the invoice limit
+07:24 <Educob2> I have decoded an unpaid invoice created by another node and I can see the payment secret. Am I supposed to know the payment secret before paying?
+07:24 <zmnscpxj_> there are two secrets involved in payment
+07:24 <zmnscpxj_> one is known by the payee only
+07:25 <zmnscpxj_> the other is shared by the payee to the payer, and is used to provide payment privacy by preventing third-party probing
+07:25 <zmnscpxj_> the payment secret you see in decoding an unpaid invoice is the second one
+07:25 <zmnscpxj_> the payee will reject payments unless the payment packet includes the secret it shared in the invoice
+07:26 <zmnscpxj_> sorry, confusing terminology, at the BOLT level at that
+07:26 <zmnscpxj_> the HTLCs use the first secret, the one that is known by the payee only before payment
+07:26 <zmnscpxj_> does that clarify things?
+07:27 <zmnscpxj_> Do you want to learn more about why the second secret exists?
+07:33 <Educob2> Thanks.
+07:34 <Educob2> Yes. Why the 2nd secret?
+07:34 <zmnscpxj_> suppose I am an arbitrary forwarding node
+07:34 <zmnscpxj_> I receive a forwarding request
+07:34 <zmnscpxj_> I do not know who is the final recipient
+07:34 <zmnscpxj_> but I do know that there is an outgoing CLTV requirement
+07:35 <zmnscpxj_> so the final recipient must be within that outgoing CLTV requirement
+07:35 <zmnscpxj_> I can start with the next hop, then try further hops beyond that, as long as the CLTV requirement is not violated
+07:35 <zmnscpxj_> if I guess correctly, then I know who exactly is the final payee.
+07:36 <zmnscpxj_> I do this not by using the onion packet I receive in the forwarding request
+07:36 <zmnscpxj_> I make up my own new onion, as if I was the original payer
+07:37 <zmnscpxj_> By requiring a second secret that is known by the payee and which it shared with the original payer, this probing is prevented
+07:37 <zmnscpxj_> I also need to guess the second secret, which is basically not going to happen
+07:39 <Educob2> Wow. It's convoluted. I have read the bolts three times and there are so many details I don't get. Thanks for the explanation
+12:42 <fiatjaf> ~
+12:43 <fiatjaf> can we have multiple rpc_command plugins?
+12:58 <fiatjaf> I think no, but structure for having that is in place, right?
+12:58 <darosior> fiatjaf: Not atm
+12:58 <darosior> Hmm yeah about the structure
+13:11 <cdecker> Yep, just need to switch from a single hook to a chained hook and it should work. Not sure about the semantics though (are hooks allowed to change the command payload, what if we terminate the command in a plugin instead of `continue`, ...)
+13:12 <cdecker> If you have a good idea on how the semantics should work let us know and we can open it up ^^
+13:16 <darosior> "Chaining rpc_command hook" or "Double barrel footgun" x)
+13:16 <cdecker> With a scope ^^
+13:20 <fiatjaf> well, my humble understanding is that "continue" should cancel that hook and call the next
+13:20 <fiatjaf> if one wants to change the command payload it can call the same command from inside the hook
+13:20 <fiatjaf> and pass along an extra parameter as a flag that it must be skipped by itself
+13:20 <fiatjaf> or some other gimmick
+13:21 <fiatjaf> without lightningd having to understand a bunch of different things, it can just know very little and blindly delegate calls to plugins
+13:25 <fiatjaf> for example, plugin A register an rpc_command hook like `if method == getinfo and not params[skipmyself] { p = call('getinfo', {skipmyself: true}); change_payload_somehow(p); return p } else { return continue }`
+13:26 <fiatjaf> if we terminate it's terminated with and error or result the response is returned, I don't see how it could be different here.
+13:37 <cdecker> Issue is that the RPC commands called from the plugin would again end up in the `rpc_command` hook, so it's pretty much `continue` or `fail` from inside the hook, and we can (and I think do) allow the plugin to rewrite the call before telling `lightningd` to `continue`
+14:45 <fiatjaf> cdecker: that's why I gave it that extra param "skipmyself", which would allow the next hook call to just return "continue" without falling into an infinite loop.
+14:46 <fiatjaf> that's one way I came up with to allow plugins to effectively modify the payload without having to introduce more complexity on lightningd for just a corner case
+14:46 <fiatjaf> doesn't it work?
+14:47 <fiatjaf> anyway, if it's easy enough to allow explicit payload modification then that could work too -- but I think it isn't that simple
+14:49 <fiatjaf> imagine you have the plugin returning something like {"payload": <new_payload>}, but it wants that modified payload to be applied to the next plugin registering the same hook -- however that was already called before in the lightningd sorting of plugin hooks to call, and now there must be introduced a way for plugin authors to decide on that ordering, and they may not agree among themselves on
+14:49 <fiatjaf> particular numbers
+14:49 <fiatjaf> I believe my suggestion may have advantages on that aspect too and I'm not seeing the downsides
+14:50 <fiatjaf> hmm, maybe the user should decide the plugin ordering instead of plugin authors, that would be better and probably simpler 
+14:51 <fiatjaf> the ordering could even be just lexicographical from the plugin file names or something like that
+15:51 <cdecker> Ah, I hadn't seen the `skipmyself` param, that's a good idea ^^
+15:52 <cdecker> For security critical things that should probably be a random (non-guessable) value, so callers can't bypass the rpc_command hook by just adding it initially
+15:54 <cdecker> As for ordering I think we'll eventually add a `priority` field to the registration (making the array of strings for hooks in the manifest a list of objects, or even a dict `"hookname": {'priority': 1000}`) that'd then allow us to sort the hooks before calling them :-)
+17:09 <darosior> "For security critical things that should probably be a random (non-guessable) value, so callers can't bypass the rpc_command hook by just adding it initially" > One can still bypass rpc_command by killing the plugin or writing on its fd anyway (almost always possible if you can write to the RPC socket) :/
+17:14 <fiatjaf> I got 3 channels closed in the same block (not using any fancy bitcoin backend this time, darosior), why could that be?
+17:14 <fiatjaf> 629122
+17:18 * darosior looks everywhere for his crystal ball, failing to find any
+17:19 * darosior thinks a debug.log would be better anyway
+17:20 <darosior> fiatjaf could you https://0bin.net your debug.log please ? :/
+17:20 <darosior> Are you running 0.8.2 yet ?
+17:21 <darosior> I personally experienced a *lot* of channel closing on reconnection because of our update_fee unsupported by some implems' old clients
+17:21 <darosior> (The one sent just after reconnect)
+17:22 <fiatjaf> no, I've stopped the logs in debug mode
+17:23 <fiatjaf> that thing is very verbose
+17:23 <fiatjaf> was driving me nuts
+17:23 <fiatjaf> darosior: is that update_fee on 0.8.2?
+19:35 <Educob2> There is something I don't understand. The funding tx is a 2of2 script with its address. Why is not possible to add funds to that address to increment channel capacity?
+19:36 <zmnscpxj_> Because bitcoin is a UTXO-based system, not an account-based one, and the existing commitment state transactions refer to a specific UTXO
+19:37 <zmnscpxj_> if you create a new UTXO with the same 2-of-2 script address, that's something of a big problem --- you need to coordinate a heck of a lot more things
+19:37 <zmnscpxj_> what we want to push is some kind of splicing proposal, where the existing 2-of-2 UTXO is spent together with incoming funds
+19:37 <zmnscpxj_> to create a new 2-of-2 UTXO
+19:38 <zmnscpxj_> do you need more information on the coordination needed?
+19:40 <zmnscpxj_> does that clarify your question?
+19:41 <fiatjaf> Educob2: https://xn--57h.bigsun.xyz/utxo.html
+19:41 <zmnscpxj_> yes, something like that
+19:41 <zmnscpxj_> an anddress is nothing more than an unlocking condition for a UTXO, the base layer is run on UTXOs
+19:43 <zmnscpxj_> one can consider transactions to be nothing more than the deletion of some UTXOs and the creation of some UTXOs, as a single atomic action
+19:44 <Educob2> Yes. It explains details I didn't think of. Thanks.
+19:44 <zmnscpxj_> a channel funding is not an address, it is a UTXO
+19:45 <zmnscpxj_> is a more concise way to say that
+19:45 <Educob2> Maybe a new commitment tx could be created reflecting the new utxo?
+19:46 <zmnscpxj_> a UTXO is created by deleting other UTXOs.  Until the new funding tx is confirmed onchain, the owners of those other UTXOs (that would be spent) can try to delete (spend) them in a different tx
+19:46 <Educob2> Anyway this just  me thinking out loud as obviously my knowledge is much more limited.
+19:46 <Educob2> Ok. I see.
+19:46 <zmnscpxj_> which is why I say it requires a good bit of coordination to do so
+19:46 <zmnscpxj_> which is the hard part of designing and implementing splicing
+19:46 <Educob2> I am sure the current protocol will be heavily improved in the future.
+19:47 <zmnscpxj_> yes, we hope
+19:47 <zmnscpxj_> the current protocol does not really work well with e.g. RBF-ing of funding txes, for example
+19:47 <zmnscpxj_> because doing an RBF changes the txid, which changes the identifier for a UTXO
+19:48 <zmnscpxj_> there is a new opening proposal, spearheaded by niftynei, that allows dual-funding, and also some other new abilities
+19:48 <zmnscpxj_> including RBF
+19:49 <zmnscpxj_> etc etc
+19:49 <zmnscpxj_> hopefully when niftynei is online maybe she can help you with that, if  you are curious
+19:50 <Educob2> ok. I'll gladly read about it but my knowledge doesn't go that far.

@@ -1,0 +1,267 @@
+02:48:47 <Jmabsd> wait, where in the code again are the logics for checking if the PoW is on-target - i think there are two locations that do this comparison.
+02:53:56 <sipa> pow.cpp, CheckProofOfWork
+02:56:07 <phantomcircuit> sipa, can pnode->GetRefCount() be == instead of <= 0
+02:56:25 <phantomcircuit> you put in an assert that it's >= 0 in 2013 soo
+02:56:57 <sipa> phantomcircuit: i'm probably the wrong person to ask
+03:28:58 <ossifrage> gmaxwell, it seems adding MADV_RANDOM to the leveldb mmap would help reduce the memory footprint, but it isn't going to help performance if there is any locality or larger reads
+03:29:18 <sipa> there is no locality
+03:29:27 <sipa> they're sorted by txid
+03:30:13 <gmaxwell> ossifrage: I think it's somewhat likely to help performance specifically because there is no locality in reads.
+03:31:15 <gmaxwell> ossifrage: I think the thing we really need to do is start measuring dirty pages, rather than RES.  And I expect MADV_RANDOM will make it faster.
+03:31:19 <ossifrage> gmaxwell, it all depends on the timeframe, if over enough time does it hit contiguous blocks and is that timeframe shorter then the the life of the page
+03:31:39 <ossifrage> pay now vs pay later
+03:39:18 <ossifrage> looking at: pmap -x $(pidof bitcoin-qt) | grep .ldb | awk '{if($3 == 0){print}}'       shows that many of the ldb files aren't using any RSS memory (after being up for almost a month)
+03:39:34 <ossifrage> But I tend to OOM the POS box far too often
+03:39:45 <Jmabsd> crypto/sha256.* is *single-iteration* SHA256?  (would be great if this was marked out in the file)
+03:40:37 <sipa> Jmabsd: of course; SHA256 is SHA256, not double SHA256
+03:40:44 <Jmabsd> (y)
+03:41:03 <sipa> double SHA256 is called "Hash" in the sourcecode
+03:41:13 <sipa> and SHA256+RIPEMD160 is called Hash160
+03:41:28 <Jmabsd> (y)
+04:11:16 <Jmabsd> wait, in the Bitcoin PoW 32bit floating point structure "deserializer" at https://github.com/bitcoin/bitcoin/blob/eb7daf4d600eeb631427c018a984a77a34aca66e/src/arith_uint256.cpp#L209
+04:11:35 <Jmabsd> , you first shift-right a 32bit uint by 24 positions - this means the highest 8 bits become the lowest 8 bits, and the remainder of bits will be zero
+04:11:54 <Jmabsd> then you bitwise-and the whole thing with 0x007fffff - but that's useless, isn't it?
+04:12:13 <Jmabsd> here that's the same as bitwise-anding with 0xff, which was already implied by the shift-right ?? 
+04:14:57 <sipa> Jmabsd: read again
+04:15:59 <Jmabsd> >> is right-shift, line 208 does "int nSize = nCompact >> 24;". 
+04:16:10 <Jmabsd> nCompact is uint32_t which is afaik an unsigned 32bit integer.
+04:16:32 <Jmabsd> right-shifting 24 bits means what i suggested above. "int" here doesn't matter because it's at least 32bits and we're decimating the size here.
+04:16:38 <Jmabsd> OH
+04:16:47 <Jmabsd> sipa: ah you're right, the AND is on the original compact value. thx.
+05:03:13 <luke-jr> FWIW, the most non-mmap files open I've seen is 39
+05:03:48 <luke-jr> seems like it's txindex-related, as that's using 47 mmaps itself
+05:07:44 <luke-jr> err, not txindex, I have that disabled apparently
+05:07:49 <luke-jr> blocks/index :p
+05:08:36 <luke-jr> I imagine it'd be worse with txindex
+05:10:21 <Jmabsd> Wait, just a funny detail on the "showing block hash in reverse hex byte order in order for the PoW zeroes to be represented in the string's leading position":
+05:10:26 <Jmabsd> *actually*, the hex string printer does NOT reverse the hex positions (https://github.com/bitcoin/bitcoin/blob/eb7daf4d600eeb631427c018a984a77a34aca66e/src/utilstrencodings.h#L121 - see here there's no reversing of the order of the bits in the byte) - and the reversing logic applied on the whole per-structure level is reversing byte order only, never bit order (ref. https://github.com/bitcoin/bitcoin/blob/eb7daf4d600eeb631427c018a984a77a34aca66e/sr
+05:10:26 <Jmabsd> c/uint256.cpp#L23)
+05:10:31 <Jmabsd> for this reason, actually, within each 8-multiple of PoW zeroes, actually the serialization will NOT be made in reverse order, and, we can see this already at block #5 here: https://www.blockchain.com/btc/block/000000003031a0e73735690c5a1ff2a4be82553b2a12b776fbd3a215dc8f778d
+05:10:33 <gribble> https://github.com/bitcoin/bitcoin/issues/5 | Make the version number the protocol version and not the client version · Issue #5 · bitcoin/bitcoin · GitHub
+05:10:34 <Jmabsd> *#6
+05:10:36 <Jmabsd> Its hash is "000000003031a0e73735690c5a1ff2a4be82553b2a12b776fbd3a215dc8f778d".
+05:10:37 <gribble> https://github.com/bitcoin/bitcoin/issues/6 | Treat wallet as a generic keystore · Issue #6 · bitcoin/bitcoin · GitHub
+05:10:40 <Jmabsd> Do you see there, that, zeroes at the end of the block hash, which do count as PoW zeroes, are actually represented in the hex string *BEHIND* the digit 3,
+05:10:45 <Jmabsd> yeah so this is not a big deal but the reversing (done for illustrative purposes) is only partial.
+05:11:36 <luke-jr> Jmabsd: pretty sure you are wrong
+05:11:51 <luke-jr> endianness deals with the bytes, not the bits
+05:13:16 <sipa> Jmabsd: you're getting far too worked up about endianness issues
+05:13:50 <sipa> they're conventions, and usually every convention sucks for some reason, but you still need to pick one
+05:13:53 <sipa> deal with it
+05:14:00 <sipa> if you get it wrong, try the other way
+05:14:26 <luke-jr> only downside to big endian AFAIK is that you can't truncate by a simple cast :P
+05:17:44 <sipa> but yes, endianness is about the bytes (or symbols), not the indivudual bits
+05:27:46 <Jmabsd> sipa: right, and an example of where PoW-significant zeroes show up in a non-leading position is block #6, https://www.blockchain.com/btc/block/000000003031a0e73735690c5a1ff2a4be82553b2a12b776fbd3a215dc8f778d
+05:27:48 <gribble> https://github.com/bitcoin/bitcoin/issues/6 | Treat wallet as a generic keystore · Issue #6 · bitcoin/bitcoin · GitHub
+05:28:29 <Jmabsd> the 5:th byte in the reverse order there, is 0x30, the 0 there is zeroes however representation is byte-reversed only not bit reversed, and so the last bits in that byte get on the second hex position behind the 3.
+05:28:35 <Jmabsd> this is trivial but anyhow.
+05:28:51 <sipa> Jmabsd: i think it's getting offtopic here
+05:29:11 <sipa> we can discuss the general principle, but at some point you just to try and see
+05:30:14 <Jmabsd> yep.
+06:04:42 <ossifrage> luke-jr, the original reason for the leveldb mmap change was that it was using a large number of file descriptors, enough to push incoming connections out of the <1024 fd select() limit. Bumping up the mmap count was sorta a workaround for that problem
+06:35:51 <luke-jr> ossifrage: yes, I understand why now
+10:08:53 <sdaftuar> luke-jr: thanks for diving into the mmap leveldb issue. i was also confused about how those limits interact and was doing some measurements of mmap usage.
+10:09:49 <sdaftuar> with txindex off it looked like i'd never get more than 1000 mmaps, but with it on i'd get up to 2000
+10:11:18 <sdaftuar> one thing i was curious about was whether we have a good handle on the maximum number of non-mmap'ed files
+10:13:58 <sdaftuar> to make sure there's not some remotely-triggerable leveldb behavior where we end up opening 1000 fd's and breaking select()
+10:19:04 <luke-jr> sdaftuar: looks like we'd be safe doing something like (4096 - 1) / (2 + txindex?1:0) for the file limit
+10:19:15 <luke-jr> (4096 only with the patched mmap limit ofc)
+10:19:37 <luke-jr> in theory, we could probably burn fds on top of mmaps, but that might hurt performance more than it's worth
+10:19:47 <luke-jr> (since we know 64 * 3 was safe)
+13:57:32 <jnewbery> Review beg for #14023. It's not urgent, but it requires frequent rebase and it should be a very easy, mechanical review.
+13:57:34 <gribble> https://github.com/bitcoin/bitcoin/issues/14023 | Remove accounts rpcs by jnewbery · Pull Request #14023 · bitcoin/bitcoin · GitHub
+13:58:05 <jnewbery> It'd be nice to get a critical number of people review it once than have lots of re-ACKs as it gets rebased
+13:58:37 <jnewbery> wumpus: not sure if it makes the bar for high priority, but if you think it does, please add it :)
+14:01:31 <wumpus> jnewbery: sure, added!
+14:40:14 <jnewbery> thanks!
+15:48:00 <jamesob> gmaxwell sipa: so are we thinking at this point that RSS is kind of a useless metric because clean ldb pages will just be pushed out under memory pressure?
+15:50:50 <sipa> jamesob: possibly
+15:50:54 <gmaxwell> jamesob: That is my view.
+15:52:03 <jamesob> do we want to have bitcoinperf count dirty pages as an additional metric?
+15:55:09 * wumpus waves farewell to account API (finally)
+15:55:41 <jnewbery> \o/
+15:55:50 <gmaxwell> jamesob: I think we should.
+15:55:53 <jnewbery> thanks wumpus!
+15:55:59 <sipa> wumpus: it will be bittersweet goodbye
+15:56:14 <sipa> i think i've developed somewhat of a stockholm syndrome with it
+15:56:27 <instagibbs> sipa, be healed
+15:56:43 <wumpus> yes that's what happens :(
+15:56:51 <instagibbs> I spent hours trying to write a sensible comment about balances with accounts in the code; failed. No love lost there.
+15:57:30 <wumpus> it was the same for me for getinfo
+15:58:36 <wumpus> but it just had to happen, after all that time, and I'm happy this particular knot is finally cut
+16:00:40 <jamesob> gmaxwell: so basically we want to poll `pmap -x $(pidof bitcoind) | tail -n 1 | tr -s ' ' | cut -d' ' -f 4` for a max value throughout ibd/reindex
+16:03:47 <gmaxwell> jamesob: I think that is what we want, yes.
+16:08:26 <jnewbery> The PR that was just merged removed the accounts RPCs. There's a bunch of dead code left behind that's removed in #13825. Feel free to review that if you want to help remove all traces of accounts. (non-urgent and I'm happy to keep rebasing)
+16:08:28 <gribble> https://github.com/bitcoin/bitcoin/issues/13825 | [wallet] Kill accounts by jnewbery · Pull Request #13825 · bitcoin/bitcoin · GitHub
+16:18:37 <gmaxwell> :(
+16:18:58 <gmaxwell> 14023 was merged without any actual answer to the locked fund issue.
+16:22:17 <sipa> what locked fund issue?
+16:22:45 <sipa> ah
+16:23:08 <sipa> a reference would be useful
+16:23:22 <rockhouse> gmaxwell: Would you say this definition is correct? "CTs don't use homomorphic encryption. They use "additively homomorphic commitments" which are, essentially, cryptographic proofs."
+16:25:19 <gmaxwell> sipa: I don't know if there is an issue on github anywhere. But as I pointed out, in the past people have attached accounts to addresses, gotten funds assigned to accounts, then found themselves unable to use send to address to send funds until they MOVEed the funds back.
+16:26:29 <gmaxwell> rockhouse: They're additively homorphic commitments, but I wouldn't say that the commitments themselves are "cryptographic proofs", they're just commitments. CT also uses cryptographic proofs.
+16:26:58 <rockhouse> thx
+16:28:16 <gmaxwell> I'm sorry I didn't see that jnewbery responded to me (weird, I thought I had looked yesturday too!)
+16:29:08 <sipa> gmaxwell: that's certainly possible with accounts based RPCs... there were some that did balance checks
+16:29:18 <sipa> gmaxwell: but now the whole concept of balances is gone
+16:29:33 <gmaxwell> What PR removed the balance checks?
+16:30:02 <sipa> accounts are gone.
+16:30:14 <sipa> without accounts, there are no more RPCs that do balance checks
+16:30:24 <sipa> because the concept of balance doesn't exist anymore
+16:30:56 <gmaxwell> Okay, what I'm asking is where were the balance checks removed? I looked at 13825 and I didn't see that.
+16:31:21 <sipa> well the account RPCs are gone, no?
+16:32:12 <gmaxwell> My concern is that people assigned funds to labels in the past, then load up one of their wallets in new code. So they don't need accounts rpcs to get in that state, if the backend code still checks balances.
+16:33:02 <sipa> i think we really need to see a report
+16:33:19 <sipa> because the only things that should be doing balance checks is accounts RPCs
+16:33:24 <sipa> even in the past
+16:34:41 <gmaxwell> There are people in my IRC logs reporting issues sending with sendtoaddress then luke telling them to move and then them saying it worked.
+16:38:40 <sipa> that seems like a very serious bug, if true
+16:38:46 <sipa> first time i hear about it, though
+16:41:12 <gmaxwell> "sendtoaddress only subtracts the amount from the default account,"
+16:41:40 <jnewbery> what are you quoting?
+16:42:06 <gmaxwell> IRC logs.
+16:42:31 <gmaxwell> If that changed (or was never the case) OKAY, but I also thought it was the case, and I don't remember a PR changing it.
+16:43:29 <sipa> sendtoaddress subtracts the default account, but doesn't check its balance
+16:43:49 <sipa> it doesn't do anything with accounts at all
+16:43:56 <sipa> as balances are just defined implicitly
+16:49:28 <gmaxwell> it might be the case that the reporters were actually using sendmany, which did check, but which has since had it removed.
+16:49:40 <gmaxwell> I found the PR disabling it in sendmany.
+16:52:51 <sipa> right
+16:54:26 <gmaxwell> and/or people have been uselessly telling people to use move when their real problem was something else.
+16:54:37 <gmaxwell> (like needing to wait for unconfirmed funds to confirm)
+16:56:20 <jnewbery> yes, sendmany would call getLegacyBalance() and earlier getAccountBalance(). senttoaddress has always used getBalance(), which doesn't check accounts/labels at all
+16:56:43 <jnewbery> sendmany now uses getLegacyBalance() without an account argument
+16:57:40 <jnewbery> if 14023 was done right, then none of the RPCs should now know anything about account balances at all
+17:41:00 <phantomcircuit> so i notice select has a 50ms timeout, that seems kind of short given all it's only purpose is to consume pnode->vSend when the initial attempt failed
+17:58:02 <gmaxwell> I assume it was made short so that it wouldn't block sending new messages.
+18:00:32 <phantomcircuit> gmaxwell, send() is called on the full buffer before anything is added to pnode->vSend
+18:03:20 <phantomcircuit> actually wait this is still doing the thing of calling send() for each message
+18:06:49 <gmaxwell> oh we didn't fix the thing where the header and payload go out in seperate packets? :(
+18:08:20 <phantomcircuit> gmaxwell, i think that's fixed i mean sipa changed this in 2013 from the buffer per connection to a list of messages per connection
+18:08:24 <phantomcircuit> and i cant remember why
+18:08:50 <phantomcircuit> doesn't change the optimistic send logic meaningfully though
+18:09:00 <phantomcircuit> so im still wondering about the 50ms timeout
+18:44:50 <jonasschnelli> gmaxwell: I can't follow your comment here: https://github.com/bitcoin/bitcoin/pull/14049#discussion_r213027446
+18:45:28 <jonasschnelli> You mean a 32byte pubkey with missing first byte to test for?
+18:53:55 <gmaxwell> BIP151 sends a 32 byte pubkey, not a 33 byte one. Right?  so a test that gives a junk value to the first byte doesn't actually test any case that could be triggered by BIP151. (though it's fine to test that too)  The test I'm going for is an x value not on the curve, since failing to check that is a common implementation bug in ECDH implementations.
+19:20:01 <gmaxwell> jonasschnelli: make sense now?
+19:20:23 <jonasschnelli> Ah. I see! Will fix thanks gmaxwell
+19:25:01 <jonasschnelli> gmaxwell, sipa: what was the conclusion on the inefficiency of the ChaCha20Poly1305@openssh AEAD?
+19:25:13 <jonasschnelli> (currently benchmarking)
+19:29:51 <jonasschnelli> CHACHA20POLY1305AEAD_BIG, 5, 340, 3.68279, 0.00215035, 0.00219169, 0.00216025
+19:29:52 <jonasschnelli> CHACHA20POLY1305AEAD_SMALL, 5, 250000, 1.08673, 8.51516e-07, 8.93585e-07, 8.61119e-07
+19:29:52 <jonasschnelli> HASH256_BIG, 5, 340, 3.81384, 0.00222589, 0.00226436, 0.00224086
+19:29:52 <jonasschnelli> HASH256_SMALL, 5, 250000, 1.1305, 8.96669e-07, 9.15482e-07, 9.03866e-07
+19:30:01 <jonasschnelli> (BIG = 1MB, SMALL: 256bytes)
+19:30:24 <jonasschnelli> (and this is SHA256 asm vs non-asm ChaCha)
+19:31:11 <jonasschnelli> But I agree that the chacha20 rounds (one for the poly key, one for the length) is not very very efficient...
+19:31:28 <jonasschnelli> But compared to dbl-SHA256 is probably faster
+19:31:34 <jonasschnelli> (once optimized)
+19:39:15 <gmaxwell> jonasschnelli: so there is an obvious optimization to get the length key from bytes 33-36 of the polykey chacha run.  the only apparent argument against doing that is that its less compatible with existing constructs.  it sounds like openssl didn't do it that way so they could just call a function that implemented that TLS style AEAD.
+19:40:18 <jonasschnelli> gmaxwell: Yes. That would work,... but would reduce the AAD len to 4 (currently flexible, but not required in our case).
+19:40:32 <jonasschnelli> My only worry is that we start cooking our own crypto...
+19:45:28 <jonasschnelli> There is still the option to use AES-CGM *duck*
+19:46:17 <jonasschnelli> Though non NI implementation will bring back cache-time attacks (or non efficient implementations)
+19:46:37 <jonasschnelli> I guess ChaCha20 is preferable if we can't guarantee for AES-NI (which I guess we can't)
+19:46:55 <gmaxwell> jonasschnelli: for AES-GCM there are very fast non-NI that are cache time fine, for machines with SIMD.
+19:47:04 <gmaxwell> It's only CBC mode that really stinks without NI.
+19:48:18 <jonasschnelli> Okay. Yeah. Unsure then if switching "back" (we once discussed AES-CGM vs ChaChaPoly back in 2015) would make sense then.
+19:49:03 <gmaxwell> basically chacha20 is the fastest on ARM by a wide margin.  Basically tied with non-NI on x86 if you use SIMD, and somewhat worse than NI GCM.  Our reasoning, which I assume is the same as others using chacha-- is that it makes sense to optimize for the least powerful computers.
+19:49:47 <gmaxwell> I think thats still true, though the 3x runs of chacha for small messages shifts the equation further in favor of AES simply because most of our messages are pretty small.
+19:50:33 <jonasschnelli> Yes. Indeed. I think optimizing for an AAD-len of 4 and reducing thus to 2x could make sense then
+19:50:39 <gmaxwell> jonasschnelli: I'm not sure why it would reduce the AAD len?  poly1305 uses 32 bytes of key regardless of the auth token size.
+19:51:41 <jonasschnelli> The 2nd rund is currently to derive the 2nd ChaCha20 key for the AAD encryption (the 4 byte length in our case).
+19:52:22 <gmaxwell> oh I see what you're saying the length of the lenghts.  Well there are 64 bytes available.
+19:52:40 <gmaxwell> 32 get used for poly1305's key, leaving 32 that get throw away right now.
+19:52:57 <jonasschnelli> Yes. We can set the max AAD size to 32
+19:53:51 <jonasschnelli> But I'm not a cryptographer and I'm not sure if this would require some analysis first (isn't it basically a new AEAD)?
+19:55:40 <jonasschnelli> Where I'm unsure: currently, there are two ChaCha20 contexts (two keys), one context is for the actual stream _AND_ the poly1305 key, the 2nd context for the AAD (the payload length)... and now
+19:56:10 <jonasschnelli> We would drop the second context,... and take the AAD key from the main context
+19:56:46 <jonasschnelli> Reducing back to 32bytes of required key material... 
+19:57:23 <gmaxwell> At least the discussion I linked to before said that they designed it that way so they could use an unmodified implementation of the TLS AEAD to implement the openssl one. (this seems dumb to me, but its the rational they gave)
+19:57:41 <jonasschnelli> Which sounds _not_ after a problem... but again, IF we do that, probably good if a cryptograph-expert takes a closer look at this
+19:57:58 <gmaxwell> the defense against the length oracle just depends on you not being able to shift the input.
+19:58:16 <jonasschnelli> I see... 
+19:58:59 <jonasschnelli> Yes. Indeed. Reducing the performance in our system due to legacy stuff from the AEAD-origin system seems indeed inefficient
+19:59:37 <gmaxwell> also, does the openssl usage actually send the full 128 bit poly1305 tag?  I had thought it used a 96 bit tag.
+19:59:40 <jonasschnelli> To bad this is not an optimisation we can do later. :/
+19:59:51 <jonasschnelli> gmaxwell: you mean openssh?
+20:00:11 <gmaxwell> well thats why I'm looking at it now. What got me going down this path was checking to see if anything would get in the way of getting the most out of AVX2/SSE2 in the future.
+20:00:13 <gmaxwell> jonasschnelli: ye.
+20:00:15 <gmaxwell> yes.
+20:01:12 <jonasschnelli> The openssh function produces a 128bit tag,... but not if they wired it over (probably)
+20:03:46 <gmaxwell> There is another change we might want to consider, but I wanted to research if anyone else has proposed it-- that we should chain the unused part of the tag from each message to the AAD (additional authenticated data) in the next message, so we get the full tag's worth of protection, but then noticed we were using the whole tag output. When I thought it was truncated.
+20:05:37 <jonasschnelli> gmaxwell: with the goal of saving 4 bytes per message, right?
+20:05:55 <jonasschnelli> (in case we trunc down to 96bits)
+20:08:37 <jonasschnelli> gmaxwell: where I'm also unsure – in case we would not reduce the AEAD to use a single 256bit key: the length is pretty much known (known plaintext), right now, in the AEAD@openssh, compromising the second, AAD key, is eventually not too critical
+20:08:54 <jonasschnelli> *in case we would reduce
+20:13:05 <gmaxwell> There is nothing wrong with the lengths being known. 99% of the protocol is known. It's very obvious from traffic analysis when pings are sent, for example. And the sequences of messages we send at the start are the same each time.
+20:14:32 <jonasschnelli> Yes. That true,... 
+20:15:09 <gmaxwell> jonasschnelli: yes, making the tag shorter reduces overhead.  Right now for short messages like a tx inv, almost half the bandwidth is used by overhead (the 4 byte length and the 16 byte tag).  If I was imagining it and no one else is truncating the tags, then I guess we shouldn't just to avoid the security analysis.
+20:15:58 <jonasschnelli> I think its def. worth to see if we can.
+20:17:48 <jonasschnelli> Compared to the v1 protocol (I agree that comparing is not the best metric), the encryption-overhead is not too bad. -4byte magic, -4bytes SHA-chksm,-~8bytes cmd, +16bytes MAC + 4byte length
+20:23:30 <gmaxwell> still ends up being about twice as much. Which is not unacceptable.  It seems I was dreaming about the 96-bit tag, I don't see anyone using poly1305 with truncated tags.
+20:35:19 <jonasschnelli> twice as much? v1 versus v2? v1 inv: 24(hdr)+36(msg) == 60 bytes    < versus >. v2: 4(outter-len)+4(cmd)+4(inner-len)+36(msg)+16MAC == 64
+20:35:32 <jonasschnelli> So an inv is 4 bytes longer
+20:36:26 <jonasschnelli> Also,... multiple messages can be combined into a single encrypted package
+20:36:51 <jonasschnelli> reducing the "weight" of the AAD (payload length) and the MAC tag
+20:38:39 <gmaxwell> oh I forgot we could do that, well that basically kills any overhead concerns I had.
+20:40:28 <gmaxwell> on your message above, an INV is 4+12+1+36+4 on the wire today.   
+20:41:03 <gmaxwell> The twice comment was 4+4 vs 4+16 (-command savings) ~= 2x more overhead data. 
+20:41:43 <jonasschnelli> didn't you miss the message size in your calc?
+20:42:43 <jonasschnelli> gmaxwell: AFAIK a v1 header is 24 bytes (4+12+!4!+4)
+20:42:49 <sipa> yup
+20:43:43 <gmaxwell> magic, command, (something), checksum, whats something?
+20:44:06 <sipa> length
+20:44:09 <jonasschnelli> (something) == 4 bytes 
+20:44:12 <jonasschnelli> (length)
+20:44:24 <jonasschnelli> (non variable)
+20:45:18 <gmaxwell> and in the new protocol we made the lengths implicit to the command type?
+20:45:57 <jonasschnelli> 10x v1 invs result in 600 bytes where a 10x v2 inv (packed) could result in 388 bytes
+20:46:16 <jonasschnelli> gmaxwell: the v2 protocol uses varstr for the command rather then fixed 12 bytes
+20:46:47 <jonasschnelli> but that reduction above comes at the cost of combining 10invs (time lag)
+20:46:49 <gmaxwell> I know that the command is variable in v2. But do we have a second length then now?
+20:47:00 <gmaxwell> jonasschnelli: if you're going to combine 10 invs, you'd combine them in the inv message. :)
+20:47:00 <jonasschnelli> inner length, outer length
+20:47:13 <jonasschnelli> gmaxwell: oh. yes. :/
+20:47:32 <jonasschnelli> outer length is the encrypted payload length that can combine multiple messages
+20:47:48 <jonasschnelli> (where the inner length is the message payload length)
+20:48:14 <gmaxwell> right so it's not like we saved coding that length.
+20:49:11 <jonasschnelli> you mean by using varlen for the inner message size?
+20:49:14 <jonasschnelli> *varint
+20:49:17 <gmaxwell> No.
+20:49:27 <gmaxwell> the 16 byte tag  replaces magic and the checksum but the additional length at the encryption layer is just additional.  
+20:49:47 <jonasschnelli> yes
+20:50:09 <jonasschnelli> Its somehow required since you first need to check the MAC before processing the inner messages
+20:51:18 <gmaxwell> Sure. from the above I thought you were saying that it was the only length we have. generally. But sadly we can't use implicit lengths because we need to be able to handle unknown messages.
+20:51:41 <jonasschnelli> yeah
+20:52:21 <gmaxwell> Whats the maximum size of an encrypted message? the outer length. Just the same as the maximum message size?
+20:52:30 <jonasschnelli> 2^31
+20:52:44 <jonasschnelli> (bit 32 is used for the rekey)
+20:52:44 <gmaxwell> I sure hope not, else it'll be awfully easy to exhaust your ram. :P
+20:53:25 <gmaxwell> I know what the length can encode, but there needs to be a smaller limit in the implementation or otherwise there is a trivial memory exhaustion DOS.
+20:53:31 <jonasschnelli> gmaxwell: of course there is the MAX_SIZE check before decrypting the payload
+20:54:11 <jonasschnelli> https://github.com/bitcoin/bitcoin/pull/14032/files#diff-35820b8a93cd261189cd3ea9a4e611e1R45
+20:54:14 <gmaxwell> So, if it's the same MAX_SIZE as messages, does this end up effectively reducing MAX_SIZE by a few bytes?
+20:55:02 <jonasschnelli> gmaxwell: Yes. I guess that would require fixing once we combine multiple messages (or expect it will be combined).
+20:55:11 <jonasschnelli> So,... I guess it needs fixing now
+20:55:43 <jonasschnelli> It's indeed missing bytes,... especially if we assume combined messages into a single enc package
+20:55:52 <jonasschnelli> (will fix)
+20:56:07 <gmaxwell> well yes/no, so max_size is much larger than any message we allow today.
+20:56:28 <gmaxwell> so it's not actually a limitation. But I think it actually needs to be set to the largest message plus a few bytes for the overhead.
+20:56:33 <gmaxwell> I think as you have it now thats probably a trivial DOS attack, e.g. I can make your node use 32mb * npeers ram... so 4GB additional usage in the default configuration. 
+20:57:13 <jonasschnelli> hmm...
+20:57:24 <sipa> use 3 byte lengths :)
+20:58:02 <gmaxwell> 3 byte is kinda limiting, I really wanted to suggest that previously. Realistically if we ever had messages that needed to be bigger we'd have to break them up for processing reasons.
+20:58:02 <jonasschnelli> How does the current network code prevents that (there is the same MAX_SIZE check)?
+20:58:27 <sipa> the serialization code will only reallocate in blobs of 5 MB as the data is read
+20:58:35 <gmaxwell> jonasschnelli: there are size limits on the particular messages.
+20:58:51 <jonasschnelli> ah... we don't need to auth before process there, right
+20:59:00 <sipa> it never allocates more than 5 MB in addition to what it has already read from the stream
+20:59:49 <gmaxwell> Like if we were to support (say) 40MB blocks pratically we should have messages that split the blocks into chunks, because transfering and allocating 40MB at a time would be kind of absurd.
+21:00:01 <gmaxwell> so 3byte lengths might actually be reasonable.
+21:00:32 <jonasschnelli> ack
+21:00:59 <jonasschnelli> But due to the rekey approach, it would be 2^23
+21:02:25 <jonasschnelli> But I guess we don't want more then that per encryption package that needs auth (doesn't mean we don't want larger messages)
+21:03:11 * jonasschnelli needs to go afk

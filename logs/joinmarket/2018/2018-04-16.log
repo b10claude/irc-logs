@@ -1,0 +1,49 @@
+04:15 <Lairem> how can we specify a fee when using sendpayment.py?
+04:15 <Lairem> what flag should be used?
+05:43 <AgoraRelay> [agora-irc/AlexCato] Lairem: its in the joinmarket.cfg, tx_fees=XXX
+05:44 <AgoraRelay> [agora-irc/AlexCato] values 1-25=fee estimation of bitcoin core is used (1 = next block, 25 = next 25 blocks). Anything >144 is the fee/KB in satoshis
+05:50 <Lairem> cool! thx
+05:50 <AgoraRelay> [agora-irc/AlexCato] after looking at the current mempool, i'd set tx_fees=1500 for now, if it was my transaction
+05:55 <Lairem> tx_fees = 145 should go thorugh aswell
+05:57 <Lairem> no hurry tbh
+10:17 <waxwing> alexcato doing a bunch of stuff but haven't forgotten your comment. your situation where clearing cache fixed it, i totally forgot, in the sense that that totally makes no sense. we need to find another explanation for what the hell happened there.
+10:17 <waxwing> otoh there seems to be no doubt about the scenario i described; i was able to replicate it easily in testing/regtest.
+17:00 <arubi> what does the cache do wrt the import process?
+18:00 <waxwing> it's basically giving the sync process knowledge of what addresses have already been used, so that even if there's no evidence of it being used (in the Core wallet), it makes sure you don't reuse addresses lower in the branch.
+18:01 <waxwing> so theoretically it's possible that if there were keys at a higher index, let's say 1000, that were imported with importprivkey, they wouldn't be reached with a fresh sync when the cache had been wiped.
+18:01 <waxwing> but that's a kind of weird scenario.
+18:03 <arubi> iirc there were 760 keys being imported in AlexCato's log?  maybe I'm misremembering
+18:06 <arubi> the paste is gone now
+18:07 <AgoraRelay> [agora-irc/AlexCato] paste is gone, but it's also in the issue description: https://github.com/JoinMarket-Org/joinmarket-clientserver/issues/129
+18:07 <AgoraRelay> [agora-irc/AlexCato] so yeah, it was a huge amount
+18:08 <AgoraRelay> [agora-irc/AlexCato] good memory, 760 was exactly right
+18:08 <arubi> :)     
+18:08 <AgoraRelay> [agora-irc/AlexCato] afk for a bit, but will be back later
+18:09 <arubi> alright, so if there's a way to tell it to import "that many", maybe we can recreate the error just to be sure
+18:24 <waxwing> sorry been a bit distracted, let's try to think about this carefully now.
+18:24 <waxwing> https://github.com/JoinMarket-Org/joinmarket-clientserver/issues/129 reopened (alexcato pls don't be shy to do that, as i said i was happy for it to be reopened :)
+18:25 <waxwing> what i don't really get is, if you delete the index cache and then try wallet-tool again, it'll resync and should still see the already-used addresses. it can fail to see the entire set of already-used addresses, if there is a big gap.
+18:26 <waxwing> in that case of course the import has, in some sense, "failed" - it will reuse addresses.
+18:26 <waxwing> people in that situation have tended to know that something's wrong, because coins were missing. but if the wallet was already emptied, that warning sign would not occur.
+18:27 <arubi> ah that's interesting, is the account name that is chosen for the new import process the same one that was before the cache was removed?
+18:28 <waxwing> an extra point of confusion is, the --fast version of sync does not have this danger; because it insists on finding all the addresses that come out of addressgroupings.
+18:29 <waxwing> i tried to lay out the details of that algorithm in this commentary: https://github.com/JoinMarket-Org/joinmarket-clientserver/blob/master/jmclient/jmclient/blockchaininterface.py#L458-L478
+18:29 <waxwing> but, i'm guessing that alexcato was not using this, so we can probably put it to one side.
+18:29 <waxwing> arubi, the account name is chosen based on a hash of the first address in the first mixdepth, so it's deterministic to the wallet seed.
+18:30 <arubi> alright, that's good then
+18:30 <waxwing> (btw `addressgroupings` was `listaddressgroupings` but doesn't matter here)
+18:31 <arubi> yea.  also I think your intuition about the gap thing might be right, there was a time when cj's were dropping for a while?
+18:31 <arubi> maybe it's pre segwit, I don't remember (or maybe I'm making things up..)
+18:32 <waxwing> well yes it was more at an earlier time. but it's a possibility to bear in mind.
+18:35 <waxwing> so, the non-fast version of sync uses data that comes out of listtransactions; so, if there is a big gap at say 100-200 and index_cache goes up to 1000, it will import up to 1000, but if there is no index_cache, it will stop at 100+ gap limit. crudely speaking it's like that.
+18:36 <waxwing> so the possibility is there. if `importprivkey` was used on the key at index say 900, then it would crash there, but if index_cache was removed it would not. but the sync would have failed.
+18:36 <waxwing> well i'm repeating myself now, talked about that scenario already.
+18:36 <arubi> so, regroup, wrt to this specific "wallet already has the key for this address", there are two possibilities, either the key was imported and there are no transactions associated with the address, or there are.  in either case, does it even matter?  if the key was imported, can't the import process just treat it as if it's used?
+18:38 <waxwing> hmm that sounds entirely logical, why was i thinking that isn't correct? have to think a bit
+18:40 <waxwing> ok, so the difference is whether transactions were done on the key or not.
+18:40 <waxwing> our `listtransactions` calls use wallet_name which filters to only the JM wallet.
+18:41 <waxwing> what is a reasonable assumption is that we did transactions on it before importing to the Core wallet.
+18:42 <waxwing> then it'd be OK, except, i worry again about - what if it was moved between Core instances, maybe a tx was done on one Core instance, then JM moved to another Core instance, then importprivkey is called, then JM reloaded and it's seen as unused when it is used (on-chain, if not in this Core instance)
+18:46 <arubi> it would only miss it being used if rescan wasn't done after import
+18:47 <arubi> but that's true for pure address import too, not just privkey import then migrate to a different wallet
+18:51 <arubi> it's getting into wallet recovery territory which is basically hard for everyone.  the only real users who "suffer" from it are folks using full nodes because everyone else just end up querying some authority for all their history

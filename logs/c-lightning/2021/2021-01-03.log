@@ -1,0 +1,63 @@
+02:03 <nibbier> HelloShitty: did not check the logs yet. the backup size was initially like twice the size, I did not mind and don't know how it got to 2GB. I re-inited, and will investigate / open issue if it happens again
+10:40 <cdecker> Like I mentioned above, the backup is a copy of the database followed by all changes since that copy was taken, so we'd need to regularly re-apply the changes to the DB in order for it to remain small. 
+10:41 <cdecker> Ideally we'd have a backup-rotate function that creates a new backup, safely replacing the old one periodically
+12:37 <HelloShitty> cdecker: what means exactly to "re-apply the chanages to the DB" ???
+12:40 <cdecker> So you have the original DB, on which changes are applied (SQL statements), and you have the backup file (containing  a copy of the DB and all followup SQL statements). Compaction then just means take the copy, apply all changes, get an up to date version of the DB, use that as the basis for the compacted backup and start appending SQL statements
+12:40 <cdecker> as if it were a new backup
+12:41 <cdecker> "Re-apply" because the changes were already applied to the original, so let's do it on the copy as well
+13:28 <HelloShitty> cdecker: isn't the DB the lightningd.sqlight3 itself? I'm sorry, I don't know enough about the database structure nor how is it build
+13:29 <HelloShitty> So, I'm struggling to understand how the backup works
+13:29 <cdecker> Yes, I was talking about the backup plugin, which keeps a write-ahead log of all changes
+13:30 <HelloShitty> So, this file contains only sql statements about all channel changes, right?
+13:30 <HelloShitty> And the first backup command, the 'init' creates and compacts this lightningd.sqlite3 file
+13:30 <HelloShitty> Is that it?
+13:33 <cdecker> Sort of: `backup-cli init ldir bpath` creates a file `bpath`, writes a header with metadata and then writes a copy of `lightningd.sqlite3` from `ldir` into the file. The plugin at startup checks that the metadata matches, i.e., we didn't skip any SQL statements which might result in gaps, and then proceeds to interactively append SQL statements as
+13:33 <cdecker> they are applied in lightningd.sqlite3 itself.
+13:33 <HelloShitty> hum, ok
+13:34 <HelloShitty> So, there are two distinct parts on that backup
+13:34 <cdecker> The backup file therefore is metadata + copy + SQL statements. To get a working DB back we extract the copy, and apply the SQL statements to it until we sync up with the backed up lightningd.sqlite3
+13:34 <HelloShitty> ok, but that 'copy' part, also contains sql statements, yes?
+13:36 <cdecker> Not really, the DB is what you get after executing the SQL statements on a DB, but the statements themselves are not stored in the DB (just their results). It's the difference between a diff (SQL statements) and a diff applied to a file (DB)
+13:37 <HelloShitty> ok, I see
+13:37 <HelloShitty> but I still have one more unanswered question about the backup
+13:39 <HelloShitty> So, let's say I did my backup yesterday, and somehow, during the night, I had some problem and a few hours later, I notice  my node is not good, so I need to use the backup to restore my funds
+13:40 <HelloShitty> My quesiton is: the backup was only up to date until the node crashed and got problematic. A few hours have passed and now, the backup knows nothing about those missing hours
+13:40 <HelloShitty> How is the backup going to work on restoring my funds?
+13:40 <HelloShitty> I mean, how it knows about what happened during those hours the node was down/problematic?
+13:40 <cdecker> If the node itself was offline there is no risk of contradicting ourselves (which our peer would interpret as a cheating attempt).
+13:41 <cdecker> If there are no changes to be backed up, there is nothing to do for the backup plugin in other words
+13:41 <cdecker> I think you might be mistaking backup with a watchtower, which is a completely different thing watching the blockchain for peers that misbehave
+13:42 <HelloShitty> hum, ok. I need to learn about those watchtowers then
+13:43 <HelloShitty> but about the backup, and in normal conditions, do we need to do anything else after starting the plugin so that the backup is up to date and functional?
+13:46 <HelloShitty> but yet about the plugin, if I have a channel open, and that channel was used to forward a payment while my node was problematic (not sure if the problem matters, but let's say the lightningd.sqlite3 files got corrupted)
+13:47 <HelloShitty> in this case, can the payment be forward and the channel state/balance not be logged into the database or the payment can't even be forward if it cannot be logged into the database
+13:47 <HelloShitty> ?
+13:47 <HelloShitty> I'm trying to ask 2 quesitons in 1
+13:48 <HelloShitty> Let me try to rephrase
+13:48 <HelloShitty> That's conffusing, I guess
+13:49 <HelloShitty> Let's say I have a channel open and during the night, it is used to attempt to forward a payment and assuming my lightningd.sqlite3 file is corrupt
+13:50 <HelloShitty> can this payment be forward even if my lightnind.sqlite3 file is corrupt? And if it can, this forwarding will not be logged
+13:51 <HelloShitty> So, I try to use my backup file to update my node with that forward that happen during the night
+13:52 <HelloShitty> Is this a scenatio where a backup can be used? If so, the backup doesn't know about this forwarding either, so how can it be used to recover that payment forwarding and the possible fees my noe collected?
+14:09 <cdecker> Yes, the plugin needs to keep running together with the node, hence the recommendation to use `important-plugin` instead of the `plugin` argument which'd allow the plugin to stop without stopping the node
+14:10 <cdecker> If `lightningd.sqlite3` gets corrupted, then `lightningd` will stop, and the backup will still be in sync (unless it's a silent corruption, in which case there's bigger issues, not just with c-lightning. sqlite3 is pretty good at preventing / detecting them)
+14:11 <cdecker> There is no way I can see in which we'd not be able to recover a payment from the backup, whether it was initiated by us, received by us, or forwarded.
+14:12 <cdecker> If the node is offline however, independently of the cause, it may end up with the channels being settled in order to settle the forwarded payment. The backup will help you recover your funds, but if you don't manually recover the corrupted node before the HTLCs time out, your channels may end up closed.
+15:08 <nibbier> is there a way to use watchtowers with clighting? in lnd the static channel backups are just a few kilobytes. I assume the clightning backups are better, as they don't require a closing of all channels, but besides this, any other benefits?
+15:44 <cdecker> Yes, you don't rely on your peer to close the channel for you in case of a restore (which is how SCB works)
+15:47 <cdecker> Re watchtower: yes, the guys at the eye of satoshi (TEOS) built their watchtower on top of c-lightning first (https://github.com/talaia-labs/python-teos)
+17:22 <fiatjaf2> how can I debug "no connection to first peer found" when using sendonion?
+17:22 <fiatjaf2> what is this connection?
+17:22 <fiatjaf2> I can't inject printf statements inside the codebase
+17:33 <fiatjaf2> need some basic instructions on how to debug these C structures
+19:06 <HelloShitty> cdecker: thanks for the explanation. I was away
+19:11 <HelloShitty> So, with this plugin running, is it pretty safe to open a larger channel and rest assured that if anything goes wron, I'll still be able to recover any funds in this channel?
+19:13 <HelloShitty> I'm running this node on a laptop and the database is in an HDD. It's an external HDD which I think are safer to prevent data loss/corruption. I know SSDs have this kind of time life measured in TBW (Tera bytes written) and after that mark has been taken, data loss/corruption becomes more likely
+19:13 <HelloShitty> An as HDDs are mechanic, they might last longer until you start getting problems
+19:16 <HelloShitty> nibbier: my backup file with 2 days old has already 544Mb
+19:16 <HelloShitty> It's growing fast
+19:24 <nibbier> HelloShitty: https://github.com/lightningd/plugins/issues/192 - as also mentioned in the chat here, cdecker seems to have a plan on this already.
+19:25 <HelloShitty> let me take a look there
+19:33 <HelloShitty> I just left my contribuition there
+19:33 <HelloShitty> Letting them know that in my case, the backup file is in an ext4 file system which supports files bigger than 2Gb
+19:34 <HelloShitty> Let's see if I don't have problems with my node

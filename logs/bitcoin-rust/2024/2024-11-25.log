@@ -1,0 +1,71 @@
+02:34 <andytoshi> Ademan: yeah, definitely allowed
+02:34 <andytoshi> the issue with the current algo in master is that it's recursive, and is tied to the recursive TapTree type, which is unable to keep track of control blocks
+02:35 <andytoshi> so instead we punt the control-block stuff (and some other stuff) to rust-bitcoin, which is (a) really inefficient since rust-bitcoin has this weird-leaf-to-contro-block map we don't need, and (b) makes for an incomprehensible API
+02:37 <andytoshi> Ademan: basically, i went to start working on making a nice iterator API where you can iterate over each leaf and get its control block, script, miniscript, etc. but then to do this I realized i needed to tie the hash of each node to the node itself. and because of stupid rust API limitations (the TapTree type itself does not reqeuire Pk: ToMiniscriptKey but computing control blocks or scripts 
+02:37 <andytoshi> does require this), i found that this would involve putting an Arc<Mutex<Hash>> onto every node
+02:38 <andytoshi> and also I needed parent links for each node in the tree. but then i needed weak arc pointers. and to traverse i needed to constantly be upgrading the arcs
+02:38 <andytoshi> and i can't project through mutexes or upgraded arcs (i.e. i can't return references to them)
+02:39 <andytoshi> so, i realized this all would be solved if i threw away the recursive TapTree type and replaced it with a flat type that internally held each node in a vector. this would also be faster to construct, derived trait impls (esp Drop) would not be recursive so i didn't need to worry about stack blowouts, the depth of the tree would be easy to check at construction time
+02:39 <andytoshi> and importantly, i needed only one Arc<Mutex> to hold the whole tree
+02:39 <andytoshi> but
+02:39 <andytoshi> replacing the whole data structure required that i replace all the constructors
+02:39 <andytoshi> including the huffman one
+02:40 <andytoshi> having said all this, it's not hard for me to reorder the tree after construction. the hard part is figuring out how the original ordering was actually defined
+02:40 <andytoshi> i'll put some more work into this, and see if i can't avoid the breakage
+18:27 <SmithRoger> Hey guys, I'm trying to learn how to use the rust-bitcoin library for the first time. I'm going to redo an exercise done in shell on Bitcoin Dev launchpad. I need to connect to the node and look for a specific block, but I didn't understand or found how to make this connection with the lib. Do I need to mount the rpc with another library?
+18:32 <andytoshi> yeah -- rust-bitcoin has no network stuff. you can use rust-bitcoincore-rpc which should work for you, though it's no longer maintained. we have a replcement we're working on but i don't think it's ready
+18:39 <sanket1729_web> Is this channel logged? andytoshi just me (sanket1729) some discussion about TaprootBuilder::with_huffman_tree from Ademan
+18:40 <SmithRoger> Thank you very much andytoshi
+18:41 <andytoshi> sanket1729_web: the /topic says "channel logs forthcoming" :(
+18:41 <andytoshi> oh wait
+18:41 <andytoshi> https://gnusha.org/bitcoin-rust/2024-11-25.log
+18:41 <andytoshi> lemme update the topic with that
+18:41 -!- andytoshi changed the topic to: Discussion of rust-bitcoin, rust-lightning and related crates | For rust-miniscript see ##miniscript | For general bitcoin discussion #bitcoin | Logs at https://gnusha.org/bitcoin-rust/
+18:42 <sanket1729_web> Nice
+18:43 <sanket1729_web> So, I think Ademan is asking about TaprootBuilder::with_huffman_tree and the changes andytoshi is planning to do are on rust-miniscript repo.
+18:44 <sanket1729_web> I don't think we are planning on changing that?
+18:46 <andytoshi> sanket1729_web: yes, i am planning to change it
+18:46 <andytoshi> i have to change it because it's a constructor for TapTree, so any changes i make to TapTree will be reflected there
+18:46 <andytoshi> and yeah, we should probably be in ##miniscript for this discussion ... but i think here is fine
+18:49 <sanket1729_web> What changes are you planning to make to TapTree? I don't see how any change there can affect the ordering the leaves from huffman encoding. There is only one way to encode the tree optimally with binary heap method.
+18:50 <sanket1729_web> The data structure for TaprootSpendInfo will change, but the ordering of the leaves and tree strcture should remain the same? Since there is only one optimal structure for leaves with given odds
+18:52 <sanket1729_web> As in, the bitcoin address and spending control block data should be the same.
+18:53 <sanket1729_web> We should also check that sorting in the binary heap is stable sort. (meaning gives the same output always for equal values of weights)
+18:54 <sanket1729_web> Might be simpler to discuss after you open the PR.
+18:55 <andytoshi> sanket1729_web: there is not only one way if leaves have the same weights
+18:55 <andytoshi> and even if all the leaves have different weights, it can happen that internal nodes have the same weight
+18:56 <andytoshi> i suspect the binaryheap is not stable ... the docs don't say it will be stable https://doc.rust-lang.org/std/collections/struct.BinaryHeap.html
+18:57 <sanket1729_web> We can add leaf_hash to the Ord operate of <(wight, leaf_hash)> to get a stable ordering. But this will be breaking change....
+18:57 <Ademan> oooh that's a good point, even if I kept my own copy of the current algorithm, I could still end up in trouble
+18:58 <Ademan> that sounds sane to me, especially if andy is already going to break the API
+18:58 <andytoshi> sanket1729_web: oh, that's a good idea (assuming we are willing to break at all)
+18:58 <andytoshi> although it may be hard to come up with a leaf hash, since this constructor does not assume Pk: ToPublicKey. but i think i can figure something out
+19:00 <sanket1729_web> Ademan: In this long run, I think you should use output descriptors. They are the recommended way to do backups. We will always guarantee that descriptor will always resolve to the same address! Otherwise it would be critical bug on our side.
+19:05 <Ademan> sanket1729_web: thanks but I don't think backing up descriptors is feasible in my particular use case. I'm precomputing a massive tree of transactions with a potentially huge tap tree per-transaction.
+19:06 <andytoshi> how are you backing up the policies that you expect to compile consistently?
+19:06 <andytoshi> or are they being programmatically generated somehow?
+19:07 <Ademan> yeah generated
+19:11 <Ademan> I have some more boring code to write after work (tonight?) and then I can share and talk a bit more concretely about it
+19:12 <Ademan> I want to prove the concept to myself before I potentially embarass myself haha
+19:12 <sanket1729_web> I reviewed the code for BinaryHeap, and it appears to be stable. The same order of operations will result in the same output. But there is no mention in the docs about this being stable
+19:13 <andytoshi> Ademan: wait, i might be confused about what function you're using ... are you using rust-bitcoin's TaprootBuilder huffman tree function?
+19:14 <andytoshi> or the one in the rust-miniscript compiler?
+19:15 <andytoshi> the rust-miniscript one is the one i plan to break. the rust-bitcoin one shouldn't change (and i'll bet that stdlib's BinaryHeap won't ever change, because if it's stable now then peoople will complain if it stops being stable0
+19:18 <sanket1729_web> ooh, we are not relying on equal values!!! Our binary heap is on tuple BinaryHeap::<(Reverse<u32>, NodeInfo)
+19:19 <sanket1729_web> We should be good, even if two leaves have the same odds, they will be deterministically sorted because they have different NodeInfo (merkle hash)
+19:19 <sanket1729_web> Unless they have the same hash, in which case they are the same and it does not matter
+19:21 <sanket1729_web> And for rust-miniscript, we have always been saying that the compiler output is not guaranteed across versions, or even the same version across runs. We encourage users to compile once and use the compiled descriptors for backups.
+19:21 <Ademan> andytoshi: ah! yeah no I'm using TaprootBuilder
+19:22 <sanket1729_web> Ademan: you are good. We should never change that. There maybe breaking changes to API, but we should make sure that the tree created from huffman_tree should remain the same
+19:23 <Ademan> I was confused by your comment earlier about "the compiler output is not stable and has no stability guarantees even with same version on same system" but I assumed you were saying by analogy I shouldn't rely on TaprootBuilder being stable heh
+19:23 <sanket1729_web> andytoshi: I think this means manually implementing Ord(as it currently implemented) to future proof against breaking it
+19:24 <sanket1729_web> #[derive(Debug, Clone, PartialOrd, Ord)]
+19:24 <sanket1729_web> pub struct NodeInfo {
+19:24 <sanket1729_web> If we change this struct, things will break badly and auto-derive breaks, things can break badly
+19:26 <sanket1729_web> Ademan: Thanks for bringing this up, highlighted more areas in taproot APIs that we need to careful about
+19:28 <andytoshi> sanket1729_web: yep -- good call. we should make NodeInfo in rust-bitcoin explicit. i'll open an issue
+19:28 <andytoshi> Ord in NodeInfo*
+19:28 <andytoshi> and for the compiler, i'll try to do something similar to help make this deterministic
+19:28 <andytoshi> but i will break it relative to its current behavior :P
+19:29 <sanket1729_web> I think our compiler can break. Our stance has always been "We make best effort to make it deterministic, but don't guarantee it".
+19:30 <andytoshi> https://github.com/rust-bitcoin/rust-bitcoin/issues/3654

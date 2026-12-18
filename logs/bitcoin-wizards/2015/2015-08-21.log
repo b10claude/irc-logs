@@ -1,0 +1,267 @@
+00:17 <rusty> gmaxwell: regarding your "publish weaker blocks" idea for network compression; I'm considering the bootstrap problem.  If you set the "weak block" threshold at 1/20th of the current diff target, it might be a long time before it's useful, especially if miners wait for other miners to jump first.
+00:18 <rusty> gmaxwell: wondering if there's a sane way for the network to agree on a target over time, even if it ratchets to 1/20th eventually.
+00:19 <gmaxwell> rusty: sure you just do what p2pool does, target a share rate. (or even a max of of a rate from time and a rate from orphans)
+00:22 <rusty> gmaxwell: am looking at p2pool source now...
+00:30 <rusty> gmaxwell: hmm, can't immediately see who sets the target for p2pool.
+00:30 <jtimon> runeks: you may want to take a look at https://github.com/haskoin/haskoin (from what I've heard, the main author learned a lot doing it and even found bugs in Bitcoin Core while doing so, but he himself  doesn't recommed it as a safe implementation due to the potential for consensus fork bugs)
+00:34 <rusty> gmaxwell: perhaps it's enough to have a tolerance factor of 2.  Each node accepts blocks 2x weaker than it would use itself.  Then have some handwavy average over the last 100 real blocks and aim for 30 seconds per weak block.
+00:35 <gmaxwell> rusty: it starts off at something stupidly low and increases like bitcoin's difficulty does, until it gets to a 30s block.
+00:36 <jtimon> runeks: you may want to watch sipa's explanation on why "the implementation is the specification" and the reasons to separate libconsensus: https://youtu.be/l3O4nh79CUU?t=764
+00:36 <rusty> gmaxwell: sure, but there has to be consensus, otherwise you send me a block I consider too weak (and discard), and then you refer to it in your next block...
+00:39 <gmaxwell> rusty: indeed, it can be done without one, but I've not given it much thought.
+00:40 <rusty> gmaxwell: I think having a separate threshold for "I'll relay this" vs. "I'll refer to this" works to paper over consensus issues.
+00:40 <gmaxwell> rusty: e.g. accept ones that are half as good as the ones you've seen suggest it should be.
+00:40 <gmaxwell> but don't relay.
+00:40 <gmaxwell> right.
+00:40 <rusty> gmaxwell: no, relay, but don't use.
+00:41 <gmaxwell> Oh I see. right.
+00:41 <rusty> gmaxwell: thanks, I'm happy now.  I think this is complementary to IBLT, but far simpler and may get us the bulk of the gains.
+00:41 <rusty> gmaxwell: it also seems to allow a new form of SPV mining, for better or worse?
+00:42 <rusty> gmaxwell: One concern: not sure that miners will be incentivized to broadcast weak blocks themselves.
+01:06 <jtimon> rusty gmaxwell didn't followed the full conversation but it seems you are talking about some kind of enforced p2pool, am I correct?
+01:07 <rusty> jtimon: not quite, but gmaxwell suggested reusing the approach for block transmission. ie. "this block is just like <previous weak block> with following changes".
+01:07 <rusty> jtimon: reduces latency for block upload/download and is pretty simple.
+01:08 <rusty> jtimon: if you wanted to interpret the cb this could turn into p2pool, I think.
+01:09 <jtimon> I don't deeply know p2pool but what you are saying sounds just like the little I know about p2pool
+01:10 <jtimon> oh, I think I see the difference: they're sharing these partial blocks but they don't share the reward of the "full blocks" they find individually
+01:11 <rusty> jtimon: yeah, exactly.  Though if they want to reward share that'd be up to them, right.
+01:12 <jtimon> ok, thanks, yeah  I like this a lot, it completely lacks the "uniform mining policy" concerns I have about IBLT
+01:14 <rusty> jtimon: no, it has the same issue.  If you're mining differently from everyone else, your blocks don't compress at all.
+01:15 <rusty> jtimon: and IBLT can be layered on these blocks like anything else, of course.
+01:15 <jtimon> but the inter-block synchronizations don't rely on common policy at all, one partial block can be completely different from the previous one and that's fine, no?
+02:10 <rusty> jtimon: sure, but it takes more bandwidth to communicate a completely different block.  Exactly like IBLT.
+02:12 <jtimon> but if partial block A and partial block B are completely different and final block C is a subset of A + B, we're fine, right?
+02:14 <jtimon> I don't know much about IBLT but I'm assuming that whatever is equivalent to those partial blocks...once one is A, the next cannot be B, but rather A + B
+02:16 <jtimon> I assume instead of partial blocks IBLT has "synchornization steps" or something of the short
+02:16 <jtimon> I mean, maybe even if I'm right it doesn't make much difference in practice
+02:21 <rusty> jtimon: IBLT encodes against the mempool, so the closer a peer's mempool is to block, the smaller it can be.  THis encodes against previous weak blocks, which is effectively encoding against the other miners' mempools, so same problem?
+02:25 <jtimon> I think I see the hidden assumption I'm making
+02:26 <jtimon> with IBLT I have an incentive to make my own mempool similar to other miner's mempools to make "sync steps" (do they have a name?) faster, right?
+02:27 <jtimon> rusty: but with quasi-p2pool (does it have a name?) that's not necessarily true
+02:28 <jtimon> I could have my own mempool with my own eccentric policy and an auxMempool with transactions I've seen from other miners that I don't want to include in my own block for whatever reason
+02:29 <jtimon> maybe IBLT can somehow use 2 mempools as well and then all my "uniform policy" concerns are gone as well
+02:29 <jtimon> rusty: does that make sense?
+02:31 <rusty> jtimon: ok, if you're "weird-mining", weak blocks is worse for you.  When you send out your block, you need to full-encode any txs which haven't been seen in a weak block, right?
+02:32 <rusty> jtimon: with IBLT (at least, as I proposed it), it's slightly better if it's in others' mempool, because the encoding is more complex.
+02:33 <jtimon> yes, but if I've created a weak block with my "weird mining policy" then all the other miners have seen my transactions (or a subset of it) when I relay my full block
+02:33 <rusty> jtimon: first, it says "here's the lower fee-per-byte" threshold.  Then it says "but here are the txs which I included despite being below that".  That last one is encoded compactly, as ~log2(num-txs-in-mempool) bits.
+02:34 <rusty> jtimon: only if you made a weak block, say 5% of hash power.
+02:34 <jtimon> 5% or just luck
+02:34 <rusty> jtimon: yeah :)
+02:35 <rusty> jtimon: but even with 5%, it's probably only got 1/2 the transactions in it you do now.
+02:35 <jtimon> but there's also transactions above the fee threshold that I don't want to include, by not including them in my own mempool I'm being penalized in each IBLT sync step
+02:35 <rusty> jtimon: oh, sorry, there's also "here's the ones which are over tx threshold, which *aren't* in"
+02:36 <rusty> (same encoding style)
+02:37 <jtimon> ok, the difficulty target is to produce 1 weak block per 30 seconds, right? (that's where the 5% comes from? [30 seconds = 30% of 10 minutes)
+02:37 <rusty> jtimon: yeah, p2pool uses 30 seconds, it seems reasonable as a first guess.
+02:38 <jtimon> ok, so in your current IBLT design there's actually 2 mempools: one for synchronizing and the one that I'm going to actually use to produce my own block, correct?
+02:38 <jtimon> sorry, 30 seconds = 5% of 10 minutes
+02:39 <rusty> jtimon: my simulator only has one mempool,  but you're right; there's no real reason for them to be the same.
+02:39 <rusty> jtimon: doublespends are the obvious candidate for the second mempool.
+02:40 <rusty> jtimon: but any miner doing tx filtering would want them to go into the second mempool, too.
+02:40 <jtimon> not just double-spends, anything that other miners want my I don't
+02:40 <jtimon> s/my/but
+02:41 <rusty> jtimon: yeah...
+02:41 <jtimon> ok, and you sync both with the other miners, cool
+02:42 <jtimon> if you do that separation all my "uniform policy" concerns are gone
+02:43 <jtimon> mhmm, an attack comes to mind...what if I'm not even a miner but I pretend to be so that other miners have to IBLT sync transactions that nobody else wants?
+02:44 <jtimon> note that it doesn't apply to quasi-p2pool (seriously let's name this) because you can't prodce weak blocks without hashpower
+02:47 <rusty> jtimon: IBLT is only between peers, it gets re-encoded if necessary.  That's OK, because it's fast.
+02:48 <rusty> jtimon: you doing a running guestimate on how similar your mempool is to the peer, and set the IBLT size based on that (plus some margin).
+02:48 <rusty> jtimon: the IBLT basically gives you a redundant encoding if there are a few missing/extra txs basically.  But it only seems about 45% efficient, so you don't want too many...
+02:49 <rusty> * 45% result very very preliminary, take as a ballpark!
+02:50 <jtimon> ok, then if an incentive for a uniform mempool is unavoidable with IBLT, I defintely prefer quasi-p2pool over IBLT
+02:51 <rusty> jtimon: I prefer quasi-p2pool because it has additional side effects, like 0 conf implications and SPV fee estimation (with block order changes), and it's easier to implement :)
+02:54 <jtimon> yeah, it's also easier to estimate double-spend risks with that. I remember someone asking about estimating double-spend risks and me answering something along the lines: "p2pool blocks can be an interesting source for data, it would be better if p2pool was somehow enforced among the centralized pools and solo miners"
+02:55 <jtimon> but I was wondering if using a mempoolView = myMempool + otherMinersMempool in IBLT could solve my uniform policy concerns (it seems it can't from what you said earlier)
+03:04 <rusty> jtimon: there are several kinds of uniform policy concerns, right?
+03:05 <rusty> jtimon: if you (a miner) include a tx nobody else has, any encoding will hurt you.
+03:06 <jtimon> yep, with both approaches
+03:06 <rusty> jtimon: if you only include txs which are in mempools, but most not in others blocks (eg, larger priority area than normal, or spam filtering) then weak-blocks hurts you badly, and iblt only hurts you very very marginally (eg. 6000 txs from a 1M tx mempool => 15k)
+03:07 <jtimon> but if you don't want to include txs that everyone else want to include IBLT penalizes you but quasi-p2pool doesn't
+03:08 <rusty> jtimon: only if you use a strict subset: if you don't include some of those txs and that leaves room to include others....
+03:08 <rusty> jtimon: then see above...
+03:09 <rusty> jtimon: if you only include a subset, quasi-p2pool is great, and iblt costs you *20 bits* per tx you don't include.  Say, worse case, 15k.
+03:10 <rusty> jtimon: I really tried hard to get the non-uniformity penalty for IBLT down low, and I think I've achieved it to the point that it's noise.
+03:10 <rusty> jtimon: (Side node: I'm assuming that we eventually have a canonical block ordering, which makes encoding for both IBLT and quasi-p2pool cheaper).
+03:18 <jtimon> it's not a subset not a superset: there will be transactions that I only want to include and txs that everybody wants to include but I don't
+03:19 <jtimon> we have 2 cases here:
+03:19 <jtimon> 1)  transactions that I only want to include
+03:19 <jtimon> 2) txs that everybody wants to include but I don't
+03:19 <jtimon> 1) seems bad for both quasi-p2pool and IBLT
+03:19 <jtimon> 2) is far worse for IBLT than for quasi-p2pool
+03:19 <jtimon> did I get it right?
+03:25 <rusty> 3) some txs I don't want to include, some I want to add.
+03:27 <rusty> and it's not "far" worse.... the cost is log2(txs-in-mempool) * txs-you-want-to-exclude.
+03:27 <rusty> (3) is what I'd expect if blocks are full.
+03:28 <jtimon> I don't undesrtand 3
+03:28 <rusty> jtimon: say mempool is overflowing.  You don't take some txs, so now you can fit others?
+03:29 <rusty> jtimon: s/mempool/blocks/
+03:29 <jtimon> yes, that's still 1, no?
+03:29 <rusty> It's 1 *and* 2.
+03:29 <jtimon> ??
+03:30 <jtimon> let's replace you and me with miner A and B, please
+03:30 <rusty> OK :)
+03:30 <jtimon> tx1 would be included by miner A but it doesn't fit, since B exlcluded other txs, tx1 fits in miner B block
+03:31 <jtimon> let's say miner A follows the majoritary policy
+03:31 <jtimon> then tx1 is just case 1 for miner B
+03:32 <jtimon> what am I missing?
+03:32 <rusty> jtimon: Yep.  Cost for Qp2POOL == sizeof(tx1).  Cost for IBLT ~= 20 *bits*.
+03:34 <rusty> jtimon: case 2.  Cost for QP == 0 (you just don't include it).  Cost for IBLT ~= 20 bits.
+03:34 <jtimon> ok, so case 1 for B is worse with qp2pool than for IBLT, but case 2 for B is worse for IBLT than for qp2pool
+03:34 <rusty> jtimon: yeah... but 1 is much worse, 2 is marginal.
+03:34 <jtimon> I think I get it
+03:35 <rusty> jtimon: of course, this is assuming that for IBLT you do the "two mempools" thing.  Which I think is sensible.
+03:35 <rusty> jtimon: ... but it's not entirely trivial to code this up.
+03:36 <jtimon> ok, that makes sense, these conclusions were surprising without the 2 mempool thing
+03:37 <jtimon> well, I was much more worried about the policy uniformity than about code complexity, it seems the 2 mempool thing solves my concerns after all
+03:38 <jtimon> also, you're the one coding IBLT, it is you who eat the complexity costs, not me, not worried at all ;)
+03:38 <jtimon> </bad joke>
+03:40 <jtimon> gavinandresen: my "uniform policy" concerns about IBLT are gone, see above
+06:17 <kang_> Bitcoin can be scaled by changing the behavior of wallets towards deferred transactions using DKG threshold crypto
+06:17 <kang_> If we have an unbroadcasted transaction paying A to B, and A's private key becomes unusable thereafter, then without relaying the transaction, B has the power to show it can claim the coins at address A by relaying this transaction.
+06:18 <kang_> Anyone willing to hear it out?
+06:35 <gmaxwell> kang_: sounds like you're going to reinvent duplex payment channels.
+06:35 <gmaxwell> (but sure, go through it!)
+06:36 <kang_> Ah, let me read on duplex payment channels first then.
+06:53 <jtimon> kang_: do you have a link to read about "DKG threshold crypto"
+06:53 <jtimon> ?
+06:55 <jtimon> oh, gmaxwell bidirectional payment channels?
+07:04 <Taek> I know a while ago you guys were searching for a better term than 'two way peg'. Is 'duplex peg' potentially better? (not quite related)
+13:59 <kanzure> someone bothered to describe a web-of-trust "real people" approach to dynamic membership consensus http://ashes.network/ashes.pdf
+14:32 <tromp_> Taek, i find duplex to be much less descriptive than two-way :(
+15:22 <kanzure> "c implementation of Agrawal-Kayal-Saxena (AKS) primality test algorithm" https://github.com/tingliu/aks-primality-test
+18:41 <btcdrak> Would I be making a complete ass of myself to propose something like https://gist.github.com/btcdrak/1c3a323100a912b605b5 as rough a idea for block size limit resizing?
+18:44 <rabidus> why you picked your 8mb maximum block?
+18:45 <btcdrak> completely randomly based on the fact Chinese miners have expressed extreme consternation against anything more than 8MB. I have no strong opinions, but I propose a limit so it can become a talking point to keep, alter or remove.
+18:46 <btcdrak> similarly increasing immediately to 2MB is chose as a peace pipe. It is also not essential to the proposal.
+18:51 <gmaxwell> I'd drop the immediate increase, I think thats an olive branch that doesn't help.  The updates may be two frequent because they don't allow for planning thats tricky.
+18:51 <gmaxwell> The issue is that in business I would always have to provision assuming that it could become the maximum very quickly at any time (unless I retain enough hashpower to personally stop it)
+18:52 <gmaxwell> in your scheme you need to make the block invalid if it fails. Otherwise I can always _try_ to vote for a huge increase at no cost to myself.
+18:52 <warren> btcdrak: "Chinese miners have expressed extreme consternation against anything more than 8MB."  ..... URL?
+18:55 <gwillen> gmaxwell: the 2MB initial seems harmless enough; do you really think it would not be a useful peace offering?
+18:55 <c0rw1n> is there anything technical that makes it really really hard to up the limit to like 4 megs ?
+18:56 <gmaxwell> My comment was basically that no one would find it a useful peace offering. I agree it's not so harmful (though perhaps more than you're thinking as it forstalls any fee market further, perhaps by years-- which makes running into a limit more scary and dangerous as time goes on)
+18:57 <kanzure> when you mention fee markets i have generally assumed that you are talking about "making sure that things like fee estimation are actually happening" in terms of more local timespans and things like "paying for decentralized security" for longer timespans. but this might be a poor interpretation.
+18:58 <btcdrak> warren: multiple sources, I would need to go digging. It was expressed on the mailing list a few times and hinted at again today by Yifu. Maybe I am embellishing a little, but they certainly were not happy about going over 8MB. Remember the discussions with f2pool's wangchen on the list?
+19:00 <btcdrak> gmaxwell: Yes, I thought the block failing was implicit in my text. I will clarify.
+19:00 <btcdrak> gmaxwell: do you think a larger window than 2016 blocks?
+19:01 <gmaxwell> I don't know that if its tidly solvable.
+19:01 <gwillen> gmaxwell: I can't read the minds of gavin/mike/redditors but my intuition is that at least some people will be more pacified by an immediate bump even if it has no long-term consequence
+19:02 <btcdrak> kanzure: Maybe I need to elaborate, I am referring to healthy competition for blockspace that will promote transaction fees necessary to replace blocksubsidy over time.
+19:02 <gwillen> (and then at least that's one less thing people can tar the proposal with)
+19:03 <gmaxwell> gwillen: hm. that doesn't exactly comfort me (e.g. would they be immediately appeased because they believe that they can later argue that we're commited to make further bumps as jeff has? --- like how US has copyright with limited terms)
+19:03 <gwillen> I think it's more emotional than that
+19:04 <gwillen> plus, at least with the Reddit crowd and other ill-informed sorts, "Bigger blocks now" is what they're looking for, without thinking too hard about complex proposals
+19:05 <btcdrak> gmaxwell: I dont think I am sufficiently qualified to make a technical judgement there, but my reading politically is the community wants to see some kind of commitment to extending size. I'm perfectly happy not to include an initial bump because once the hard fork took place, miners could take control of matters according to the algo.
+19:06 <gmaxwell> btcdrak: well they can't because you also put the floor at 2mb.
+19:07 <btcdrak> It's a very rough idea, I just wanted to float it as a rough idea and see if it can be polished. the floor is means to be a maxsize = 2mb. If you feel suffiently strong about it I can remove the limits entirely.
+19:07 <gmaxwell> so imagine, (I agree this is not the most likely case) that demand doesn't go above the current 500k level. This means miners will lack an in protocol mechenism to coordinate a lower size that results in fee pressure, and instead leaves the situation where a single miner can clear the market every time they find a block. :(
+19:07 <btcdrak> you are right, I'll remove it. it's an unncessary talking point over the main concept of the proposal.
+19:07 <gmaxwell> I wish hashtree membership proofs weren't so large with respect to N for small N.
+19:08 <kanzure> ooh clearing the market is a neat side effect
+19:08 <kanzure> or, direct effect
+19:08 <gmaxwell> btcdrak: if you find a push that suggests adding it back, don't hesitate due ot me.
+19:09 <gmaxwell> I wish hashtree membership proofs weren't so large with respect to N for small N.  Otherwise I'd love to have a proposal where miners commit to hashtress of the transactions they know, and then the winning block hash proportioanl selects a subset of the limited transactions in a fee weighted way, to become official.
+19:10 <btcdrak> gmaxwell: what about the upper limit, should I get rid of that too?
+19:12 <gmaxwell> there needs to be a software engineering target, otherwise that issue of having to privison for the worst case becomes intractable.
+19:12 <gmaxwell> at 10%/2016 you can get into sizes that will overflow your integer types faster than many users upgrade software.
+19:15 <btcdrak> again 10% was just a random starting point to get things going. I am sure there is a scientific way to reach an ideal number.
+19:21 <gmaxwell> oh proportional right.
+19:21 <gmaxwell> So proportional has a problem that even with isotropic fees, it's never a win to increase the size.
+19:22 <gmaxwell> If you go work through the algebra you'll see that the decreae in chance of finding a block offsets the increased transaction count you can include.
+19:22 <gmaxwell> Thats why my proposal suggestion was quadratic.
+19:44 <tromp_> btcdrak: isn't the cost to vote toward +10% negligible?
+19:45 <btcdrak> there is no cost to vote down.
+19:45 <tromp_> roughly 90% of all blocks beat the difficulty target by at least 10%
+19:46 <tromp_> that's a lot of free upvotes
+19:48 <tromp_> potential upvotes to be precise
+20:36 <btcdrak> tromp_ what if we base the penalty as a percentage above a moving average of the last 144 blocks or whatever.
+20:39 <tromp_> then even if a miner likes to go +10%, i doubt she'lll refrain from publishing her solved blocks that are sub-avg difficulty.
+20:41 <tromp_> you can simplify your scheme to just 3 votes, -10%, 0, +10%
+20:42 <tromp_> you can tweak your def. so that the +10% vote is only possible for some X% of blocks
+20:43 <tromp_> X=90 appears far too generous
+20:44 <kanzure> "Limits on fundamental limits to computation" http://arxiv.org/abs/1408.3821
+20:45 <tromp_> but setting X=30 for instance is similar to allowing votes for -3%,0,+3% with no restriction on votes
+20:46 <tromp_> so your voting restriction looks like a unneccesary diversion
+20:46 <kanzure> table 1 is neat
+22:45 <Taek> fwiw I'm also against an immediate increase to 2mb. At 500k blocks there is a lot of headroom for growth, and as we've seen infrastructure for dealing with a fee market won't be put in place until people are suffering for the lack of it
+22:46 <Taek> similarly I'm against any sort of large 'jump' in the blocksize, as that would completely remove all fee pressure and give an unrealistic impression of how necessary fee-market infrastructure is
+22:46 <Taek> if the block size is to have some way to increase, it should be in numerous small steps
+22:48 <Taek> <tromp_> roughly 90% of all blocks beat the difficulty target by at least 10%
+22:48 <Taek> <tromp_> that's a lot of free upvotes
+22:48 <Taek> my understanding is that you need to commit to the increased target before mining
+22:48 <Taek> which means you are definitely giving up a portion of your expected revenue
+22:48 <Taek> no free votes there
+22:49 <tromp_> miners are not gonna do that:)
+22:50 <Taek> " ensures the mining community will collude to increase it only when there is a clear necessity"
+22:50 <tromp_> also, there is no way i can see to make such a commitment
+22:51 <Taek> you'd have to add a flag/field somewhere, probably in a txn
+22:54 <tromp_> that's one hardfork just to enable voting on another hardfork. never gonna happen
+22:55 <Taek> at that time, the voting is a part of the protocol as much as the difficulty change is, it's no longer a hardfork to increase the size by then
+22:55 <Taek> it's just 1 hardfork to add the new rules (correct me if I've misunderstood)
+22:57 <tromp_> oh, the vote commit can be a soft-fork
+22:58 <tromp_> but then instead of commit to increased difficulty, it would be simpler to vote by burning part of block reward?!
+22:58 <tromp_> if you want votes to have a real cost
+23:04 <Taek> one thing that is bothering me about this proposal is that volume of txns and fees doesn't relate in any way to the strength of the infrastructure
+23:04 <Taek> if Bitcoin can only safely tolerate 3mb blocks, $40 txn fees aren't going to change that
+23:05 <kanzure> but who argued that it would change it?
+23:06 <kanzure> or not who, but which argument
+23:06 <phantomcircuit> Taek, there seems to be a huge amount of confusion around how fees work in relation to full nodes
+23:06 <Taek> phantomcircut: confusion on my part, or in general?
+23:06 <phantomcircuit> in general
+23:07 <phantomcircuit> i've talked with a number of people who seemed to genuinely believe fees went to node operators
+23:07 <kanzure> perhaps they thought that only miners ran nodes (and that miners ran nodes at all)
+23:07 <phantomcircuit> possibly
+23:08 <phantomcircuit> either way the entire discussion is tainted by the widespread misunderstanding of fees
+23:08 <kanzure> i am still trying to parse the argument that taek is trying to reply to
+23:09 <kanzure> it would seem to be something like "high transaction fees indicate that the block size can be safely increased" but i don't think anyone has argued this
+23:09 <kanzure> or rather, i haven't seen that argument (trying to not point fingers etc)
+23:09 <Taek> kanzure: my understanding was that the proposal by btcdrak was to give a method for increasing the block size limit - which to me had an implicit argument that the limit should be based on the fee volume
+23:09 <phantomcircuit> <tromp_> also, there is no way i can see to make such a commitment
+23:09 <phantomcircuit> it's actually very easy to implement as a hardfork
+23:10 <phantomcircuit> the flexcap proposal requires a hard fork to allow larger blocks anyways
+23:10 <phantomcircuit> so that doesn't much matter
+23:10 <kanzure> Taek: ah thanks
+23:10 <phantomcircuit> you can also implement the entire thing as a soft fork with extension blocks
+23:11 <phantomcircuit> out of all the proposals i believe extension blocks and/or flex cap are the only ones that actually make any sense
+23:11 <kanzure> i have lost track- which is saying a lot. i think i have seen >50 proposals at this point.
+23:11 <phantomcircuit> Taek, ah yes, that's very true
+23:12 <phantomcircuit> fundamentally the issue is that the constraint on the blocksize limit is not something that can be reasonably derived from anything in the system
+23:12 <phantomcircuit> it's the cost per compute time
+23:12 <kanzure> i think i saw a flexcap and fee penalty or fee redistribution or reward redistribution proposal that didn't get completely demolished immediately
+23:13 <kanzure> phantomcircuit: go on
+23:13 <phantomcircuit> kanzure, that's it really
+23:14 <Taek> the block size limit is necessary because of network constraints, and (assuming network constraints disappear) computing constraints
+23:14 <phantomcircuit> the only way to track cost of compute time is to do a bunch of hard forks to change the limit as people agree the cost has gone down
+23:14 <Taek> *node computing, not mining
+23:14 <kanzure> "use an even lower max block size" could work for a goal like "keep this value as low as possible" as sort of a systemic axiom, but then you have to figure out why more than 1 byte or 100 kb
+23:14 <phantomcircuit> which is super lame
+23:14 <phantomcircuit> and almost certainly not a good plan
+23:15 <phantomcircuit> fees give us a proxy for demand, but there is no proxy for what a reasonable supply size is
+23:15 <phantomcircuit> and either way
+23:15 <kanzure> someone was saying "i suspect the demand for blockchain capacity is practically infinite" and yes i would love to dump a few billion transactions into the blockchain per day thanks for asking
+23:15 <Taek> I am okay with using limited projections. IE: we assume that network bandwidth will grow by 17% annually for at least 5 more years
+23:15 <phantomcircuit> anything more than linear growth in block size will cause a growth in the total time to validate which exceeds moores law significantly
+23:16 <phantomcircuit> bandwidth is a great example of this
+23:17 <phantomcircuit> if bandwidth is growing 17% annually then the total size of the blockchain should not grow more than 17% annually
+23:18 <phantomcircuit> so the blocksize should be limited to 148kB
+23:26 <phantomcircuit> 46 GB * 0.17 / 365.25 / 24 / 6 ~= 148kB
+23:42 <Taek> phantomcircut: where does 46GB come from?
+23:43 <Taek> I don't know if it's been brought up recently, but I would be in favor of a soft-fork that eliminates the need for IBD for all blocks before height X
+23:43 <Taek> for example, 250,000
+23:44 <Taek> there would be an explicit utxo-set that you start with, and then you could never reorg beyond 250,000 blocks
+23:44 <Taek> it's not subjective because 250,000 is a set number
+23:45 <TD-Linux> Taek, 46GB is the total size of the blockchain currently
+23:45 <belcher> is there a central page with all the anti-bitcoinxt arguments
+23:45 <belcher> could be useful for linking, if not it may be worth creating one on the bitcoin wiki?
+23:46 <Taek> belcher: I don't think so. Such a page would probably be seen as highly antagonistic and may not be beneficial to the politics of the situation
+23:47 <belcher> naturally it would be antagonistic, but with all the misunderstandings floating around it might still be useful
+23:47 <belcher> iv genuinly seen people on reddit who were not aware it was a matter of tradeoffs, and who were interested in learning more about the other side
+23:47 <kanzure> "yes i wouldn't want to intrude on the rhetoric or anything"
+23:48 <Taek> belcher: there is this: http://rusty.ozlabs.org/?p=535
+23:49 <kang_> belcher: https://bitcointalk.org/index.php?topic=1154262.0
+23:49 <Taek> if you want people to listen to you, you have to convince them  that you think they are intelligent and that you respect their existing opinions
+23:50 <belcher> ty
+23:53 <warren> Hi, https://scalingbitcoin.org/montreal2015/ is trying to schedule the second workshop in Hong Kong around December 2015.  This is the event where actual block size proposals are to be presented and discussed.
+23:55 <warren> One possible date proposed is December 6th-7th or Dec 13-14th... both of which conflict with Hanukkah.  I am not too familiar with Jewish holidays.  Does anyone know if this would make it difficult for Jewish researchers to attend the event?

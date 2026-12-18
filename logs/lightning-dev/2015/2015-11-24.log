@@ -1,0 +1,59 @@
+12:28:30 <matsjj_> aj, you around?
+12:29:09 <aj> hey
+12:30:10 <matsjj_> oh great stuff - just thinking through some of the timeframes and scripts for commit transactions... one thing that we completely forgot about while designing onion routing - nodes need to know the absolute cltv timeout - which is related to their depth within a route
+12:32:24 <aj> matsjj_: yeah; they also need to know the tx amount which will decrease slowly as fees get taken in correlation with their depth in the route
+12:32:47 <matsjj_> aj, that is okay though, since they don't know the initial amount
+12:33:17 <aj> matsjj_: they don't know the initial timeout either though?
+12:34:14 <matsjj_> when two nodes add a payment to the commit tx, they will add something like 'paymentR + sig E ||  cltv 2 day + csv 1 day + sig D || revocationH + sig E' ... the absolute cltv timeout increases by 1 day for each hop distance from the receiver
+12:35:12 <aj> you mean "decreases by 1 day" surely?
+12:36:20 <matsjj_> yea pretty much... we start with 20 days between the initial sender and the first hop, and it will decrease with each hop
+12:40:08 <matsjj_> I mean we can always start with a random timeout between 20-40... these timeouts are super difficult to get them right though... 1 day per hop seems to be super high as well, but 1 day should be the minimum for now to be able to revoke
+13:10:14 <aj> matsjj_: yeah, i think you're right. maybe it'll turn out timeout steps of a couple of hours are enough, so starting off at five days and ending up at three or four days would be fine; then you could just randomize your start by a couple of days and it'd be fairly hard to tell
+13:11:19 <matsjj_> hm yea, timeouts between nodes can probably be in the order of hours... 
+13:12:22 <matsjj_> with 6 hours and 20 hops, we end up with 5 days... so this sounds a lot more reasonable
+13:51:28 <matsjj_> aj, that would also mean that you can steal all the money if you can push someone offline for a few hours
+13:54:32 <aj> matsjj_: not all the money, just that transaction; OP_CSV is all the money
+13:55:13 <matsjj_> aj, all the money encumbered in a payment at this state... which may be all money of the channel if I set it up this way 
+13:58:45 <aj> matsjj_: i think it's a bit hard to exploit still
+13:59:13 <aj> matsjj_: suppose timeout is 4 days, and you subtract about four hours at each hop
+13:59:41 <aj> matsjj_: (err, s/4 days/96 hours/)
+14:00:46 <aj> matsjj_: ie, Bob can collect the payment at up to 100 hours, Carol at 96 hours, and Dave at 92 hours
+14:00:47 <matsjj_> there are two unknown for nodes as well, as they don't know the initial timeout nor the amount of total nodes.. so even little variance gives quite a good amount of added privacy
+14:01:56 <aj> matsjj_: at 92 hours, Carol *could* safely reject the transaction, and Bob can roughly estimate this. if Carol doesn't do so, he can close the Bob/Carol channel and aim to resolve on the blockchain
+14:03:31 <aj> matsjj_: if Bob sees Carol try to claim the funds from the blockchain anywhere between hour 92-100 Bob can claim the funds from Alice, and is happy; at any time from hour 96+ Bob can get a refund
+14:03:32 <matsjj_> yea, he has 4 hours before carol can refund the tx
+14:05:26 <aj> matsjj_: so i think that's 8 hours when Carol has to knock Bob off the network (so that he can't even access the blockchain), which seems like it should be hard (since he's just being a client using the blockchain at that point, not trying to serve anything)
+14:08:55 <matsjj_> aj, but if we have 4 hours between each hop, it translates into CSV 4 Hours in the script, doesn't it? so Bob can broadcast an old commit later to collect it after the csv delay
+14:09:14 <aj> no, CSV is completely independent
+14:09:39 <aj> CLTV of 96 hours, CSV of 42 days if you wanted
+14:10:52 <matsjj_> I thought so as well, but these two needs to be equal ... otherwise one guy can tear down all channels from nodes within the route
+14:10:54 <matsjj_> http://lists.linuxfoundation.org/pipermail/lightning-dev/2015-September/000182.html
+14:14:12 <matsjj_> If our channel makes it to the blockchain, I am only able to make a transaction and reveal R after the CSV timeout... you however need R within the CLTV-difference in order to pull funds from the next hop in the chain
+14:14:44 <aj> right, that's a problem if your now+DELAY < TIMEOUT, though? i thought the solution was just to bump OP_CSV by timeout-now where necessary?
+14:15:14 <aj> ah yes, right!
+14:15:51 <matsjj_> its a problem because we only use one script output for everything ^^ in the original design where we had another layer of transactions building on top of these, we could abstract revocation and claiming a payment
+14:18:50 <aj> yeah, so now+DELAY < TIMEOUT means the recipient can steal funds, now+DELAY > TIMEOUT means the sender can steal funds?
+14:19:21 <aj> maybe htlc's need different delays on each side of the commitment tx?
+14:19:39 <matsjj_> I don't understand your 'now+DELAY < TIMEOUT' notation :)
+14:19:47 <matsjj_> hmm
+14:20:54 <aj> commitment tx held by bob: [Bob + R + OP_CSV DELAY | Alice + Revoke_Bob | Alice + OP_CLTV TIMEOUT ]
+14:21:07 <matsjj_> aj, thats what I scrambled together recently, trying to understand these... https://gist.github.com/matsjj/3f6dd2a95d11c1f1e1df
+14:21:44 <matsjj_> basically A making a payment to E over B, C, E, A-B and B-C is not written out there
+14:21:56 <matsjj_> oh B-C is written out
+14:24:44 <aj> hmm
+14:25:12 <aj> so i'm confused as to why you have 'csv 7 days' for some things and 'csv 1 day' for others
+14:25:35 <matsjj_> the csv 7 days are luckily independent of the payments, these are just the rest of the balance
+14:26:01 <matsjj_> like before the payment D and E both had a balance of 10 BTC in the channel
+14:27:02 <matsjj_> we can remove the first two lines of each commit tx if we are just interested in actual payment scripts
+14:34:34 <aj> yeah
+14:37:20 <aj> i guess you could just reintroduce layered transactions (especially with segwit), and have the receivers commitment look like "pay to [A+B R | CLTV A]" and have a pre-signed tx spending it signed by A and waiting R and B's sig that spends to "OP_CSV + B || revoke + A"
+14:38:54 <aj> hmm, no you need the ||revoke+A in the first one as well
+14:40:57 <matsjj_> we also need sighash_noinput for these layered transactions, as in this case neither C nor D know R, so they cannot construct the transaction where R is used to claim the payment, and so they cannot build a transaction spending that, without the txid ;)
+14:41:13 <matsjj_> thats only possible with noinput
+14:41:34 <matsjj_> so I guess we are stuck with the 6 hours - 1 day payment/revocation delay for now :/
+14:49:16 <aj> i think segwit is enough for the layered txs
+14:49:35 <matsjj_> hmmm thinking about it, I think you are right
+14:49:45 <matsjj_> as the sigScript is no longer part of the txid
+14:50:30 <aj> enough layers of indirection that it's hard to keep track
+14:50:44 <matsjj_> it is really ugly though :( I really wish we don't need these added layers
+14:51:41 <matsjj_> but they allow us to have these timeframes completely independent... force the R value within 5 minutes, and still being able to revoke for a week after 

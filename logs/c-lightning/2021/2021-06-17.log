@@ -1,0 +1,144 @@
+01:34 <warren> Someone unknown to me opened a large-ish private channel toward our node, drained it, and it's been stuck that way for months. If I understand this correctly nothing will naturally route outbound through a private channel. So what motivation do I have to keep this channel open that ties up a part of our capital?
+01:37 <warren> mschmoock: I've found Tor severely slows down routing attempts for some peers and often completely breaks ability to route at all for other peers. I've been declining peer requests from tor-only nodes for this reason. Previously operated a node as tor-only but switched it to IPv4 with reverse VPN NAT as a frontend in order to improve reliability.
+02:13 <niftynei> warren: sounds like a close candidate to me
+02:14 <rusty> warren: hmm, so they actually pushed significant funds in then, if they opened it.  Perhaps they made a large payment to the store?  But yes, if it's at reserve, might as well close it.
+02:38 <warren> If I have a LN invoice is there a way to attempt to pay it exclusively with one particular outbound channel and otherwise fail if it can't?
+02:42 <rusty> warren: not easily.  You can manually create a route (or getroute from your neighbor and prepend the first channel) then use that on sendpay directly.  
+02:43 <rusty> (The rebalance plugin basically does this).
+02:46 <warren> rusty: sendpay would MPP greater than 2^32 msats across that one channel in this case?
+02:46 <rusty> warren: no, no MPP, sendpay is too low-level.
+02:46 <warren> ok, so there's no way to ensure a MPP will take only one particular outbound channel?
+02:46 <rusty> warren: not without doing MPP by hand, no :)
+02:47 <rusty> You do not want to do this.  Easier to hack the pay plugin to allow addition of exclusions and have an arg to exclude all the other channels.
+02:47 <rusty> warren: I'm curious why you're doing this though?
+02:48 <warren> it's paying the neighbor directly for rebalancing the channel to 50% in this case. I'm guessing "pay" with maxfeepercent set very low would exclude other routes from accidentally being used?
+02:49 <rusty> warren: ah, do channel is non-wumbo?
+02:49 <warren> wumbo channel
+02:49 <rusty> warren: then why mpp?
+02:49 <rusty> warren: ah, wait, we still have the HTLC restriction, sorry.
+02:50 <warren> oh I thought you're limited by 2^32 msats per part
+02:50 <rusty> Right, OK.  Hmm, it *should* prefer the direct path.  I'd really like a 'dryrun" arg to pay for this, so you can see what it'd actually do.
+02:50 <warren> yeah that would be helpful and increase confidence
+02:51 <rusty> It will not try too many HTLCs through the same path at once, so a naive pay may not do the obvious thing.
+02:52 <warren> lightning-cli pay <INVOICEHERE> -k maxfeepercent=SMALLNUMBER  (does the syntax work this way? i haven't used -k much)
+03:03 <rusty> warren: yes.
+03:04 <rusty> warren: try maxfeepercent=0 first, actually. 
+03:05 <rusty> We kind of take the fee into account, but only as a guide: the theory is that you're using fees to direct traffic, so you presumably wanted to pay some attention to them even if you're not paying them to yourself.  But I *think* that w check maxfee afterwards, so all good..
+03:07 <warren> maxfeepercent= in the rebalance plugin seems to be a hard cap or similarly a guide?
+03:09 <warren> rusty: the party who opens the channel pays 100% of closing fees in all situations?
+03:09 <rusty> warren: yes.
+03:10 <rusty> warren: I think rebalance uses it for sanity check (since it's obv going to pay fees to drive funds in a circle!)
+03:14 <warren> not obviously, you could have cooperation of the circle to drop fees to zero for a moment
+03:15 <rusty> warren: yes, but we don't have that today.  There was a loose proposal by Rene Pickhardt to have a local chatter about such a thing, but never got to a solid proposal that I know of.
+03:23 <warren> # lnc pay lnbcXXXXX -k maxfeerate=0
+03:23 <warren> lightning-cli: Expected key=value in 'lnbcXXXXX': Success
+03:23 <warren> rusty: i did something wrong?
+03:23 <warren> "Successs" is confusing there
+03:24 <warren> ooh it was a mistake to use pay without maxfeerate ... ugh
+03:25 <warren> thankfully it expired
+03:48 <warren> I'm doing this -k syntax wrong. Any suggestions?
+03:54 <warren> oh it's maxfeepercent ... but that still isn't the syntax
+03:56 <warren> hmm, it isn't trying to do the MPP over only that one channel
+04:00 <warren> rusty: 2021-06-17T03:59:44.648Z INFO    plugin-pay: cmd 18080 partid 0: Payment fee constraint 0msat is below exemption threshold, allowing a maximum fee of 5000msat
+04:09 <rusty> warren: ah, crap I forgot exemptfee=0
+04:09 <rusty> Oh, and -k applies to everything, so you need bolt11=lnbc....
+04:26 <warren> maxfeepercent=0 and exemptfee=0 seems to do what I want, but it still looks like it is trying to iterate through all other channels. Is it even possible to MPP like 30 million sats on one channel?
+04:32 <rusty> Hmm, it will cap the number of HTLCs, depending on the channel.  This is more cdecker's area than mine though.
+04:36 <warren> cdecker: If you have a 60 million sat channel imbalanced toward you, and you want to manually balance it by paying a single 30 million sat invoice, is there a way to force the MPP to happens only via that one channel? Is there a way to avoid iterating through all other possible channels?  (sendpay can use a specific route but it is limited to 4 million sats)
+04:48 <warren> For now I asked him to send me a dozen invoices of 4,000,00X sats where X is the serial number LOL.
+04:53 <rusty> warren: ha, actually, I think this will work.  for i in `seq 30`; do lightning-cli sendpay '[{"id": N, "channel": C, "direction": 0, "amount_msat": "1000000sat", "delay": D, "style": "tlv"]' H "sendpay-manual-$i" 30000000sat BOLT11 S $i; done
+04:53 <rusty> N = nodeid
+04:53 <rusty> C = channelid to node
+04:53 <rusty> D = delay from BOLT11 invoice, plus one.
+04:53 <rusty> H = payment_hash from invoice
+04:53 <rusty> S = payment_secret from invoice
+04:54 <rusty> BOLT11 = the actual bolt11 string
+04:54 <rusty> warren: maybe I should test first?
+04:57 <warren> lol I'm afraid
+04:59 <rusty> warren: doign it now
+05:02 <warren> If the bolt11 has a particular amount encoded then you'd need the last amount_msat to be the remainder right?
+05:05 <rusty> warren: wel, I'm literally sending 1M in 30 parts here.  sendpay wants to know the total for a few reasons, but particularly so it can ensure you don't overpay.
+05:20 <rusty> warren: ok, after some pebcak, I think I have it working.  One final tet.
+05:21 <warren> plugin possible? I'm afraid
+05:21 <warren> I should be working on X but I'm instead manually optimizing channels for negligible benefit.
+05:23 <rusty> warren: naah, it's easy.  I was right.
+05:25 <rusty> 1. lightning-cli decodepay $BOLT11
+05:27 <rusty> 2. Check invoice amount is actually 30,000,000,000msat!
+05:28 <rusty> 3. for i in `seq 30`; do l1-cli sendpay '[{"id": @payee@, "channel": "1x1x1", "direction": 0, "amount_msat": "1000000sat", "delay": @min_final_cltv_expiry + 1@ "style": "tlv"}]' @payment_hash@ "sendpay-manual2-$i" 30000000sat $BOLT11 @payment_secret@ $i; done
+05:28 <rusty> Fill in the @@ from the decodepay results.
+05:29 <rusty> (Yes, channel" 1x1x1 is a dummy, so is direction: they're not actually used for first hop)
+05:30 <rusty> Oh, and replace l1-cli with lightning-cli.
+05:30 <rusty> You can check the result with "lightning-cli listsendpays $BOLT11" and look for "status: complete"
+05:30 <rusty> warren: ^
+05:33 <warren> thanks!
+05:35 <warren> rusty: btw can we adopt an official abbreviation for c-lightning like cln or lnc. Then searching Google for c-lightnign specific syntax examples for different situations would actually work. Right now it is unsearchable due to name collision.
+05:35 <rusty> warren: lightningd?
+05:36 <warren> sure but you can't use that as a search term. you only use lightningd once to launch the daemon. It also isn't a keyword that people typically put on various pages. They usallly call it c-lightning which isn't recognized as a unique search term.
+05:38 <rusty> warren: yes, but there has been talk of rebranding, and that makes sense.
+05:38 <warren> cln or lnc are my favorites personally. I use them as command line alias shortcuts.
+07:34 <mschmoock> warren: yes, from a network health perspective TOR makes the situaion worse. One can disable it, but how does my node know if a rout he tries contains TOR nodes?
+07:35 <mschmoock> Hm.. maybe ask gosspi for announced addresses before routing :D
+07:35 <mschmoock> Sometimes sendpay attempts take a minute or longer when there are non-responsive nodes along the route
+08:24 <mschmoock> rusty: do you think its legit to exclude nodes from routing that only have a tor address announced? ;)    they often really mess up the responsiveness, particular when theres just one tor node on a 7hop route   
+08:31 <_aj_> rusty: rayodelmar - more or less what you get if you plug "sea lightning" into google translate :)
+08:31 <_aj_> (er, en->es)
+10:23 <lxer> mschmoock: why does that happen? is it tor, CL, or LND?
+10:29 <rusty> mschmoock: I wonder if we should increase our timeouts?
+10:48 <openoms[m]> mschmoock I don't think filtering Tor only nodes would help as that is only one possible cause for delays. There are nodes running on an HDD, how can filter those? Also a generally flaky internet connection can be responsible.
+10:57 <darosior> I like rayo del mar
+11:02 <vincenzopalazzo> openoms: Or maybe the other side is crashed :-D I think this is a philosophic talk and I like it, but I think one missing here is that at the moment a method to calculate how good is the node where we are connected in. Maybe the latency problem is caused only when a node has a lot of payment to share, and this include all your consideration about the HDD and internet quality
+11:02 <vincenzopalazzo> But the only error here is that we are connected in a not good node
+11:04 <vincenzopalazzo> darosior: do you mean the song https://www.youtube.com/watch?v=fczULv40VRc :-D (I missed somethings here, I know)
+11:04 <mschmoock> What if we add a protocol field that tells a node along the route to respect a certain response timeout on the next hop, when reached the node should fail the payment
+11:04 <mschmoock> sure thats on a good will basis, if a node wants to collect the fees, he shouldnt care for the timeout
+11:05 <mschmoock> or maybe we make a plugin that traces node/channel network performance whenever payment attempts fail or are successful
+11:06 <mschmoock> because from my own experiencing network quality is degrading quick
+11:06 <vincenzopalazzo> mschmoock: In some c-lightning meeting we talk about to make a some system to report the metrix, like lnd does with some side project that I don't rememeber the name :) 
+11:07 <vincenzopalazzo> On solution can be that your node report the life metrics of itself and the other node connected in
+11:07 <ChristianDecker[> Problem is that these metrics are all self-reported, and if you ask nodes to not forward if their peer is slow you are asking them to forgo the forwarding fee, so they definitely do not have an incentive to do so
+11:07 <mschmoock> jup
+11:08 <mschmoock> ChristianDecker[: how about a nexthop timeout value (also good will, but software can choose to set it).
+11:09 <ChristianDecker[> Who'd set it and who'd enforce it?
+11:09 <mschmoock> The source can decide to use a custom next hop timoue value. the node along the payment can choose to respect it
+11:09 <mschmoock> of course there can be implementations that choose not to respect it
+11:10 <mschmoock> theres a potential good reason to let this up to the source, maybe he has found a slow but cheap route ...
+11:10 <ChristianDecker[> And the tiimeout would measure what?
+11:11 <mschmoock> The response to the forward request to the next hop
+11:11 <mschmoock> 'the TCP sockets delay between the node'
+11:12 <mschmoock> Also, this would give users an incentive to have a good connection ;)
+11:12 <mschmoock> at least the ones looking to forward payments
+11:13 <ChristianDecker[> But you are trusting the node to respect it, and lose out on the fees, seems like nobody would chose to respect it
+11:13 <mschmoock> I know that point is not perfect
+11:14 <mschmoock> if its done like this in common implemnetations, people my go with it
+11:14 <mschmoock> *may
+11:14 <mschmoock> just a thought... I recently see sendpay attempts timouting after a minute before trying the next route/part
+11:14 <mschmoock> we may want to address that before its getting a bigger deal :D
+11:15 <mschmoock> (likely often caused by some tor only node)
+11:16 <ChristianDecker[> Hm, maybe you're right, I usually don't like modelling everybody as (economically) rational attempting to extract as much value as possible. Ad your proposal matches that: users participate because they get utility from LN, not because they can rent-seek
+11:16 <mschmoock> also rent-seek is not a businesscase in LN and maybe never will
+11:25 <mschmoock> I really shoudl open two RFC proposales about this and advertising hostnames. They kinda go together, as home-users usually rely on using TOR only, which cripples responsiveness
+13:40 <ChristianDecker[> Ci fix PR for lightningd/plugins is up :+1:
+13:46 <vincenzopalazzo> Christian Decker: LGTM :-D let's see if Github action will approve it too :)
+13:47 <_aj_> ChristianDecker[: rational nodes want successful payments -- you don't collect fees on failed payments; so reporting .. channel latency honestly so people can set correct timeouts might be rational anyway?
+13:48 <_aj_> ChristianDecker[: https://github.com/bitcoin/bips/pull/943 is out of draft btw, assuming you're not sailing/holidaying now
+13:50 <ChristianDecker[> Awesome, thanks _aj_ I'll take a look this weekend and start pressuring people to merge it ^^
+13:51 <_aj_> ChristianDecker[: should just need an ACK from you followed by an @ at luke and kallewoof, assuming there's no obvious problems / easy fixes
+13:52 <ChristianDecker[> Sounds good 👍️
+13:52 <_aj_> ChristianDecker[: (maybe since it's a big change it should be posted to -dev as well...)
+14:12 <mschmoock> ChristianDecker[: thx <3
+16:19 <warren> mschmoock: tor-only peers often fail to route at all for me. cdecker at one point found the added network delay was severe enough to eat most of the time budget for one hop.
+18:12 <mschmoock> cdecker: did a little something today: https://github.com/ElementsProject/lightning/pull/4609
+18:26 <mschmoock> looks like theres still valgrind stuff todo...
+19:47 <vincenzopalazzo> mschmoock: Not a expert with memory management, and I don't test my idea, so this ca be complelly stupid
+19:47 * vincenzopalazzo  < https://libera.ems.host/_matrix/media/r0/download/libera.chat/40c7049b9907de39c04d7c1b2eeabc892044a22d/message.txt >
+19:48 <vincenzopalazzo> bat maybe you need to free the path also in the if before brealk?
+19:48 <vincenzopalazzo> break*
+20:59 <mschmoock> yes maybe. thx will try
+21:04 <mschmoock> I think I got it. It was something similar obscure
+21:05 <mschmoock>         p->cmd = tal_strdup(p, path);
+21:05 <mschmoock> -       p->checksum = file_checksum(path);
+21:05 <mschmoock> +       p->checksum = file_checksum(p->cmd);
+21:09 <vincenzopalazzo> mschmoock: lets see if valgrind agree :)
+21:09 <mschmoock> I already tried locally
+21:09 <mschmoock> Usually I let CI do the job. But once it discovered something im able to reproduce
+21:11 <vincenzopalazzo> Same

@@ -1,0 +1,74 @@
+00:20 <niftynei> rusty: question about tal. if a tal_count(obj) is erroring out on the line `check_bounds(ignore_destroying_bit(t->parent_child));` ... where should i look for a problem?
+00:20 <rusty> niftynei: obj is not a tal object?
+00:21 <niftynei> it should be a tal object D:
+00:21 <rusty> niftynei: ofc first stop is "run under valgrind" which will tell you if it got freed somewhere along the line.
+00:23 <niftynei> sigh.
+00:23 <niftynei> thanks!
+00:23 <niftynei> (i was afraid you were going to say that, the freed bit)
+00:23 <rusty> niftynei: meh, it's trivial, valgrind will tell youe xactly where it was freed.
+00:24 <niftynei> kkk
+00:25 <rusty> esp. if this is the main lightningd, just valgrind lightningd/lightningd and sit back and watch :)
+00:25 <niftynei> oh wait, do i not even need to run a test on top of it?
+00:25 <niftynei> you just run valgring on the binary?
+00:26 <rusty> niftynei: well, depends how you're triggering this bug.
+00:26 <niftynei> via a protocol test?
+00:27 <rusty> niftynei: OK, change the c-lightning runner to run "valgrind" in front of the binary.
+00:27 <niftynei> kk
+00:28 <rusty> Yeah, at the subprocess.Popen line.  Hmm, I don't *think* it will catch stderr, so you'll see it directly.
+00:29 <niftynei> no dice.
+00:29 <rusty> niftynei: did you see any valgrind output at all?
+00:30 <rusty> It's pretty chatty by default...
+00:30 <niftynei> https://pastebin.com/dd5n2EjZ
+00:30 <niftynei> yeah at the top
+00:31 <rusty> lightning_openingd: FATAL SIGNAL 6 (version v0.7.1-233-g1121807-modded)
+00:31 <rusty> You're valgrinding the wrong binary :(
+00:31 <niftynei> oh.
+00:31 <rusty> Which is a bit harder, and in another way, a bit simpler :)
+00:33 <rusty> mv lightningd/lightning_openingd lightningd/lightning_openingd.real; echo 'exec valgrind "$0".real' > lightningd/lightning_openingd; chmod a+x lightningd/lightning_openingd
+00:33 <niftynei> e4xit check out the `htlc_accepted` hook
+00:33 <rusty> Won't survive a rebuild of cuorse.
+00:36 <niftynei> lightningd: lightning_openingd: bad version '
+00:36 <niftynei> and then subprocess.TimeoutExpired: Command '<subprocess.Popen object at 0x7f53cf252128>' timed out after Could not contact lightningd seconds
+00:36 <rusty> Oops.
+00:37 <rusty> I forgot we use cmdline opts.
+00:37 <rusty> echo 'exec valgrind "$0".real "$@"' > lightningd/lightning_openingd
+00:37 <rusty> Oh, probably want to shut valgrind up, too... --quiet I think?
+00:37 <rusty> So:
+00:37 <rusty> echo 'exec valgrind -q "$0".real "$@"' > lightningd/lightning_openingd
+00:38 <rusty> "This time for sure!"
+00:38 <niftynei> well so now it's not printing the backtrace crash at all
+00:39 <rusty> ... problem fixed! ?
+00:39 <niftynei> it just shows the python level error (where it can't unpack the non-response)
+00:39 <niftynei> ahaha
+00:39 <niftynei> if the backtrace WAS the problem then yes
+00:40 <rusty> Yeah, valgrind doesn't like the backtrace code.  But strange you don't get an error before that...
+00:40 <rusty> stderr from subdaemons explicitly gets allowed through.
+00:40 <niftynei> yeah it's just quiet
+00:41 <rusty> Try running the whole thing with "LIGHTNINGD_DEV_NO_BACKTRACE=1 ..."
+00:41 <rusty> That will turn off backtraces, but I'd still expect to see the error in the logs?
+00:42 <niftynei> https://pastebin.com/MfGGeee5
+00:43 <rusty> /tmp/test-events-l_jbylu7/lightningd/log (IIRC)?
+00:45 <niftynei> well that's new '2019-08-01T00:40:41.448Z INFO lightningd(31906): 02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5 chan #1: Owning subdaemon lightning_openingd died (32512)
+00:45 <niftynei> '
+00:46 <rusty> Not surprising since it crashed... Hmm.
+00:47 <rusty> OK, it *seems* like valgrind isn't seeing an error.  That generally means the problem is more direct.
+00:47 <rusty> Is there a branch I can look at?
+00:49 <niftynei> yep!
+00:49 <niftynei> one sec
+00:50 <niftynei> https://github.com/niftynei/lightning/blob/nifty/dual-funding/openingd/openingd.c#L2503
+00:51 <niftynei> it's the check on tal_count(state->df->their_inputs) that's failing
+00:52 <niftynei> the last time that field was touched is here https://github.com/niftynei/lightning/blob/nifty/dual-funding/openingd/openingd.c#L2349
+00:54 <niftynei> it seems fine here? https://github.com/niftynei/lightning/blob/nifty/dual-funding/openingd/openingd.c#L615
+00:55 <rusty> Sorry, was wrapping up something else before I could switch my tree.  Reading code in a browser sucks
+00:57 <niftynei> e4xit: check out the `htlc_accepted` hook, it's probably close to what you want
+00:58 <niftynei> oh wait, the messaging system. afaik that's not possible atm.
+00:58 <niftynei> np rusty
+00:59 <rusty> Hmm, looks reasonable. 
+01:00 <niftynei> i need to hop off for a bit, dog is getting very insistent about it being dinner time
+01:00 <rusty> OK, time for a dumb binary search!  status_trace("%u: %u", __LINE__, tal_count(state->df->their_inputs)) everywhere, see where it crashes
+01:00 <niftynei> kk! sg. i'll try that next. thanks for the assist!
+10:18 <cdecker> e4xit: the `htlc_accepted` hook is probably what you want, it's not at the messaging layer, but you get the info about the HTLC, the onion and can forward it using another transport layer, and then return the final decision on what to do with the HTLC
+10:19 <cdecker> It was primarily implemented for use-cases such as cross-chain atomic swaps (which bitonic-cjp is working on), and allows you to get notified about an HTLC, forward it in another network and then report back success or failure
+11:43 <e4xit> cdecker: niftynei, thanks, but I would actually like to take control of the messages' routes, and pass them out of band to another node, recieving responses through the same out-of-band channel.
+12:09 <cdecker> e4xit: in that case you might want to implement a man-in-the-middle proxy that talks to c-lighting, forwarding any messages over the alternative transport and injecting received messages back in. Routing all messages through a plugin is unlikely to be an option, since it adds loads of complexity and delays
+19:31 <blockstream_bot> [Bjørn Olav Jalborg, Blockstream] I heard the other day that c-lightning fuzzes amounts, to protect the users privacy. Does anyone have more details as to how this works? I imagine the recipient doesn’t know the amount is fuzzed. Is it then fussed along the route?

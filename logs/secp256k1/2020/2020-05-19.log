@@ -1,0 +1,65 @@
+18:02 <real_or_random> sipa: it's not that clear that this is UB. on types without trap representations (and uintXX_t never has trap representations), and r has its address taken, so I think this is not UB. but whatever, there is not much point in these discussions. even if it's not UB, "(r->d[0] & mask0) | (a->d[0] & mask1)" is indeterminate, so the cmov does not do what it is supposed to do
+18:03 <real_or_random> elichai2: ^^
+18:03 <real_or_random> elichai2: (if you're not working on this) can you open an issue? feel free to just paste the log.
+18:04 <sipa> real_or_random: where do you read that uintXX_t never has trap representations?
+18:09 <real_or_random> it can't because it must be XX bits wide and be able to represent 2^32 values
+18:09 <real_or_random> so all bits are value bits
+18:13 <sipa> real_or_random: that makes sense
+18:14 <elichai2> A. I think there's no such thing as "trap representation" in C89, B. I think uninit reads are UB regardless?
+18:25 <real_or_random> yeah okay, I mean C89 is just underdefined ^^ but see https://github.com/bitcoin-core/secp256k1/pull/699#issuecomment-569413087
+18:25 <real_or_random> I guess it's better so simply avoid these weird cases
+18:25 <real_or_random> also because compilers are rather brittle in those corner cases (even if we the language lawyer turns out to be right)
+18:26 <real_or_random> and the C committee apparently can't agree whether it's UB to read unit data
+18:35 <elichai2> I wouldn't be suprised if memcpy is a special case though
+18:36 <elichai2> do you think default initializing is a good enough solution? I wrote here hoping someone will come up with a more clever idea :)
+18:36 <elichai2> gmaxwell really doesn't like default init :P
+18:36 <sipa> every data type can be accessed by its by representation (so you can cast to (un)signed char* and dereference)
+18:37 <elichai2> sipa: you mean dereferencing uninit type as a unsigned char?
+18:39 <real_or_random> what are the drawbacks of default initializing?
+18:40 <elichai2> 1. some negligible perf impact. 2. removing the use of valgrind/mSan as a way to check logic errors (although they quite disappointed me here)
+18:40 <elichai2> *the ability
+18:41 <real_or_random> well yes unsigned char is also guaranteed to have no trap representation... (in C versions where a trap repr. exists but I think every sane compiler fills the underdefined stuff in C89 with later versions)
+18:41 <real_or_random> why 2?
+18:42 <elichai2> because lets say I accidentally removed a write into the variable, valgrind will detect it if there's any condition on that variable, but if we default init it then it won't detect anything
+18:43 <elichai2> https://github.com/bitcoin/bitcoin/pull/17627#issuecomment-559525797 :)
+18:44 <real_or_random> oh I remember this
+18:45 <real_or_random> can we write a better cmov that does not read the value?
+18:45 <sipa> real_or_random: that sounds like a contradiction
+18:46 <sipa> if the cmov does not read the values it is not using, it's by definition not constant time (its memory access pattern will depend on the secret input)
+18:47 <elichai2> we could write an ASM one. that way we don't need to care about C rules I believe
+18:51 <real_or_random> sipa: this seems right
+18:51 <sipa> elichai2: i like just treating uintXX_t as not having trap values, and thereby not being UB, only unspecified
+18:52 <sipa> C89 doesn't have a concept of trap values, but it also doesn't have uintXX_t
+18:53 <real_or_random> the issue is that then cmov may not do what its supposed to do
+18:53 <sipa> how so?
+18:53 <sipa> unspecified & 0 = 0
+18:53 <real_or_random> no!
+18:53 <sipa> no?
+18:53 <real_or_random> unspecified & 0 = unspecified
+18:53 <sipa> no
+18:53 <real_or_random> yes :D
+18:54 <sipa> unspecified just means any valid uint32_t, you just don't know which one
+18:54 <sipa> for any such value, & 0 gives 0
+18:55 <real_or_random> no, let me look up the reference
+18:55 <sipa> "indeterminate" is the term from the spec, i think
+19:02 <real_or_random> http://www.open-std.org/jtc1/sc22/wg14/www/docs/dr_451.htm
+19:02 <real_or_random> " The answer to question 1 is "yes", an uninitialized value under the conditions described can appear to change its value. "
+19:03 <elichai2> https://godbolt.org/z/u5rL-k :) but that's not with `& 0x00`
+19:03 <sipa> that's not in contradiction with "x & 0" being 0
+19:03 <sipa> it just means that printf("%i %i", x, x); may print two different values
+19:03 <elichai2> "Specifically, "unstable" values will also propagate through function calls. Also, after  x[0] *= 0;"
+19:04 <sipa> ah.
+19:04 <elichai2> "the value of x[0] still will be "unstable" and hence still can be any byte, and will not necessary be 0."
+19:06 <real_or_random> and LLVM really makes use of this. it's intermediate representation has values like "undef"
+19:06 <real_or_random> ok yes I quoted the wrong sentence
+19:07 <elichai2> yeah in llvm IR you can literally mark values as undef, and then people fight if undef should be per value or per bit :)
+19:07 <real_or_random> also this one "In the case of an indeterminate value all bit-patterns are valid representations and the actual bit-pattern may change without direct action of the program." from http://www.open-std.org/jtc1/sc22/wg14/www/docs/dr_260.htm for C99
+19:08 <real_or_random> well again the wrong sentence, whatever
+19:45 <elichai2> found another instance of this :\
+19:46 <elichai2> here: https://github.com/bitcoin-core/secp256k1/blob/master/src/ecmult_const_impl.h#L31 we have clearing above but only under VERIFY and here we pass it uninit value: https://github.com/bitcoin-core/secp256k1/blob/master/src/ecmult_const_impl.h#L186
+19:51 <elichai2> What if I added `VALGRIND_CHECK_MEM_IS_DEFINED` there?(ifdef VALGRIND) altough that also has overhead, could've added it under VERIFY but then it wouldn't have cough the ecmult one here
+19:57 <elichai2> What's even the point of `VERIFY_SETUP`? it was added 5 years ago by andytoshi here: https://github.com/bitcoin-core/secp256k1/pull/252
+20:00 <sipa> hmm, it's something like VERIFY_CHECK, but disabled during coverage analysis
+20:01 <elichai2> and I assume the point is to reset the magnitude+normalized because it might be uninit
+20:26 <elichai2> real_or_random: opened an issue, feel free to comment there. when the solutions/mitigations are clear I don't mind opening a PR https://github.com/bitcoin-core/secp256k1/issues/753
+21:02 <real_or_random> ok thanks, let's discuss there then

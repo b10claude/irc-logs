@@ -1,0 +1,70 @@
+01:50:27 <roasbeef> cdecker: ended up including the payload format solely in BOLT04
+01:57:43 <roasbeef> hmm, seems as though the ID for htlc's within the update_add_htlc doesn't need to be expliclity specified. as both sides can just keep running counters incrementing each with each update message sent/recv'd
+01:58:04 <roasbeef> only within fail/settle messages do the htlc ID's really need to be fully specified 
+01:58:13 <rusty2> roasbeef: indeed, and we discussed that at Milan.  It was decided to keep them, though redundant.
+01:58:40 <rusty2> roasbeef: actually, no. Needed for re-xmit.
+01:59:13 <roasbeef> hmmm, but aren't we assuming nodes forget all pending changes between restarts?
+01:59:27 <rusty2> roasbeef: add add add commit add add <reconnect> ....
+01:59:40 <rusty2> roasbeef: if you haven't got revoke-and-ack yet, you need to re-xmit all that.
+02:00:00 <rusty2> roasbeef: and if other side sent revoke-and-ack, it doesn't know if you got it or not.
+02:00:15 <rusty2> roasbeef: in particular, we need to allow adding of same R value twice, to avoid trivial snooping attacks.
+02:12:59 <roasbeef> ah yeah, restarting mid commitment update
+02:16:48 <roasbeef> so currently expiry everywhere is assumed to be in blocks, but since we're using the full 4 bytes in most areas, we can instead move to bitcoin style interpretation: below 5e8 is block-based, above 5e8 is timeout based
+02:17:18 <roasbeef> as with cross-chain, block height is consistent
+02:17:31 <roasbeef> although in a few areas expiry is 2-bytes
+02:17:46 <roasbeef> or I guess where it's 2-bytes it's assumed to be a "delta"
+02:19:26 <roasbeef> or this can be punted till later
+02:21:02 <roasbeef> i'm gonna modify spew to skip the curve paramters, adds so much noice, gotta sroll for days
+02:21:18 <roasbeef> ehh wrong chan ^ :p
+02:23:24 <roasbeef> implementing the spec's state machine stuff now, ideally I should just need to delete some code from my current version and it'll just....work :p 
+02:24:08 <roasbeef> also convinced myself that current scheme still works when exteended to multiple unrevoked commitment transactions, just need to store some additonal state (a queue really) so you know which updates to apply
+02:25:50 <rusty2> roasbeef: yeah, if you want multiple outstanding you need a queue of the future revocation hashes, rather than just the N+1'th.
+02:40:18 <roasbeef> mhmm, there's that, but was referring specifically to the additional state you need to retain as a result of the index being dropped from the commit_sig messages. with the indexes I knew explicilty wich changes you'd recieved, wihtout em (as is now), I need to remember how many revoke's you've sent and remember the counter value I used for each of the updates I sent out
+02:41:25 <rusty2> Ah, yeah.
+02:41:38 <roasbeef> then there's still the unsettled aspect of how'd we'd handle re-syncing after a reconnect with multiple unrevoked
+02:41:45 <roasbeef> so the single enough for now :) 
+02:42:07 <rusty2> roasbeef: presumably you'd replay them all...
+02:48:58 <roasbeef> hmm, yeah can't recall why atm but in the past I convinced myself that a simple replay was insufficient...¯\_(ツ)_/¯
+02:57:26 <roasbeef> is fabrice on IRC?
+02:57:54 <rusty2> roasbeef: I've not seem him... also, bad timing for them.
+04:57:19 <roasbeef> in the initial funding messages, what's the use of `first-per-commitment-point`? it isn't described anywhere. seems it should be removed as the "next" points are advertised in the funding_lcoked messag?Es
+04:57:38 <rusty2> roasbeef: you need it to generate first signatures, IIRC.
+04:57:51 <rusty2> roasbeef: I'm tracing this HKDF differnce now, got it in the debugger.
+05:00:15 <roasbeef> rusty2: commitment signatures? From my understanding you get that point in the funding_locked message, so you can't even create a new state until they other side agrees the funding tx has reached a sufficient depth. Seems like it's left over from before the points were moved to the funding_locked message? 
+05:00:34 <roasbeef> rusty2: nice, it totally could be something on my side since the vectors seemed to match up for fabrice 
+05:02:44 <rusty2> roasbeef: OK, dumped a crapload of intermediate values in https://github.com/lightningnetwork/lightning-rfc/pull/42
+05:02:56 <rusty2> roasbeef: and looked at your code, it seems completely straightforward.
+05:05:32 <rusty2> roasbeef: hmm, we could defer to to `fundng_created`, but responder needs it for `funding_signed`
+05:06:10 <rusty2> (look for per-commitment-point in BOLT #3)
+05:23:53 <roasbeef> rusty2: I think I found the culprit! In your implementation of rfc5869, if the salt is undefined (zero length), do you set it to 0x00*32?
+05:24:02 <roasbeef> rusty2: our PRK values differ
+05:24:03 <rusty2> roasbeef: ah, no...
+05:24:19 <roasbeef> rusty2: https://tools.ietf.org/html/rfc5869#section-2.2
+05:24:19 <rusty2> I suspected something like that, let me re-read RFC.
+05:24:37 <rusty2> Ah, "not provided"
+05:24:53 <roasbeef> rusty2: at that point my PRK is 0x554a8974f1e19cfcf31198ebef02c6d4f8a43b84383e556252718f275a243811
+05:24:57 <rusty2> roasbeef: looks like test vectors proved their worth... nasty.
+05:25:41 <rusty2> roasbeef: note their test vectors don't cover that :(
+05:26:03 <rusty2> Hmm, actually, thyey do.  Let me dig further.
+05:26:56 <rusty2> roasbeef: OK, so Test Case 3 in that RFC explicitly tests with 0-lenngth salt.
+05:27:03 <rusty2> roasbeef: as separate from "undefined" salt.
+05:27:44 <rusty2> roasbeef: I think if you want that behaviour, we need to change the BOLT:
+05:32:11 <rusty2> actually, salt is defined.  your *IKM* is zero here.
+05:33:45 <rusty2> roasbeef: HKDF() is ill-defined, but I took it as HKDF(salt,ikm)?
+05:37:29 <rusty2> roasbeef: https://gist.github.com/rustyrussell/cba542949737494ed08ced3b724ef172 ?
+05:39:01 * rusty2 reads noise spec...
+05:40:04 <rusty2> Yep, that matches.
+05:41:54 <rusty2> Weird that they use an empty ikm.  But I think your HKDF implementation is wrong.
+05:42:51 <rusty2> roasbeef: yep, your code is buggy:
+05:44:10 <rusty2> -	h := hkdf.New(sha256.New, b.chainingKey[:], empty, empty)
+05:44:11 <rusty2> +	h := hkdf.New(sha256.New, empty, b.chainingKey[:], empty) ?
+05:44:25 <rusty2> But I'd need to find the definition of hkdf() I think.
+05:44:49 <rusty2> Yep. func New(hash func() hash.Hash, secret, salt, info []byte) io.Reader
+05:45:08 <rusty2> secret and salt are backwards from BOLT 8's HKDF() function.
+20:53:43 <roasbeef> so i'm a bit less convinced about the spec's state machine after starting to change mine a bit to conform to it. it seems that it doesn't converge as quickly and will require extraneous updates just to get states to a synced state in some situations. by not including the log-index in the signatures, state updates are more ambiguous
+20:54:03 <roasbeef> for example: Alice: Add Add, Bob: Add Sig
+20:54:23 <roasbeef> when Alice get's that sig, how does she know whether her changes are included in that sig?
+20:54:49 <roasbeef> then if you continue forward, you end up with Bob having a comitment with his Addition and Alice having the same, while Alice's changes are still in limbo until she initiates a new state transition 
+20:55:37 <roasbeef> while if using index-with-sig, then when ALice recives that sig she knows exaclt what's included and Bob the same on recpipt of alice's sig, they can avoid the extra update to get back in sync, which is more space efficient
+20:55:46 <roasbeef> rusty ^ 
+20:55:54 * roasbeef steps out for lunch

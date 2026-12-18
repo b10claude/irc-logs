@@ -1,0 +1,109 @@
+00:43:15 <rusty> m-schmook just added a test PR to c-lightning which demonstrates the "channel-stuck" draining issue we discussed at last meeting.
+00:43:58 <rusty> Off the top of my head, I'm tempted to add a rule that if I'm the funder I'll always insist I have the amount required for the fees involved in adding one more HTLC, so we never get into this state.
+00:44:09 <zmnscpxj> https://github.com/ElementsProject/lightning/pull/3498
+00:44:10 <rusty> Of course, fees could go up, but that's life.
+00:44:48 <rusty> zmnscpxj: thoughts on the mitigation?  Since we're due to release, I'd prefer something simple and this seems minimal
+00:45:31 <zmnscpxj> does it not just move the problem one level out?
+00:45:59 <zmnscpxj> something like, it effectively just moves the reserve?
+00:46:37 <rusty> zmnscpxj: yes, but the problem here is that we can't take fees from the reserve, since peer will refuse that.  So we do need a slightly higher "effective reserve" for ourselves, if we're funder.
+00:47:04 <zmnscpxj> so a soft limit that protects the "reserve" hard limit? seems to work, with naive analysis
+00:47:51 <rusty> zmnscpxj: yeah... Maybe I'll do 1.5x current fees for a bit of buffer though.
+00:47:55 * rusty starts coding...
+00:47:56 <zmnscpxj> have no idea how to implement it though, peer_htlcs.c is scary territory
+00:49:11 <rusty> zmnscpxj: it's actually up to the channeld in this case.  full_channel.c has the checks
+00:49:20 <zmnscpxj> ah
+00:50:46 <zmnscpxj> Deserves a "OpTech Make Me Famous" once we have a fix IMO
+00:51:02 <rusty> zmnscpxj: :-D
+01:48:34 <fiatjaf> what error should I return so wallets will stop trying the payment but channels won't be closed?
+01:48:47 <zmnscpxj> ....error?
+01:48:55 <zmnscpxj> at what level are you talking about?
+01:49:42 <zmnscpxj> if it is channel-level onion handling of incoming HTLCs, maybe some kind of error with a PERM bit set
+01:51:09 <zmnscpxj> `permanent_channel_failure` for example
+01:51:25 <zmnscpxj> "The channel from the processing node is unable to handle any HTLCs."
+01:51:34 <zmnscpxj> Or are you talking about some other error?
+01:51:54 <fiatjaf> no, I'm talking about onion-level
+01:53:16 <zmnscpxj> you could do `permanent_channel_failure`, or if your node does not want to *ever* forward, use `permanent_node_failure` (though you might never receive any funds from the source if you do that...)
+01:53:32 <zmnscpxj> What are you trying to do?
+01:53:42 <fiatjaf> I've tried incorrect_or_unknown_payment_details and another one that had the PERM bits
+01:53:47 <fiatjaf> BLW retries them all
+01:53:52 <fiatjaf> I'll try that one you said
+01:53:52 <zmnscpxj> Ah
+01:54:03 <zmnscpxj> What *are* you trying to do?
+01:54:16 <zmnscpxj> prevent from being routed to? prevent receiving funds ever?
+01:54:26 <fiatjaf> I'm trying to do custom magic stuff with htlc_accepted
+01:54:33 <fiatjaf> I just want to fail one payment
+01:54:43 <fiatjaf> I'm creating an invoice with a fake private channel hint
+01:54:45 <zmnscpxj> so some kind of censorship attempt?
+01:54:58 <fiatjaf> and handling it at my main node
+01:55:07 <zmnscpxj> hmmmmmm
+01:55:29 <fiatjaf> I make an API call that may fail and if it succeeds I fulfill the HTLC, otherwise I must fail it so the payer keeps his money
+01:55:51 <zmnscpxj> If BLW is still trying despite a PERM bit being sent then it is a bug in BLW I would say
+01:55:59 <zmnscpxj> PERM means permanent error, never gonna happen, do not try again....
+01:56:22 <zmnscpxj> always gonna give you up, always gonna let you down, always gonna run around and hurt you
+01:56:26 <fiatjaf> but if I manually try that same payment again it should try again, right?
+01:56:36 <zmnscpxj> yes
+01:56:52 <fiatjaf> ok
+01:57:46 <fiatjaf> my custom pay logic I use in lntxbot also retries it, but it's a bug. that reminds me I must switch to using c-lightning's pay directly.
+01:58:10 <zmnscpxj> yes, we respect `PERM` at the indicated payee
+01:58:57 <zmnscpxj> you *are* emulating the PERM error at the payee and not the server that you put in the routehint right?
+01:59:11 <fiatjaf> oh, right
+01:59:16 <fiatjaf> that would be my next question
+01:59:21 <fiatjaf> how?
+01:59:31 <fiatjaf> I only have one server
+01:59:38 <zmnscpxj> how did you sign the invoice? Presumably you have access to the privkeys for that?
+01:59:43 <fiatjaf> a c-lightning with the htlc_accepted plugin
+01:59:51 <fiatjaf> I create fake privkeys
+02:00:06 <zmnscpxj> then you wrap the failure with the fake privkey, and pass it on to the "real" node....
+02:00:14 <fiatjaf> no
+02:00:22 <fiatjaf> the privkeys are not used
+02:00:37 <fiatjaf> I just handle the htlc at my c-lightning node
+02:00:45 <fiatjaf> and resolve or fail it there
+02:00:51 <zmnscpxj> As far as the payer is concerned, the payee is the one that signed the invoice.
+02:01:00 <fiatjaf> the fake route hint is there just to add proper fees to the payment
+02:01:09 <fiatjaf> yes
+02:01:10 <zmnscpxj> so it will not consider that as the "real" payee if it did not sign the invoice.
+02:01:21 <fiatjaf> I sign the invoice with the fake privkeys
+02:01:34 <zmnscpxj> though if it is a permanent error the payer should still fail, and try to find an alternate route, which it will be unable to since it is a faked keypair
+02:01:44 <zmnscpxj> and not keep repeating on you either
+02:02:12 <zmnscpxj> but no, you cannot send `incorrect_or_unknown_payment_details` in that case, since your C-lightning node is pretending to be a node *before* the payee
+02:02:14 <fiatjaf> 'pay' gives me "Ran out of routes to try after 1 attempt: see paystatus"
+02:02:25 <zmnscpxj> Yes, that is what should happen
+02:02:48 <zmnscpxj> because `pay` will think "oh this routehint failed, we cannot use this routehint, do we have other routehints, or is the payee on the map?"
+02:03:18 <zmnscpxj> and then it realizes there *are* no more routehints and the payee (being a fresh keypair) is not on the map.
+02:04:15 <zmnscpxj> But if you want to send `incorrect_or_unknown_payment_details` we would need to expand C-Lightning `htlc_accepted` hook to allow a faked wrapped onion failure
+02:04:31 <fiatjaf> no
+02:04:44 <zmnscpxj> because that can only come from the payee, and your C-Lightning node is not emulating the payee, it is emulating the node *before* the payee
+02:04:53 <fiatjaf> I'm happy to send permanent_channel_failure
+02:05:01 <zmnscpxj> so you have to wrap it using the fresh keypair
+02:05:16 <zmnscpxj> Well, then that should work
+02:05:24 <fiatjaf> thank you
+02:05:36 <zmnscpxj> modulo implementations that do not pay attention to the actual failure code .........
+02:06:01 <zmnscpxj> You also make a fresh short-channel-id right?
+02:06:51 <fiatjaf> yes
+02:07:01 <zmnscpxj> should work fine then
+02:07:05 <fiatjaf> a different short_channel_id for each call
+02:07:11 <zmnscpxj> ok
+02:07:12 <fiatjaf> what do you mean by modulo implementations
+02:07:23 <zmnscpxj> "except for implementations"
+02:09:17 <fiatjaf> oh, right
+02:09:19 <fiatjaf> hahah
+02:10:36 <zmnscpxj> If you want one invoice == one attempt, you would have to retain the payment hash that already failed the API call and have the `htlc_accepted` always fail it forever
+02:10:50 <zmnscpxj> Then maybe the payer implementation will get the hint and stop retrying at some point.....
+02:12:11 <fiatjaf> https://github.com/btcontract/lnwallet/blob/7a0ae8e36322b91f872a09bb1aba080f3ab3f2e7/app/src/main/java/com/lightning/walletapp/ln/PaymentInfo.scala#L132-L135
+02:12:27 <fiatjaf> apparently permanent_channel_failure will work
+02:13:28 <zmnscpxj> Is that BLW?
+02:13:30 <fiatjaf> it will retry without the failing channel
+02:13:32 <fiatjaf> yes
+02:13:38 <fiatjaf> but will find no more routes
+02:13:56 <zmnscpxj> So why would BLW still retry after that?
+02:13:59 <fiatjaf> so I guess maybe my problem was that I was returning an invalid error that could only be returned by the final payee
+02:14:08 <zmnscpxj> ah, possibly
+02:36:35 <rusty> Yes, only final node can return that,otherwise it's invaliud.
+02:51:35 <rusty> Hmm, slight mis-diagnosis for https://github.com/ElementsProject/lightning/pull/3498.  The non-funder *is* allowed to add an HTLC even if it pushed the funder into their reserve, but most implementations won't.
+02:52:03 <rusty> And I'm not sure what would happen with other implementations if we let c-lightning do it.
+02:54:26 <zmnscpxj> seems better to avoid the state still
+02:54:34 <zmnscpxj> also we probably have to do something about push_msat as well
+02:54:49 <rusty> zmnscpxj: yeah, push_msat was always a bad idea, but meh.
+02:54:56 <rusty> https://github.com/ElementsProject/lightning/pull/3500
+03:08:16 <rusty> Hmm, I have coded up the alternative (let a single HTLC through as non-funder even if it dips into funder reserves).  But I'm not sure if it will break lnd or eclair; needs discussion at next mtg I think.
+03:20:21 <rusty> https://github.com/ElementsProject/lightning/pull/3501

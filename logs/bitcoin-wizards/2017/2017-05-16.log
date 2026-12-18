@@ -1,0 +1,346 @@
+00:49 <bsm1175321> @sipa your ECMH is in no way homomorphic, correct?  It's simply mapping a hash to a group with associativity?  (e.g. H(a) + H(b) is unrelated to H(a x b) for any suitable definition of + and x)
+00:50 <sipa> yes
+00:50 <sipa> it requires a random oracle in between for security
+00:50 <bsm1175321> I now realize that the last time I thought about it was because I read your ref [5] (Bellare & Micciancio incremental hash functions)
+00:50 <sipa> which would break any homomorphic properties
+00:50 <bsm1175321> yes
+00:52 <bsm1175321> When I read [5] I was unhappy with all their variants and came up with my own: take all the data and put it into a Merkle tree.  A simple "incremental" hash function is a Merkle path to the location to add the *next* entry.  It's log(n) in size and can be updated in the way they state.
+00:53 <bsm1175321> Of course that is ordered where yours is unordered.
+01:02 <gmaxwell> and then it doesn't work without making the data normative and ordered and you cannot remove from it without having all the data or getting an update proof.
+01:03 <gmaxwell> which is precisely what we're trying to avoid there: having a commitment scheme that forces nodes to keep the whole utxo set, since there are proposals that eliminate that requirement in exchange for other tradeoffs.
+01:20 <bsm1175321> gmaxwell: yep, I like it.  Now to figure out proofs of presence and absence... ;-)
+01:32 <bsm1175321> Using this ECMH scheme, a single block is also described by a single ECMH hash...and if committed to, can be added directly to the running tally.
+01:32 <bsm1175321> Does this improve the situation with validationless mining at all?
+01:33 <gmaxwell> No, not really. validationless mining is cooperative.
+01:34 <bsm1175321> Darn, but that's what I thought too... :-/
+01:35 <gmaxwell> One could block VFM based on non-cooperating parties by doing something like commitment = H(H(coinbaseoutputs)|H(accumulator)).  But then cooerating VFM miners could just share H(accumulator) values.
+01:35 <gmaxwell> The reason I point out that it's cooperative is that if someone spy mines on your stratum port and you dont like it, you can start giving them invalid work and make them waste their time. :)
+01:36 <gmaxwell> but to whatever extent uncooperative VFM exists you could dampen it that way.
+01:38 <bsm1175321> I wonder if the commitment could be required to involve the privkey of the coinbase in a verifiable manner...such that divulging the preimage of the commitment would share your coinbase privkey...
+01:50 <bsm1175321> I think not...whatever method is used to verify the commitment without the privkey (e.g. used by miners other than the creator of this block) can be shared at an intermediate computational stage.
+02:05 <bsm1175321> sipa: proof of presence is possible by presenting the sum of all hashes, *except* the one you're interested in, if computing the additive inverse is hard.
+02:06 <bsm1175321> e.g. instead of subtracting spent inputs, compute inputs as e.g. H("input"+txid) and outputs and H("output"+txid) and sum them all.
+02:06 <sipa> computing the inverse is trivial
+02:06 <sipa> we need for spedning
+02:06 <bsm1175321> Computing the preimage of the additive inverse is trivial?
+02:07 <sipa> it's a modular inverse in the MuHash case
+02:07 <sipa> it's a sign flip in the ECMH case
+02:07 <sipa> otherwise removing entries from the hash would be hard
+02:08 <bsm1175321> I'm exactly saying don't remove entries, accumulate everything.
+02:08 <sipa> then how can someone who receives a UTXO set verify its integrity?
+02:09 <sipa> ah, i think i see what you mean
+02:09 <bsm1175321> The commitment is to sum(outputs)+sum(inputs) rather than sum(outputs)-sum(inputs)
+02:09 <sipa> assume that you somehow have a group in which computing the inverse is hard
+02:09 <sipa> and now just compute a hash for all creations, and one for all spends
+02:09 <bsm1175321> yes.
+02:10 <sipa> sounds like you need an RSA group
+02:10 <bsm1175321> It's an O(1) proof too, which is pretty interesting considering Merkle proofs are O(log(N))
+02:10 <sipa> unfortunately, RSA groups have a trusted setup
+02:11 <sipa> (the person coming up with the modulus needs to know its factors)
+02:11 <bsm1175321> sipa: why RSA?  What's wrong with just prefixing the preimage with "input" or "output"?
+02:11 <sipa> that doesn't make computing an inverse hard
+02:12 <bsm1175321> Oh I see.  You give me a txid, I can compute H("output"+txid), take its inverse, and add it to the known commitment, to generate any proof you want.
+02:12 <sipa> yup.
+02:12 <bsm1175321> darn.
+02:12 <sipa> but in an RSA group you cannot invert
+02:12 <sipa> unless you know the factorization of the group modulus
+02:14 <sipa> ... apart from the trusted setup, that sounds very appealing actually
+02:15 <bsm1175321> Unfortunately I can't figure out a way to do proof of absence.  The "unordered" bit precludes it.  You'd have to impose an ordering to get proofs of absence.
+02:15 <sipa> you can produce of proof of spentness
+02:15 <sipa> or a proof of creation
+02:15 <sipa> or a proof of unspentness
+02:16 <bsm1175321> As separate commitments, yes...
+02:16 <sipa> if you have a commitment to both the multiplication of all the creations and one to the multiplication of all the spends
+02:18 <bsm1175321> That's a hell of a lot simpler than imposing some kind of ordering.
+02:18 <sipa> proofs would be 768 bytes, though
+02:20 <bsm1175321> Kind of kills the advantage of proofs being O(1)...
+02:21 <sipa> producing a proof also requires iterating over all unspent outputs, i think
+02:22 <sipa> (a proof of unspentness)
+02:23 <bsm1175321> Yes but that can be optimized by keeping intermediate sums in a binary tree.
+02:23 <sipa> with 384 bytes per node in the tree...
+02:23 <sipa> many times larger than the blockchain itself, i think
+02:24 <bsm1175321> Perhaps there's another way to make additive inverses hard...
+02:26 <bsm1175321> Or, use multiplication instead of addition...
+02:26 <sipa> that's what MuHash does
+02:27 <sipa> and a multiplicative inverse is easy
+02:27 <sipa> ... except in an RSA group :)
+02:27 <bsm1175321> Not in elliptic curves ;-)
+02:27 <sipa> there is no multiplication of EC points
+02:28 <sipa> and if you mean multiplication by integers, that's still trivial to invert
+02:30 <bsm1175321> Now I'm super confused.  Both pubkey derivation from a privkey and ECDH are ec point multiplications I thought...
+02:30 <sipa> multiplication of an EC point with an integer, yes
+02:31 <sipa> if a * B = C (with a an integer, and B and C points), it's hard to compute a from B and C
+02:31 <sipa> but trivial to compute B from a and C
+02:32 <bsm1175321> Ah I see...
+02:32 <sipa> because B = (1 / a) * C
+02:33 <bsm1175321> yep
+02:37 <bsm1175321> Perhaps if there were some kind of pairing, such that you compute the commitment on both sides of the pairing in different ways, such that on the "other" side of the pairing, the additive inverse requires knowledge of a preimage that you don't have...
+02:52 <bsm1175321> I don't think that works...nodes can compute everything on the "other" side of the pairing anyway...
+02:54 <gmaxwell> I see you reinvented RSA accumulators above.
+02:54 <gmaxwell> Note that they require trusted setup. You can get rid of the trusted setup by using a UFO ("unfactorable object") but they makes the numbers ~10x larger.
+02:56 <bsm1175321> My second idea seems to be reinventing a bilinear map accumulator: https://eprint.iacr.org/2008/539.pdf
+03:05 <bsm1175321> https://fc13.ifca.ai/proc/5-3.pdf
+03:09 <bsm1175321> In this literature, "revocation" can be directly mapped onto a "spent output", and they can indeed prove both presence and absence using accumulators.
+03:13 <fibonacci_> When do Fibonacci fragments get implemented?
+03:21 <danrobinson> fibonacci_: oh it's the main focus of most modern blockchain research
+03:21 <danrobinson> they've got us working in shifts
+03:25 <sipa> wth are fibonacci fragments?
+04:11 <fibonacci_> danrobinson: are you serious?
+04:11 <danrobinson> i am not
+04:12 <fibonacci_> It's the extra 5 decimals lol
+04:12 <fibonacci_> That was funny then
+04:12 <fibonacci_> You had me... it would be fruitful research to implement the Golden Ratio though for sure
+04:13 <fibonacci_> And it would take the attention of all the brilliant minds to accomplish it
+04:14 <fibonacci_> DNA is the most efficient data management tool known to man and crypto should be emulating it any way possible
+04:19 <fibonacci_> A very simple implementation is adding an extra 5 decimals for 13 total so that when bitcoins price goes through the roof the satoshi has a fragmentation of an additional 10000 units. 13 decimals seems to me to be the best way to break up the satishi. Just something for consideration
+04:30 <Fibonacci> Self similarity in multiple blockchains would allow for easier mending of multiple blockchains
+04:46 <sipa> Fibonacci: get lost
+04:48 <Fibonacci> rude
+04:48 <sipa> then stop producing nonsense
+04:51 <Fibonacci> How is the addition of 5 extra decimals and talking about a means of more effectively merging blockchain networks by organizing the data nonsense?
+04:53 <sipa> i don't believe you have any clue what you're talking about
+04:53 <sipa> prove me wrong by showing some code
+04:53 <Fibonacci> The topic talks about long term application I'm talking about if bitcoin becomes more valueable.
+04:53 <Fibonacci> I'm not a coder
+04:54 <sipa> then stop producing sentences with random technical terms in it
+04:54 <Fibonacci> I used multiple blockchains twice in one sentence my apologies
+04:56 <Fibonacci> I'm just using the best words I have to describe what I'm talking about but assuming I don't have a point before inquiring what I mean is the arrogance and dismissiveness that is so prevalent in the bitcoins Coding community and also why it has been stagnant for long periods
+04:58 <Fibonacci> It comes down to a few asshole creating cryptic language so they appear smart and projecting their ignorance on everyone who visits.
+04:59 <Fibonacci> ttyl
+05:00 <Fibonacci> If you guys were so smart things would operate on a much higher level. It's a joke. Get your shit together know it alls
+05:05 <gmaxwell> "creating cryptic language so they appear smart", says the guy calling five extra decimals "fibonacci fragments".
+12:18 <bsm1175321> sipa, gmaxwell from my reading of the accumulator literature this morning (mostly https://eprint.iacr.org/2008/539.pdf), it seems to me that such accumulators not only require a trusted setup, but also require an authority possessing a secret key to create the accumulator.
+12:19 <bsm1175321> While witness information and proofs can be updated with public information, the required use of this secret key to update the accumulator would seem to veto its use in a crypto-currency like setup.
+12:20 <bsm1175321> Is my understanding here correct?
+12:30 <kanzure> bsm1175321: http://diyhpl.us/~bryan/papers2/security/cryptography/accumulators/
+18:05 <sdaftuar> sipa: regarding the rolling utxo set hash proposal: it seems like a goal is to make the hash be implementation agnostic, if i understand correctly?
+18:06 <sdaftuar> sipa: if that's right, how do you think about the optimization to exclude provably unspendable outputs from the utxo set?  that seems like the sort of implementation-specific detail you'd want to avoid, maybe?
+18:07 <sipa> sdaftuar: ha, good point!
+18:08 <sipa> sdaftuar: well, not just implementation agnostic, but also efficient to maintain
+18:08 <sipa> but indeed - its specification would depend on what unspendable outputs are considered pruned
+18:09 <sdaftuar> right... so far, that rule is pretty simple, at least, so you could just hardcode that into a spec.  seems slightly ugly to have to do that though
+18:12 <gmaxwell> sdaftuar: well we made that rule simple with the idea in mind that it could be normative.
+18:13 <gmaxwell> (the OP_RETURN rule)
+18:13 <sdaftuar> gmaxwell: looks like there's also a max script size check
+18:14 <gmaxwell> sdaftuar: oh do we also use that to prevent putting them in the UTXO set? well thats a good idea that we do.
+18:14 <sipa>     bool IsUnspendable() const
+18:14 <sipa>     {
+18:14 <sipa>         return (size() > 0 && *begin() == OP_RETURN) || (size() > MAX_SCRIPT_SIZE);
+18:14 <sdaftuar> agreed!
+18:14 <sipa>     }
+18:16 <bsm117532> One might check that the OP_RETURN exists in a block...making such pruning undesirable, but that's only relevant if one can prove presence or absence from the rolling utxo set hash.
+18:17 <sipa> bsm1175321: ... what?
+18:18 <bsm117532> Excluding OP_RETURNS from the UTXO set commitment might be undesirable, but only if you can use it to prove the OP_RETURN is there...
+18:18 <sipa> you can trivially prove that the OP_RETURN is in the UTXO set by just giving the SPV proof of its inclusion
+18:19 <sipa> as it's unspendable, if it is created at any point in time, it will forever be in the UTXO set
+18:19 <bsm117532> That too.
+18:19 <sipa> (also, I don't care about OP_RETURNs, i consider them abusive)
+18:20 <bsm117532> But since your commitment is O(1), it could contain an arbitrary amount of unspendable junk and not bother anyone.
+18:21 <sdaftuar> bsm117532: not if you want to use it!
+18:21 <sdaftuar> ie if you want to give someone the utxo set and have them verify against the has, you need to keep the junk
+18:21 <sdaftuar> hash*
+18:22 <sdaftuar> so it's absolutely desirable to prune, as a practical matter.  just philosophically a little ugly, i think
+18:22 <sdaftuar> (ie, where do you draw the line)
+18:23 <bsm117532> Yes, it depends on how this commitment gets used.
+18:24 <sipa> AFAIK, it's only useful to compare UTXO sets :)
+18:24 <bsm117532> sipa: There should be exactly one OP_RETURN in a block, preferably in the coinbase, preferably constructed from something like opentimestamps.
+18:24 <sipa> bsm117532: i wish opentimestamps supported sign-to-contract :)
+18:27 <gmaxwell> sipa: petertodd has a lame "but it's complicated" argument that basically amounts to getting people to write code that even verifies hashtree membership is super hard.  It's true but if complicated is a bar no timestamp has any ground to stand on.
+18:29 <sipa> gmaxwell: i'm aware
+18:30 <sipa> i'm not arguing for it, just expressing my wish :)
+18:34 <instagibbs> I'm afraid that's a bit of cloud-yelling while certain groups are doing an op_return per file being timestamped...
+18:34 <instagibbs> (I do not disagree with s2c)
+19:07 <JackH> are there any code examples for CPFP anywhere?
+19:07 <sipa> how do you mean?
+19:07 <JackH> or how to construct it more specifically, as we are looking to implement CPFP features within our payment processing system in order to "help" low fee transactions
+19:08 <sipa> all you need to do is create a transaction that spends an unconfirmed output to yourself with higher fee
+19:08 <JackH> well we cant really ensure all transactions we process are going to clear within a day, so we might start running CPFP on some of them to push them through
+19:09 <sipa> also, offtopic here
+19:11 <andytoshi> sipa: gmaxwell: petertodd is going to add s2c support
+19:11 <andytoshi> he asked me to please write a pure python function to do it tho so that he doesn't need a dep, and i've been procrastinating
+19:13 <andytoshi> i recently saw him in person ready to forcefully argue for it, but he was already coming around on his own it seemed :)
+19:14 <bsm117532> You guys have any links as to how s2c works?
+19:17 <andytoshi> bsm117532: page 5 of https://download.wpsoftware.net/bitcoin/wizardry/mw-slides/2017-05-milan-meetup/slides.pdf is it ... there is also a bitcointalk post somewhere that references it
+19:17 <andytoshi> but there's no dedicated write-up anywhere that i'm aware of
+19:20 <andytoshi> the idea is that for any point P, the operation x -> `P + H(P||x)G` is a commitment operation ... in an ECDSA or schnorr signature, there are two points (the pubkey and "ephemeral key" which is made up per-signature) that you can do this operation with and still be able to produce a sig
+19:29 <instagibbs> I assume the ephemeral key would then be in two parts, and signer would prove it knows the other half?
+19:29 <andytoshi> that is how it works, yeah ... usually we use the word "nonce" instead of "ephemeral key", it's the same thing
+19:30 <andytoshi> so a signature that signs its pubkey _is_ actually a PoK of the secret nonce, but this isn't usually something people observe
+19:43 <JackH> so is this going to work in bitcoin?
+19:43 <JackH> will it be a bip?
+19:43 <andytoshi> s2c? yes, it works in bitcoin today
+19:43 <andytoshi> no need for a bip, it's like a scriptless script, nobody needs to know that anyone else is doing it
+19:44 <JackH> has anyone created any yet that is on the blockchain as an example? or wont it show?
+19:45 <andytoshi> it won't show, but if i had an example i would prove it to you
+19:45 <andytoshi> would be able to prove it*
+19:45 <JackH> sorry for asking a bit stupid, but in which cases can I use the feature?
+19:46 <andytoshi> i'm working on something that can make such sigs at https://github.com/apoelstra/sighacker but the actual s2c stuff isn't there yet, i got distracted by some other crypto
+19:46 <andytoshi> JackH: (a) timestamping, (b) anything where you want a signature to commit to something.... so for example your wallet might commit to its current state so that you have an untamperable audit log
+19:48 <JackH> current state could be balance at time of stamping for example?
+19:48 <andytoshi> more likely a merkle tree of everything it had done up to that point
+19:49 <andytoshi> but you could also throw your balance and anything else into that tree
+21:36 <andytoshi> JackH: so, take a look at the sig in tx ff1dca15029d1df57a601f180308bcb6b91f2e8e129668452eaf066cd0668fa6
+21:37 <andytoshi> the sha256 hash of 'This is andytoshi on 2017-05-16 21:30 UTC' is b9a31511e818c559b94ca06aa75bdd2491155b27e8c616e778d2ed8c22ddd057
+21:37 <andytoshi> and my original public nonce was 0308aec434612f56df3f02c4e678260424415882ebd3efc16d52e3f9c1e39afdb0 (you cannot know this unless i tell you)
+21:38 <andytoshi> you can check that the R value in the signature is the x-coordinate of <original nonce> + sha256(<original nonce> || <hash of 'This is andytoshi...'>)*G
+21:39 <JackH> hmm
+21:41 <JackH> oh wow you just did this one
+21:42 <andytoshi> yeah, one sec, i'm writing some sage code so you can see how to verify it
+21:45 <JackH> but with this, we can share pretty much anything, based on a regular tx, wow
+21:46 <andytoshi> well, commit to anything .. i did have to give you that extra data out of band
+21:46 <sipa> not share, commit
+21:46 <MaxSan> This is not right is it - https://www.reddit.com/r/Bitcoin/comments/6bkbig/how_does_sw_make_it_harder_to_raise_block_size/dhnbe9a/
+21:47 <JackH> true, commit
+21:47 <gmaxwell> MaxSan: no, it's not and I've corrected it at least six times on reddit.
+21:48 <gmaxwell> MaxSan: it's wrong at a couple levels, but I'm really exausted about refuting the same misinformation over and over again.
+21:48 <MaxSan> I need to start keeping links to responses
+21:48 <JackH> gmaxwell, you can now commit the amounts of times you did it directly on the blockchain
+21:48 <gmaxwell> lol
+21:49 <gmaxwell> it's hard to find commnets on reddit.
+21:49 <JackH> ah whats 2 years of responding to reddit nicks
+21:51 <andytoshi> JackH: https://0bin.net/paste/0gZ0QUfQj1wWvNbe#o3zFDUx4nrxXgeZC9NGfAMADZsDkVhrE6qOjOwbqmWp here is some sage code, it will output a x-coordinate and you've gotta squint at the rawtx to find it
+21:51 <andytoshi> that's as much UX work as i'm willing to do :P
+21:56 <gmaxwell> fwiw the varrious python libraries for bitcoin txn parsing work from sage.
+21:56 <Eliel_> Is the point of s2c that it removes the need for an OP_RETURN output?
+21:56 <gmaxwell> Eliel_: yes.
+21:56 <gmaxwell> we'll I don't know about "the point" but it does that.
+21:56 <gmaxwell> and in doing so eliminates bloat and also makes the transactions much more indistinguishable from ordinary transactions.
+21:57 <Eliel_> I am currently scratching my head about it and wondering if I really understood what it's for :)
+21:57 <Eliel_> or if there's more potential hidden away that I can't quite perceive right now
+21:57 <gmaxwell> well, as mentioned it makes them undetectable. So it helps protect against censorship.
+21:57 <sipa> Eliel_: if your goal is publishing data, no, because you can't use s2c to publish anything
+21:57 <andytoshi> any situation where OP_RETURN would be appropriate, s2c is (except for explicitly publishing data in a provable way)
+21:58 <gmaxwell> but if your goal were publishing data op_return hardly does that in any case.
+21:58 <gmaxwell> (because its so expensive and size constrained)
+21:58 <sipa> Eliel_: if your goal is to commit/timestamp data, yes, s2c is better (undetectable and smaller on chain)
+21:58 <andytoshi> in addition it lets you tag specific signatures, and therefore specific txes, with some metadata, in a provable way
+21:58 <andytoshi> i have some vague ideas about using this in a wallet so i can have some assurance it has not been tampered with
+21:59 <gmaxwell> yea, one application we previously discussed at blockstream was having wallets use this to commit to their metadata.. in particular things like reference exchange rates. So later if you need to prove your accounting records to someone you can show that you weren't going back and cooking the books retroactively.
+22:00 <andytoshi> ooo i'd never thought of that one
+22:01 <kanzure> why not just timestamp your records as you go along?
+22:01 <gmaxwell> thats what this would do.
+22:01 <kanzure> also why is retroactive cooking a problem-- isn't the problem mostly inline book cooking up fraud the whole time with dynamic writing of like umpteen zillion different histories?
+22:01 <JackH> cant this be used as a password?
+22:01 <mryandao> what's s2c?
+22:01 <kanzure> sign to contract
+22:02 <JackH> if I have the R and use it to return the value, and if those two compute, I "log in"
+22:02 <andytoshi> kanzure: so, if you are timestamping tx data with the actual transactions, you can't make parallel timestamps like that
+22:02 <sipa> JackH: "use it to return the value" ?
+22:02 <andytoshi> you also get a timestamp at "precisely the time the tx was created", which is more precise than ordinary timestamps (which are "about and around this clocktime")
+22:02 <JackH> so this is saved on the blockchain, and in order for me to read it, I have R
+22:03 <sipa> R is on the blockchain
+22:03 <andytoshi> there are two Rs here
+22:03 <kanzure> oh, timestamping next to actual wallet transaction. so this does not use calendar window aggregation magic.
+22:03 <sipa> what you have is a proof that the R was computed using some particular data as entropy
+22:03 <andytoshi> kanzure: right, though you could do that in parallel
+22:03 <MaxSan> someone should respond to him. i cant form a response as well as you lot can. I need to make a coctail instead.
+22:03 <sipa> meaning that that entropy existed at the time the transaction was created
+22:04 <andytoshi> MaxSan: i might take a look at it, but generally reddit is a black hole when it comes to this sorta thing
+22:04 <MaxSan> yeah it is
+22:04 <MaxSan> its why I sort of hang out here but so many new folks come there
+22:04 <MaxSan> and you have to kinda defend the fort =/
+22:06 <bsm117532> Super interesting.  Does petertodd want to put the opentimestamps root in a transaction like this, so using no OP_RETURNS?
+22:06 <bsm117532> And if you did, how would you find timestamped data?  Or is the idea that there are many opentimestamps servers making their own timestamps?
+22:07 <andytoshi> bsm117532: yes, at some point in the near future. and you find the data same as you do now
+22:07 <sipa> bsm117532: you don't 'find' timestamped data, you get a proof
+22:07 <bsm117532> Well sure, my question was more about the level of aggregation...
+22:08 <andytoshi> bsm117532: https://www.wpsoftware.net/ots/view/9219919b6a05421158dbff2784f808a9587ff118a1077fc02f5aac85ede979d3 here is a timestamp proof for something that i happen to have a proof for (i've forgotton what it is :))
+22:08 <andytoshi> you can see that already with OP_RETURN the thing that lands in the blockchain is very far removed from the actual data
+22:10 <gmaxwell> amusingly you could produce an exo-timestamper.  E.g. whenever you transact you offer a timestamp server to timestamp for it.  If you successfully return a useful proof to it.. it gives you tokens yous you can use to ask it to timestamp things later. :P
+22:11 <gmaxwell> and the timestamp server itself never transacts, except if no one else does for a long time.
+22:12 <bsm117532> gmaxwell: so every transaction could potentially have a timestamp (even someone elses!)
+22:12 <gmaxwell> yes. in what I described it would usually be someone elses.
+22:13 <bsm117532> The timestamp server would have to give you the timestamp root, then you sign, then the timestamp server verifies it and broadcasts it if it's correct?  If it's not correct it just discards it and says "that transaction has no timestamp commitments".
+22:16 <gmaxwell> bsm117532: yea, and it would just give many users the same stuff to timestamp and only clear its queue when it gets an acceptable one.
+22:18 <Cobra-Bitcoin> Reddit is basically a misinformation producing machine
+22:25 <gmaxwell> yea :(
+22:26 <gmaxwell> when I was a we lad I thought the internet would free the minds of the world,  but improved technology and power imbalances have made it the greatest coercion tool ever imagined, I fear.
+22:28 <kanzure> wait was freeing minds the goal?
+22:30 <Cobra-Bitcoin> I guess the internet was always supposed to be a place for the free exchange of information, but nobody said that that information had to be accurate, or reliable
+22:30 <gmaxwell> technology doesn't have goals, it has implications.
+22:31 <Cobra-Bitcoin> At some point, like with /r/btc, the lies become so great and enormous that nobody can even challenge them anymore effectively
+22:31 <gmaxwell> As a young man I thought the implication of everyone inexpensively being able to reach everyone else would have one set of benefits, which is somewhat has... But the costs weren't what I imagined.
+22:33 <kanzure> get better friends that don't spam you
+22:34 <gmaxwell> The first sign of trouble that I really saw was in 1998 or so, when a woman I was dating decided that she was actually an elf, and created a mailing list which was full of other people that earnestly thought they were elves. And with 100 of these people constantly talking to each other they became all quite convinced that this was all totally normal.  Fortuately their views were more or less harm
+22:34 <gmaxwell> less, but they easily could have been otherwise.  So even without funded commercial or state-actor manipulation and fancy influence tools, shills, and whatnot .. a group of people managed to self-affirm themselves into a really weird space.
+22:35 <MaxSan> i feel ive jumped into something here again lol
+22:35 <MaxSan> Where exactly do I find these elf girls? asking for a friend.
+22:36 <gmaxwell> uh. lol.
+22:36 <MaxSan>  :P
+22:36 <gmaxwell> I doubt their mailing list exists anymore. I could try to remember it. I don't talk to her anymore, though for reasons unrelated to deciding she was an elf.
+22:37 <MaxSan> Only messin
+22:37 <MaxSan> ..oO
+22:37 <gmaxwell> but yea, pre-internet it was much harder to form a cult.
+22:37 <MaxSan> But yeah self reinforcing views under closed walls is very easy to slip into
+22:38 <MaxSan> Not always negative/positive but are what they are. I have went from place to place on the internet and met the same people in small unrelated communities. Great minds think alike? unlikely in our case lol
+22:38 <gmaxwell> it's not just that though. _influence_ is unfortunately easy. Absent someone trying to manipulate it, it can fall into self-amplifying traps...
+22:38 <MaxSan> The more complex a topic is like bitcoin though the more people need to look at others for direction
+22:38 <Cobra-Bitcoin> The concept of a "social" or "mind" virus is interesting, like I've noticed the /r/btc folks repeat the exact same talking points, as if brainwashed or infected with a mind virus like something out of Ghost in the Shell
+22:39 <gmaxwell> Cobra-Bitcoin: to be fair, a lot of them are actually the same people under different names. :)
+22:39 <MaxSan> ding ding... 5 points lol
+22:44 <gmaxwell> Cobra-Bitcoin: Ver told Shrem that ver was spending $500k/mo 'promoting BU' (shrem later apologized for publishing ver's private info... :P)  consider the kind of influence that gives you on a largely open venue like reddit.
+22:45 <Cobra-Bitcoin> He definitely has a shill army working his sub, after a while I see the same sets of usernames posting, the usual suspects, Adrian-X, Ant, increaseblocks, that Anna person, etc
+22:46 <sipa> can we not turn this channel into #rant-about-reddit?
+22:46 <gmaxwell> Esp if you've got these people cyborged up with tools like https://np.reddit.com/r/shills/comments/4wl19r/alleged_paid_shill_leaks_details_of_organization/?st=j2884gao&sh=8b40f558
+22:47 <gmaxwell> sipa: sorry, wasn't even really trying to rant about reddit.
+22:47 <gmaxwell> But rather the general problem with anonymous open communication channels that leave them super vulnerable to disruption.
+22:47 <sipa> i'm aware, and i think it's fine
+22:47 <gmaxwell> (including, FWIW, this channel.)
+22:47 <sipa> but i'd also like to keep the bitcoin drama out of here
+22:47 <gmaxwell> Fair enough.
+22:48 <Cobra-Bitcoin> A technical question sipa, what's going to likely happen if segwit doesn't activate?
+22:49 <sipa> Cobra-Bitcoin: i'd consider that a political question, but i'll bite: as long as there seems to be ecosystem support for it, i expect that a new deployment will be proposed
+22:49 <sipa> as far as development is concerned, i consider segwit done
+22:50 <gmaxwell> Cobra-Bitcoin: I've always just assumed that a new deployment would be proposed on the next available BIP9 bit, perhaps with the same or different activation criteria.  The fail-to-active seems like it may be prudent based on feedback I've seen from users.
+22:51 <gmaxwell> Cobra-Bitcoin: or I'd say that the default for _any_ bip9 thing is that it keeps getting redeployed so long as there is interest for it.  And stops getting redeployed if interest moves elsewhere (e.g. if a better option comes along)
+22:51 <gmaxwell> Cobra-Bitcoin: I think we'd probably already gear up for a redeploy but for segwit it's somewhat more complicated than most softforks because there are P2P interactions.
+22:51 <gmaxwell> E.g. it would be simpler to only have one deployment window programed at a time in a given piece of software.
+22:52 <Cobra-Bitcoin> I'd say the time for a hard fork is soon to be honest, a hard fork with segwit, and other fixes is needed
+22:52 <Cobra-Bitcoin> Bitcoin is slowly becoming extremely hard to change, so good to do the hard fork in the next few years
+22:52 <gmaxwell> Cobra-Bitcoin: well the BIP148 UASF is darn near exactly that.
+22:53 <sipa> Cobra-Bitcoin: hmm, i disagree
+22:53 <sipa> i don't think that fear of stagnation is a good reason for a hardfork
+22:53 <gmaxwell> as far as other changes, I think it's preferable to seperate things. Bundling things which could be logically seperated is a little coersive (perhaps more than a little). For segwit we carefully cut it to a core set of things which all depend on each other.
+22:54 <Cobra-Bitcoin> You can barely change the system as it is now, in 2-3 years, nobody will have any control whatsoever over Bitcoin
+22:54 <sipa> Cobra-Bitcoin: sounds awesome
+22:54 <gmaxwell> And stagnation would be very low on the list of risks that I'd account up for Bitcoin.
+22:54 <sipa> if the ecosystem wants segwit, a user-triggered softfork seems the best way to proceed
+22:55 <sipa> that does not require forking off those who aren't interested in it
+22:56 <gmaxwell> Cobra-Bitcoin: The kind of stagnation where changes only happen where they are very widely supported, and still accomidate people that would prefer to ignore them is a pretty good outcome generally. That doesn't imply an inability to adopt useful changes.
+22:56 <gmaxwell> we certantly don't want to end up like ethereum or ripple, which are more on the other end of the spectrum. :)
+22:57 <sipa> Cobra-Bitcoin: my wish is that people wouldn't see one controversial change as blocking other improvements
+22:57 <Cobra-Bitcoin> I'm talking about a situation where changes can't happen at all, even if they're good ideas and well supported, like with Segwit but much worse
+22:57 <gmaxwell> Cobra-Bitcoin: back when hearn and gavin started yelling about wanting a hardfork I proposed we do something that just did a number of the really obvious technical cleanup changes (timewarp, header bit recovery, etc.) but sadly they were vigorously opposed because they wanted to damnd removal of the blocksize limiti in trade.
+22:58 <gmaxwell> Cobra-Bitcoin: It's not clear to me if that outcome is really possible. Though the bar might move arbritarily high.
+22:58 <gmaxwell> Cobra-Bitcoin: if it is possible, it would be fantastic news. Though I agree with your thinking that it would be regrettable if we didn't get in some of the known improvements.
+22:59 <gmaxwell> But at the same time the set of improvements we know of today are going to be tiny compared to the ones we'll eventually find.
+23:00 <Cobra-Bitcoin> Some improvements are better than nothing
+23:00 <gmaxwell> maybe, though at what cost?
+23:01 <sipa> Cobra-Bitcoin: why would changes stop happening at all? if it's just because miners don't want something, and others do, then the ecosystem can easily force miners
+23:02 <gmaxwell> yea, miners really aren't much of a concern there.
+23:02 <sipa> Cobra-Bitcoin: if it's due to a disagreement inside the users of the system, a split may happen
+23:02 <sipa> i think that would be sad, but not terrible if done in a respectful way
+23:02 <Cobra-Bitcoin> The ecosystem has shown that it won't do anything that has even the possibility of a split or ruining Bitcoin's brand
+23:02 <sipa> and for good reason
+23:02 <gmaxwell> and I think that segwit adoption has show that ecosystem can easily gather overwhelming support around a tech improvement.
+23:03 <sipa> but at some point too much may become too much
+23:03 <gmaxwell> The biggest complication there is that people have misrepresented BIP9 as a miner vote and managed to present miner votes as somehow a virtuious way of 'deciding' things.
+23:04 <gmaxwell> Cobra-Bitcoin: I think you're perhaps being too anxious there. Bitcoin should exist and be heavily used for hundreds or thousands of years.... some months delay in an improvement will see like nothing.
+23:04 <gmaxwell> (in hindsight)
+23:05 <Cobra-Bitcoin> Bitcoin is in it's "early history" right now, so we should all be doing like Satoshi did and getting as much set in stone as possible before the system becomes too hard to be changed in 3-5 years
+23:06 <sipa> i don't think "too hard to change" is necessarily an outcome
+23:06 <sipa> too hard to hardfork perhaps
+23:07 <gmaxwell> For even simple web technology like HTTP2 which has none of the complex consensus implications -- it's taken years to get it speced and deployed.
+23:07 <sipa> disagreement about how to deal with this one aspect of scalability shouldn't hinder other improvements, and i hope that eventually we'll see that
+23:09 <gmaxwell> 4 byte ASN numbers in BGP,  -- again, BGP far less global consistency requirements than Bitcoin, but not none at all--  started their discussion in 2001,  was finally standarized in 2007, and was first deployed on the internet in 2012  (and then promptly caused an internet wide partition due to corner case behavior making it not actually a soft-fork) :P
+23:09 <gmaxwell> (this change was required for there to be more than ~65535 globally routable networks on the internet.)
+23:12 <Cobra-Bitcoin> Hopefully Core will be a bit more aggressive with the next Segwit deployment
+23:13 <gmaxwell> Yea, probably: we know a lot more now than before.
+23:14 <gmaxwell> One of the problems with softforks is that it's hard to gauge support in advance of launching them but you must program the software completely in advance.
+23:14 <gmaxwell> We didn't know for sure that within a few months we'd have 90%+ nodes ready for it, for example... we could have guessed but it would have been a guess.
+23:15 <Cobra-Bitcoin> It's amazing how many downloads Core binaries get...
+23:15 <gmaxwell> We now have another year of testing and expirence, a deployment on litecoin, and overwhelming feedback from the user and business communities.
+23:15 <gmaxwell> And we know that our lazy but safe triggering mechenism is getting gamed by a couple oversized miners.
+23:17 <Cobra-Bitcoin> People are updating their nodes more often now, the current set of full node operators are a lot more engaged
+23:26 <gmaxwell> Cobra-Bitcoin: hard to know in detail though.. e.g. if a bunch of those are just 'moral supporters' who only own a few bitcents and never transact, it might not mean as much as it seems.
+23:26 <gmaxwell> oops

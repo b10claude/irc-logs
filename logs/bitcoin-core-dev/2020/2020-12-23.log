@@ -1,0 +1,129 @@
+00:09:58 <sipa> justinmoon: sorry, no experience with docker
+00:18:07 <jonatack> justinmoon: https://github.com/jonatack/bitcoin-development/blob/master/gitian-building.md
+00:18:45 <jonatack> (it's docker-based)
+00:19:16 <phantomcircuit> MarcoFalke, btw https://github.com/bitcoin-core/qa-assets/pull/37
+00:19:20 <phantomcircuit> that's actually merged
+00:41:47 <justinmoon> jonatack: perfect, thanks
+04:13:14 <bitcoin-git> [bitcoin] pstratem opened pull request #20751: [fuzzing] Use subprocess.Popen call directly, remove use of thread pool. (master...2020-12-22-fuzz-test-runner) https://github.com/bitcoin/bitcoin/pull/20751
+04:46:11 <bitcoin-git> [bitcoin] pstratem opened pull request #20752: [fuzzer] generate new seeds in an infinite loop with random parameters (master...2020-12-fuzz-test-runner-infinite-generate) https://github.com/bitcoin/bitcoin/pull/20752
+04:53:19 <phantomcircuit> sipa, ^ those seem to work nicely
+04:57:02 <sipa> mutate_depth uniformly up to 15, wow
+04:57:21 <sipa> i haven't experimented with that, but assumed that the default of 5 was pretty good
+04:59:15 <sipa> phantomcircuit: i believe it also makes sense to vary the -max_len parameter
+04:59:30 <sipa> giving proportionally more time to short inputs seems to help
+05:00:43 <phantomcircuit> sipa, there's already a strong bias towards smaller inputs with another parameter which is uhhh
+05:01:01 <phantomcircuit> len_control
+05:03:46 <phantomcircuit> i might need to upstream to clang a change to the max_total_time behaviour, for process_message even with 300 seconds it exits after like 100 tests
+05:04:23 <sipa> phantomcircuit: another possibility is just not starting with the full corpus, but just a random subset of limited size
+05:06:04 <sipa> phantomcircuit: the len_control isn't useful for us i think... yes, you want short and long, but you don't want that within one run... we run so long that hopefully there is good coverage on all lengths already
+05:06:36 <phantomcircuit> oh i forgot to add a sleep to the loop
+05:06:37 <phantomcircuit> heh
+05:07:13 <phantomcircuit> sipa, right so random max_len between like 100 and 4,000,000 ?
+05:07:24 <sipa> by default max_len is 4096
+05:07:41 <sipa> and len_control is on
+05:07:43 <phantomcircuit> uh no by default it guesses based on the corpus
+05:07:57 <phantomcircuit> which for process_message ends up being >1MiB
+05:07:58 <sipa> oh, ok, but if the corpus has nothing big, it's set to 4096 afaik
+05:08:20 <phantomcircuit> INFO: -max_len is not provided; libFuzzer will not generate inputs larger than 1007323 bytes
+05:08:48 <sipa> longer term i think we want an absolutely max_len configured for every target
+05:08:52 <phantomcircuit> it's based on what's n the corpus and afaict the only way for it to grow is to have lots of things which are near the max and restart the process
+05:09:01 <phantomcircuit> it'll then guess that max_len should be longer and bump it
+05:19:57 <phantomcircuit> sipa, yeah agree, i suggested upto 4MiB since that's the largest valid network message, i think?
+05:27:47 <sipa> but fuzzing with such large inputs is super slow
+05:28:48 <sipa> so i think you want the max_len parameter exponentially distributed between say 64 and 4096 for most targets, and maybe forna few exceptions with a higher max
+05:35:49 <phantomcircuit> 2 ** random.randint(1,12)
+05:35:52 <phantomcircuit> maybe?
+05:35:59 <phantomcircuit> actually that starts too small
+05:36:12 <phantomcircuit> 2 ** random.randint(6,12)
+05:40:02 <sipa> math.round(2.0 ** random.uniform(6.0, 12.0)) ?
+05:41:19 <phantomcircuit> does the max length need to be uniformly within the range? 
+05:42:13 <phantomcircuit> maybe just powers of 2 is ok?
+05:46:11 <sipa> that's not uniform
+05:47:37 <phantomcircuit> sipa, ?
+05:50:52 <sipa> 2**random.uniform is exponential, not uniform
+05:56:28 <phantomcircuit> sipa, oh no i mean like instead of powers of 2 that will also be values inbetween
+05:56:37 <phantomcircuit> it's still distributed exponentially
+05:59:18 <sipa> yeah, why restrict to just powers of 2? :)
+05:59:26 <sipa> (no strong opinion, i'm sure it's all fine)
+06:02:10 <phantomcircuit> btw the largest corpus i have is now for the bloom_filter and asmap tests which is interesting
+06:02:34 <phantomcircuit> i think the process message one just explodes trying to load it's corpus actually
+06:41:16 <phantomcircuit> sipa, yeah i tried specifying -runs instead of -max_total_time and im running into the problem i thought i would
+06:41:33 <phantomcircuit> all the processes are now expensive things to run cause they sort of clog up the works
+08:27:57 <jonasschnelli> what is the reason to extend the fuzzer seeds? Catching more potential issues?
+08:30:20 <sipa> jonasschnelli: that's literally what fuzzing is
+08:30:25 <sipa> finding more seeds
+08:30:59 <sipa> finding more inputs that cover more code, or more potential issues
+08:31:07 <jonasschnelli> I think my understanding of fuzzing is weak... I need to read more about it first
+08:31:32 <jonasschnelli> I always thought its running a random stream against all possible APIs for a very long time
+08:32:27 <sipa> every fuzz target is a function that takes a byte array, and uses it to decide what things to call
+08:32:40 <sipa> some targets just call functions, and don't do anything elae
+08:33:13 <jonasschnelli> okay. I get that.
+08:33:15 <sipa> others have full simulators of what the expected behaviour is going to be and compares with it
+08:33:28 <sipa> fuzzing is finding those input byte arrays, called seeds
+08:33:47 <sipa> it does that by applying random mutations to existing seeds
+08:33:59 <sipa> or trying new things
+08:35:09 <sipa> when people spend CPU time fuzzing, the output is finding more seeds, because it somehow found something that appears either more interesting than all seeds there were before, or because it does the same but with a smaller seed
+08:35:22 <jonasschnelli> so the seeds are actually not a random-stream-seeds that is used for pure fuzzing of a function(or API)? They decide what to call?
+08:35:41 <sipa> that's right, they are the exact input fed to the fuzz target
+08:36:31 <sipa> our CI infrastructure also runs these seeds as part of the tests, but without trying to generate more
+08:36:48 <jonasschnelli> you wrote "more interesting",.. does the fuzz target track to code paths (or percentage) beeing used?
+08:36:54 <sipa> yes
+08:36:56 <sipa> and more
+08:37:08 <jonasschnelli> I see
+08:37:22 <sipa> it has counters for various things; code blocks, branches, ..
+08:37:56 <sipa> if you run in -use_value_profile mode it counts specific values seen in comparisons too
+08:37:56 <jonasschnelli> so one can say there are "better" and "weaker" seeds?
+08:38:10 <sipa> it"s the combimed corpus that matters
+08:38:29 <sipa> but the goal is ultimately finding a small combined corpus with maximal coverage
+08:38:44 <jonasschnelli> the more counters a seed hits the better,.. but overall, you want all "counter" to be hit by a range of seeds?
+08:38:55 <sipa> right
+08:39:05 <jonasschnelli> thanks. TIL
+08:39:35 <sipa> it's annoying that you need a separate build/configure foe it
+08:39:44 <sipa> i have a separate worktree for that
+08:40:06 <sipa> it's fun to play with
+08:40:12 <jonasschnelli> Yes. That's the reason why I haven't looked closer into it. :)
+08:40:28 <sipa> just follow doc/fuzzing.md
+08:40:37 <jonasschnelli> will do
+08:40:54 <sipa> we have a test/fuzz/test_runner.py that lets you more easily do larger scale testing 
+08:41:17 <sipa> but just running a fuzzer directly will prpbably be more informative
+08:41:57 <sipa> just compile with --with-sanitizers=fuzzer --enable-fuzz, and run e.g. FUZZ=asmap src/test/fuzz/fuzz
+08:42:31 <jonasschnelli> ok
+08:42:37 <sipa> it'll test you when it finds new inputs, and some metrics about coverage
+08:42:54 <sipa> you need to specify a dir name to leg it save its seeds
+08:43:28 <sipa> *let
+08:44:16 <sipa> *tell
+11:34:41 <bitcoin-git> [bitcoin] MarcoFalke pushed 2 commits to master: https://github.com/bitcoin/bitcoin/compare/98de9eb1aa84...e669c3156ff8
+11:34:42 <bitcoin-git> bitcoin/master fa957f8 MarcoFalke: test: Add race:SendZmqMessage tsan suppression
+11:34:42 <bitcoin-git> bitcoin/master e669c31 MarcoFalke: Merge #20748: test: Add race:SendZmqMessage tsan suppression
+11:34:56 <bitcoin-git> [bitcoin] MarcoFalke merged pull request #20748: test: Add race:SendZmqMessage tsan suppression (master...2012-ciSuppZmq) https://github.com/bitcoin/bitcoin/pull/20748
+16:01:45 <bitcoin-git> [bitcoin] MarcoFalke opened pull request #20753: rpc: Allow to ignore specific policy reject reasons (master...2012-policyRpcIgnore) https://github.com/bitcoin/bitcoin/pull/20753
+17:05:05 <luke-jr> MarcoFalke: you know #7533 is still maintained, right? could just reopen that..
+17:05:07 <gribble> https://github.com/bitcoin/bitcoin/issues/7533 | RPC: sendrawtransaction: Allow the user to ignore/override specific rejections by luke-jr · Pull Request #7533 · bitcoin/bitcoin · GitHub
+17:20:05 <MarcoFalke> luke-jr: Sure, happy to repoen
+17:20:29 <MarcoFalke> It was tagged "up for grabs", so I implemented a minimal patch that still achieves a goal
+17:21:00 <MarcoFalke> you can rebase on top of mine, if you want
+17:23:03 <luke-jr> MarcoFalke: at this point, I guess it might be more productive if I just review yours and get that in first
+17:25:18 <luke-jr> just seemed strange to go about it that way *shrug*
+17:26:52 <MarcoFalke> Yeah, I wasn't aware that 7533 is still maintained
+17:33:21 <luke-jr> ah
+17:45:56 <miketwen_> looking for some clarity here.. smartfee estimator is used by default for bitcoin node correct? if you are not synced with the blockchain it will use fallbackfee if enabled. correct? In terms of priority or the decision tree I'm wondering how this relates with paytxfee..  and then I would guess settxfee would be the same logic as paytxfee but replace paytxfee?
+17:51:54 <jonatack> miketwenty1: right, settxfee overrides (global) -paytxfee setting
+17:53:03 <jonatack> settxfee is per-wallet
+17:53:27 <miketwenty1> settxfee overrides smartfee estimate?
+17:56:00 <jonatack> miketwenty1: yes iirc, see: ./src/bitcoin-cli help settxfee
+17:57:38 <miketwenty1> jonatack: there are many flags for targets / fees and such.. has anyone made a diagram or decision tree on what takes priority over what by any chance?
+17:57:55 <miketwenty1> in terms of what fee gets paid for a tx
+18:04:04 <jonatack> miketwenty1: i agree that it's a bit confusing. if you want to set an explicit fee rate, know that in 0.21 and master it is now possible to pass the fee rate (not absolute fee, but the fee rate) in sat/vB with all of the various send commands (fee_rate param, see the rpc help)
+18:05:14 <jonatack> miketwenty1: i've noted your suggestion to clarify this somewhere, thanks
+18:34:57 <bitcoin-git> [bitcoin] amitiuttarwar opened pull request #20755: [rpc] Remove deprecated fields from getpeerinfo (master...2020-12-getpeerinfo-deprecate) https://github.com/bitcoin/bitcoin/pull/20755
+18:57:53 <jonatack> miketwenty1: i've begun improving the settxfee help and (new rpc) setfeerate help in #20391 and will look at updating both helps with more info 
+18:57:57 <gribble> https://github.com/bitcoin/bitcoin/issues/20391 | wallet: introduce setfeerate (an improved settxfee, in sat/vB) by jonatack · Pull Request #20391 · bitcoin/bitcoin · GitHub
+18:59:17 <jonatack> and will do the same for estimatesmartfee and the (new rpc) estimatefeerate helps (the new RPCs are in sat/vB)
+19:01:06 <jonatack> and work to make these RPCs more user-friendly and reassuring to use
+19:49:03 <bitcoin-git> [bitcoin] amitiuttarwar opened pull request #20756: [doc] Add missing field (permissions) to the getpeerinfo help (master...2020-12-getpeerinfo-permissions) https://github.com/bitcoin/bitcoin/pull/20756
+19:58:50 <justinmoon> FYI: jonatack's docker-based gitian guide (https://github.com/jonatack/bitcoin-development/blob/master/gitian-building.md) is much easier to follow than the official virtualbox-based docs (https://github.com/bitcoin-core/docs)
+20:06:06 <jonatack> thanks! it's based on fanquake's guide
+20:22:23 <bitcoin-git> [gui] hebasto opened pull request #161: Rework RPCConsole::banSelectedNode function (master...201223-ban) https://github.com/bitcoin-core/gui/pull/161
+20:22:49 <bitcoin-git> [bitcoin] jonatack opened pull request #20757: doc: tor.md and -onlynet helpupdate -onlynet help in src/init.cpp (master...tor-md-doc-updates) https://github.com/bitcoin/bitcoin/pull/20757
+20:23:48 <jonatack> ^ when github opens the pull before you finished typing the title
+21:25:38 <bitcoin-git> [bitcoin] ajtowns opened pull request #20758: net-processing refactoring -- lose globals, move implementation details from .h to .cpp (master...202012-netproc-refactor) https://github.com/bitcoin/bitcoin/pull/20758

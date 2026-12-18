@@ -1,0 +1,61 @@
+09:14 <real_or_random> here's a naive question: do the tests work on windows?
+09:15 <real_or_random> we try to access /dev/urandom but fall back if we're unable to https://github.com/bitcoin-core/secp256k1/blob/master/src/tests.c#L5216
+09:22 <sipa> pretty sure that won't work
+10:08 <elichai2> real_or_random: should I write an appveyor config for secp? and for rand, we can easily add support for `CryptGenRandom` or even fallback to `rand(3)`
+10:57 <real_or_random> we I think we should first figure out if we can compile the tests for windows (can someone try?) and then replace /dev/urandom
+10:58 <real_or_random> appveyor would certainly be helpful but I'm somewhat hesitant given the "general CI revamp" issue. but yeah, if it's not a lot of work, why not
+10:58 <real_or_random> it's certainly tangible progress :)
+11:00 <real_or_random> a related question is whether we should provide a function for secret key generation that works across a few platform. it's weird that we have one but I guess the reason is that we want so be super portable?
+11:43 <elichai2> I already have one ready for rust-secp, don't think it will be much effort
+11:44 <elichai2> what secret key generation function?
+11:49 <elichai2> I can also try and still hebasto's work on bitcoin core for windows github actions instead of appveyor if that's preferable
+12:17 <real_or_random> we currently don't have a function to generate to secret key
+12:18 <real_or_random> we just tell the user that a secret key is random byte string of length 32
+12:19 <real_or_random> don't know, if I remember correctly the conclusion was the permission management of github action is not suitable for core?
+12:39 <elichai2> oh right forgot about the whole permissions thing
+13:02 <elichai2> real_or_random: do we even have a compile path for windows?
+13:02 <elichai2> I assume autotools doesn't work on windows hehe
+13:05 <real_or_random> well. the core repo has a MSVC config for example, which sets -Ds manually
+13:06 <real_or_random> but by default they use mingw-64. I have no clue when it comes to developing on windows, so no idea
+13:07 <elichai2> I can probably execute MSVC directly. in rust the `cc` crate makes this so much easier lol
+13:12 <real_or_random> I opened https://github.com/bitcoin-core/secp256k1/pull/731 and https://github.com/bitcoin-core/secp256k1/pull/732 which both should be very quick to review
+13:13 <real_or_random> I think ideally we want both in the end
+13:13 <real_or_random> MSVC is preferable because we test gcc on other platforms at least
+13:13 <real_or_random> both = MSVC and mingw
+13:14 <elichai2> I think cmake works on windows too, so another option(people probably will be against hehe)  is to move to cmake, but I know that core already bypasses leveldb's CMake
+13:14 <elichai2> I think we can get mingw within travis
+13:16 <elichai2> let's see how it works out :) https://travis-ci.org/github/elichai/secp256k1/builds/669237200
+13:17 <real_or_random> cool
+15:02 <Chris_Stewart_5> waxwing: I pinged elichai2 about what it would take to implement podle stuff in secp256k1, nkohen has been talking internally at Suredbits aobut what it is useful for for our stuff
+15:02 <Chris_Stewart_5> elichai2: You think it might be possible to implement with the public api?
+15:03 <elichai2> I think so, yes. but a lot more with the ecdh API and less with the tweaking functions, as the tweaking functions on pubkeys aren't CT
+15:03 <waxwing> i recall gmaxwell had some comments on a thread in libsecp repo about this, have you seen it?
+15:04 <elichai2> at least the variant waxwing talks about (haven't read the other paper yet)
+15:04 <Chris_Stewart_5> waxwing: I have not, do you have a link handy?
+15:04 <waxwing> i'll find it.
+15:04 <waxwing> https://github.com/bitcoin-core/secp256k1/issues/706#issuecomment-570868655
+15:06 <waxwing> he's right in saying we used the e- version to save space. (in other words, the commitment opening is (s, e, P, P2) rather than (s, R1, R2, P, P2) (although P could be implicit depending on circs)
+15:06 <waxwing> and the commitment we use is just H(P2)
+15:06 <elichai2> yeah that was obvious, it's a tradeoff between space and CPU
+15:07 <elichai2> but he didn't talk about the idea of implementing this into libsecp
+15:08 <elichai2> Chris_Stewart_5: another problem with implementing outside of libsecp, is the overhead, not sure how big it is though.
+15:09 <waxwing> i remember the slight problem i had was this: although secp binding gave me additive and multiplicative tweak, i still needed to do s = k + ex externally, i.e. i couldn't use an inbuilt schnorr (actually it was so long ago maybe a schnorr api was not exposed, i forget)
+15:10 <elichai2> well technically you can use the `secp256k1_ec_privkey_tweak_add/mul`, not that it's pretty
+15:11 <elichai2> my problem was mostly with your usage of  `secp256k1_ec_pubkey_tweak_mul` which isn't CT with regards to the tweak
+15:12 <Chris_Stewart_5> CT = constant time right?
+15:12 <elichai2> yes
+15:13 <waxwing> was the above comment to me? if it was, then i guess i understand and agree. not sure why i couldn't/didn't do that.
+15:14 <elichai2> yeah
+15:15 <Chris_Stewart_5> Just for some context for the rest of the channel, this the mailing list post nkohen was looking at for payment points https://lists.linuxfoundation.org/pipermail/lightning-dev/2019-November/002316.html
+15:16 <waxwing> yes i've been musing about that quite a bit. i keep forgetting the DLEQ component. it's all pretty interesting.
+15:31 <real_or_random> I haven't looked at this but I don't think it makes sense to implement it using the public API
+15:31 <real_or_random> if you need an implementation, let's talk about where we can implement this using the public API
+15:32 <real_or_random> s/public/internal in my previous message
+15:33 <real_or_random> I mean it's unclear at the moment if this can end up in secp256k1 here but even if not, it could end up in a fork like secp256k1-zkp or a new fork
+15:53 <nickler> Until secp256k1-zkp is rebased I'd suggest to base it on libsecp, but in general it would be better suited for -zkp. Fwiw I wrote down some notes how an implementation could differ from podle.py (https://github.com/niftynei/lightning-rfc/pull/1#pullrequestreview-361460805)
+16:01 <elichai2> nickler: sounds like hell to keep rebase it. I'd give up and just merge updates at this point lol
+16:11 <nickler> afaik -zkp is mostly just additional files, there's few changes in existing files
+16:13 <real_or_random> it's *mostly* this. we had the plan to change it to really be only additional files, and we should really do this
+16:13 <real_or_random> except for maybe the build system stuff
+16:14 <real_or_random> that will make rebasing much simpler
+16:14 <real_or_random> it's not exactly hell, it's annoying but doable

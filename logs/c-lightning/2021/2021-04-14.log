@@ -1,0 +1,117 @@
+09:50 <cdecker> It means the channel that is reporting the error has insufficient balance to perform the payment. The solution is to find another route (which `pay` should do automatically) or have the operators of the channel endpoints rebalance.
+10:51 <openoms> Has anyone looked into building docker images for aarch64 (ARM)? Would like to use them with https://github.com/bottlepay/lightning-benchmark
+11:10 <darosior> openoms: iirc we have one ?
+11:10 <darosior> openoms: Yeah, there: https://github.com/ElementsProject/lightning/blob/master/contrib/linuxarm64v8.Dockerfile
+11:12 <openoms> ahh cool, it is not on dockerhub yet right?
+11:12 <openoms> no problem I can build myself
+12:03 <cdecker> It's mostly used to run tests on alternative supported archs, hence we did not publish it
+12:20 <rny> openoms: i have a docker build that's slimmer
+14:57 <vincenzopalazzo> Hello cdecker, relater to this comment https://github.com/ElementsProject/lightning/issues/4425#issuecomment-818851499, do you mean that could be a solution pass a flag to the command to query the db and get the info about the closed channels?
+15:11 <cdecker> Yep, that might be a solution, though we need to look at what we are currently using to back the query (DB or in-memory) in order not to duplicate results
+15:36 <az0re> Hello all, currently being bitten by the bad commit_sig signature bug again. This time it's only a warning: "CHANNELD_NORMAL: channeld WARNING: Bad commit_sig signature ..."
+15:36 <az0re> What can I do to recover the channel? Anything?
+15:36 <az0re> The channel is still open but the peer appears offline
+15:41 <vincenzopalazzo> cdecker, do you think can be a good first issue or it is too more complex that "Add just a flag and make the correct operation with the database"?
+15:42 <vincenzopalazzo> ps: Sorry the delay in the answer
+15:42 <cdecker> Not sure how much work is involved, but it does give a nice tour through the code
+15:42 <cdecker> az0re: any idea what the combination of implementations / versions is that are involved in this case?
+15:43 <cdecker> fwiw, force closing will recover the funds, but let's see if we can get them to agree and have a graceful close first
+15:43 <az0re> There's no way to avoid a close and just ask them to re-sign the commitment tx?
+15:44 <cdecker> The peer being disconnected in this case is a result of us (or them) getting upset and disconnecting
+15:44 <cdecker> az0re: reconnecting can work, but if we disagree on a commitment tx we might end up just recreating the same failing signature over and over again
+15:44 <az0re> I don't understand the channel state machine. Is this recoverable?
+15:45 <az0re> Hmmm
+15:45 <az0re> Can we reconnect while forwarding a 1msat HTLC to get them to sign a new commitment tx?
+15:46 <az0re> This is an improvement in behavior, at least--my channel didn't get force closed on me yet :)
+15:46 <cdecker> Hm, that is unlikely to do much good: we first confirm the prior state, resending commits and changes since that commit, and only then make progress
+15:46 <az0re> Any way to hack it to ignore the signature status?
+15:46 <cdecker> This is because we need to have a common notion of the state of the channel before we can continue using it
+15:47 <az0re> So I can pretend everything is fine, then forward an HTLC, shut down the node, restart without the hack
+15:47 <cdecker> No, that'd be a security nightmare
+15:47 <az0re> In general yes
+15:47 <az0re> I mean just for right now to recover this channel
+15:47 <az0re> I would rather put my whole channel funds at risk than take yet another 25k sat hit
+15:48 <az0re> I've already spent well over 100k sat on channel bugs like this
+15:48 <cdecker> If you disagree on the commitment transaction then your peer will get upset and just do the same with you. So no unilateral change can fix this
+15:48 <az0re> So there are two issues here:
+15:48 <az0re> 1) Disagreement on the channel state
+15:48 <az0re> 2) bad signature
+15:48 <az0re> as I understand, the problem my channel has is problem 2, not 1
+15:48 <az0re> Is that wrong?
+15:48 <cdecker> 1 is likely the root cause for 2, hence really one issue here
+15:49 <az0re> I see, so it's not a bad commit signature, it's a bad commit tx
+15:49 <cdecker> The signature signs the commitment tx, which represents the current state. Either the signer code is wrong (unlikely) or the state we or they are signing is not the same
+15:49 <az0re> Can I quickly view the respective channel states we disagree on?
+15:50 <cdecker> Well, we can't really compare the state / committx, so we report the symptom we can witness
+15:50 <az0re> And how difficult would it be to simply ignore our state and use theirs?
+15:50 <cdecker> Sadly no, the damn protocol is optimized with differential changes being exchanged, there is no way to retrieve the full state over the wire atm.
+15:51 <az0re> So I am pretty sure this is a C-Lightning bug, BTW
+15:51 <cdecker> What gives?
+15:51 <az0re> It's happened to me on multiple channels with different entities
+15:51 <az0re> And on multiple physical machines
+15:51 <cdecker> Which version?
+15:51 <az0re> The common variable is... C-Lightning
+15:52 <az0re> Everything from very old to nearly-current-git-HEAD
+15:52 <cdecker> Well, it is likely that the other side was also always the same implementation :-)
+15:52 <az0re> Could be, but unlikely
+15:52 <cdecker> It might also be a spec disagreement, which is way harder to attribute the error to either side :-)
+15:53 <az0re> Right
+15:53 <az0re> <az0re> And how difficult would it be to simply ignore our state and use theirs?
+15:53 <az0re> YOLO
+15:54 <cdecker> Very hard, it requires us to manually change the DB and go fish in the code
+15:54 <az0re> Happy to go fishing
+15:54 <az0re> Not happy to burn another 25k sat
+15:55 <az0re> I've built up a lot of infrastructure around C-Lightning but frankly it will be cheaper for me to wait for a low-fee period, close all my channels, blow away my node and start over with LND, which doesn't have this problem
+15:56 <cdecker> I'd rather fix the issue than spend a month trying to build a workaround (we are trying to reproduce this btw)
+15:56 <az0re> Would it really be a month?
+15:56 <az0re> All I want is a quick shim I can put in/take out to ignore our state and sign whatever commit tx they present
+15:58 <az0re> > (we are trying to reproduce this btw)
+15:59 <az0re> I'm happy to help however I can but honestly I don't see a clear path to resolution, or much effort being put into fixing this
+15:59 <cdecker> Well, the thing is that the commitment engine is the very basis of the entire project, and just finding the correct place to inject the state is hard, not to speak of what that state should look like, since the remote end won't tell us what it is expecting
+16:00 <az0re> OK, where does my node actually sign a commit tx? let's start there
+16:01 <az0re> > since the remote end won't tell us what it is expecting
+16:01 <az0re> Maybe I misunderstand
+16:01 <az0re> I guess we are not passing PSBTs?
+16:01 <az0re> We just have to both "know" what the state already is and sign the tx blindly, just throwing the signature over the wall?
+16:01 <cdecker> The first step to fix this would be to reproduce the issue in a clean setting, so we can see where things are going wrong. Since you have hit it a couple of times, can you see some commonalities between the cases? What implementation is the other side running, which version, etc (sometimes that info can be gathered)
+16:02 <cdecker> No, the protocol doesn't pass PSBTs around
+16:02 <az0re> I don't have that information about channel peers
+16:02 <cdecker> We pass operations around that are then reflected against the state
+16:03 <cdecker> Yeah, that's the main problem we have with reproducing the issue, we don't have good info about when the issue happens and with what setup
+16:03 <az0re> So if my peer and I disagree about some state transformation, I have no idea how my peer disagreed, I only have a signature signing some tx I don't agree with
+16:03 <cdecker> Yep... I was against this design, but people wanted efficiency over debuggability...
+16:03 <az0re> Then frankly sigging in the db is unavoidable to fix this bug
+16:04 <az0re> digging*
+16:05 <az0re> The way to go is to find S', my version of current channel state, and reconstruct S, the state before the most recent update_commit attempt
+16:05 <az0re> Then bang our heads against the wall until we figure out why that transition gave a bug
+16:05 <az0re> Compare to behavior in LND, especially
+16:06 <cdecker> Yep, guess why https://github.com/ElementsProject/lightning/issues/4152 is marked as a compat issue
+16:06 <az0re> > reproduce the issue in a clean setting
+16:06 <cdecker> (which was one of your prior instances)
+16:06 <az0re> Very unlikely to happen
+16:07 <cdecker> My best guess is that we somehow fail to compute the same feerate, so the issue happens only happens with large-ish feerates and between implementations
+16:07 <az0re> I guess the bug happens on some HTLC forward, and there is no way I can get a "clean" environment forwarding enough HTLC traffic to expose this bug
+16:08 <cdecker> That's not a huge issue, since we can pump hundreds of HTLCs through a test network
+16:30 <az0re> So is there a plan to deal with this bug?
+16:30 <az0re> Or is it just going to rot in the issue tracker for another 6 months?
+16:32 <az0re> I'm trying to determine if I should just abandon C-Lightning as broken and move fully to LND, or just stop adding liquidity to this node and making a new LND node my primary
+16:45 <darosior> az0re: are you using the feeadjuster pluginby any chance?
+16:45 <cdecker> Well, we are doing our best to resolve this issue, but if you don't feel like it's worth waiting I won't try to persuade you not to switch impls. I personally think that depending on where the issue lies it might end up exacerbating the issue if everybody but a few people switch to one impl, since if that impl is at fault it forces everyone to
+16:45 <cdecker> implement that error that way (see internet explorer forcing all browsers to add a quirksmode because all webmasters built for IE...)
+16:46 <cdecker> darosior: would that have any impact on the commitment tx? iirc that's just triggering channel_updates isn't it?
+16:46 <darosior> grass is always greener on the other side
+16:47 <darosior> Right, i was trying to think if there could be something with the HTLC amounts
+16:47 <az0re> darosior: Nope, mostly static fees, occasionally tweaked manually
+16:47 <darosior> Maybe in concordance with the feerate
+16:48 <cdecker> Nah, at the time we commit we already disambiguated whether we wanted the HTLC or not
+16:48 <az0re> I totally agree WRT centralization of implementations
+16:48 <az0re> I *want* to use C-Lightning
+16:48 <az0re> But I keep getting burned by this bug, which is really quite a bit more serious than it sounds
+16:49 <cdecker> Maybe a dumb question, but do you get bad sigs when trying to reconnect? Could have just been a transient thing (should have asked that hours ago...)
+16:49 <az0re> Yes, it keeps trying to reconnect and fails again
+16:49 <cdecker> Ok, it's not a feerate update message going missing then, damn :-(
+16:50 <darosior> Will grep my node's logs for bad commit sigs if it can help
+16:50 <az0re> I *think* I can get in contact with the peer operator
+16:50 <az0re> It will take me some time to remember how
+16:54 <az0re> If anyone has pointers on how to recover the relevant channel states S and S' from the DB, please let me know ASAP
+17:49 <vincenzopalazzo> cdecker, yeah I think it a good point to restart from were I was stopped with the delpay command. I will check it. Thanks

@@ -1,0 +1,87 @@
+00:26 <gmaxwell> https://www.usenix.org/system/files/conference/usenixsecurity18/sec18-alam.pdf
+00:42 <gmaxwell> Our code already more or less implements their mitigation. Though the paper's text and figure seem to disagree with each other.
+00:44 <gmaxwell> Their mitigation focuses on that openssl extracts bits from the exponent one at a time, which makes it easy for them to target single bits. They mitigate by reading a whole window worth at a time... which we already do, but for ecmult_gen, I think our windows are smaller than the openssl ones.
+00:44 <gmaxwell> (their particular "recover the exponent from corrupted data" probably doesn't apply to ECC either)
+00:44 <gmaxwell> this again highlights that I really wish we had a CI solution for power/emi sidechannels though.
+00:45 <gmaxwell> A lot of their paper talks about how they use the constant time computation to synchronize their timing with the recorded signal.
+00:46 <gmaxwell> Avoiding that pure-engineering problem is why previously I'd suggested to td-linux that it would be best if the sampler and device-under-test were clocked from a common oscillator.
+00:47 <TD-Linux> yeah I redid my script a while back using a scope rather than the usrp which was easier to debug
+00:47 <TD-Linux> but still not clocked together
+00:47 <TD-Linux> I should really fab a PCB to make a better preamp and try it again. I'm waiting on another PCB so good time for it :)
+00:55 <gmaxwell> I wonder though if we should be using a SOC without an internal power regulator?  I think part of the reason that your traces were so noisy was the LDO inside the SOC.
+02:09 <gmaxwell> TD-Linux: it occurs to me that there is an advantage of using a downmixer approach,  to whatever extent that some of the noise is low frequency and not related to the clockrate (e.g. LDO noise, bus noises), doing so gets them out of the way.
+02:34 <TD-Linux> gmaxwell, I mean, I can also just capacitively couple.
+02:35 <gmaxwell> yes, but then we'll potentially lose the signal of interest, if our device clockrate isn't high enough.
+02:37 <gmaxwell> in any ways, I'm sure anything we do will be better than nothing.
+02:38 <gmaxwell> It would just be nice to have SNR and repeatablity high enough that we can make an automated metric.
+17:15 <gmaxwell> sipa: so it bothers me a little bit that the key derrivation for BIP151 is non-contributory, but I can't find any way to exploit it for secp256k1, though it would be exploitable for other curves.
+17:16 <sipa> non-contributory?
+17:16 <gmaxwell> By non-contributory, I mean that in theory one party could cancel out the other parties choice of keys. If points of low order existed, for example, you connect to me but pick as your ephemeral key a point of low order... Then our session key is one of just a couple values (the low order).
+17:16 <gmaxwell> That then gets turned into an attack when some later protocol component (e.g. auth) signs the session id.
+17:17 <sipa> points of low order? points not on the curve?
+17:17 <gmaxwell> Contributory would be something like. H(seckey_a*G || seckey_b*G || seckey_a*seckey_b*G).
+17:18 <gmaxwell> sipa: e.g. curve25519 has point of low order that satisify the curve equation, due to the cofactor.
+17:18 <sipa> sure; but we have a prime ordered group, so all points have the same order?
+17:19 <sipa> apart from infinity
+17:19 <gmaxwell> Right.
+17:20 <gmaxwell> But is there any other way that after seeing your P I can pick a secret key to get the shared secret to be a few values?
+17:22 <sipa> so assume that instead of a few values, it was one value
+17:23 <sipa> and a function f exists, where f(P) for point P with unknown DL, results a value such that f(P)*P = C, where C is a constant but still with unknown DL?
+17:24 <gmaxwell> Yes.
+17:24 <sipa> in that case f(G)/f(P) is the DL of P.
+17:24 <gmaxwell> Great. OKAY. I feel better now.
+17:27 <sipa> :)     
+17:27 <andytoshi> crucially, we are using the fact that all multiplications are automorphisms when we jump from "f(G)*G = f(P)*P" to "f(G)/f(P)*G = P"
+17:28 <andytoshi> to be clear
+17:28 <andytoshi> i really like this arcgument
+17:30 <sipa> so weakened i think you can state "if an algorithm f exists that finds multipliers for group elements that maps them in a small set, then f(G)/f(P) has a nonnegligable chance of being the DL of P"
+17:31 <andytoshi> no, in the non-prime-group setting you can't really say anything at all. you certainly can't extract discrete logs with this sort of attack
+17:31 <sipa> oh, i was assuming a prime group to be clear
+17:31 <gmaxwell> Unrelated, I'm concerned that the use of the "message sequence number" as nonce in BIP151 will make AVX ineffective. The current protocol spec requires each side keep a counter of protocol messages sent, and chacha20 runs with that counter as the nonce.  IIRC AVX chacha works by running 8 copies of chacha in parallel, so it'll generate 512 bytes of stream at once.  mean( (msg_size%512)/msg_size ) is no
+17:31 <gmaxwell> t small for our protocol.
+17:32 <sipa> well if you need less than 512 bytes, don't use the AVX version?
+17:33 <sipa> or rather, if you need less than 256 bytes, use SSE instead
+17:34 <sipa> andytoshi: ah yes, i was assuming that the set of discrete logs form a field
+17:35 <sipa> which is only true when they're prime sized
+17:37 <gmaxwell> sipa: yes, but why is the protocol restarting chacha20 at all, the whole advantage of a stream cipher is that you can compute it independantly of your data.
+17:37 <sipa> gmaxwell: chacha20 at its core is a function that maps 256 bits to 512 bits
+17:37 <sipa> there is basically nothing shared across multiple runs
+17:38 <sipa> sorry, 512 bits to 512 bits
+17:38 <sipa> the input 512 bits consist of the private key, the iv, the counter, and some static values
+17:38 <gmaxwell> I know how it works. :)
+17:38 <sipa> i don't understand your concern then
+17:39 <gmaxwell> My concern is that the our design is unusual use of a stream cipher, that restarts the stream for each message. ... which would be fine, except it will hurt the performance.
+17:40 <sipa> what do you mean by 'restart' ?
+17:40 <sipa> chacha has no restarting, as it has no state
+17:41 <sipa> you can see chacha as a 2-dimensional stream cipher i guess, and one dimension used as packet number and the other is the position within the packet
+17:41 <sipa> but changing one isn't more efficient than changing the other
+17:42 <sipa> oh!     
+17:42 <sipa> i think i see what you mean
+17:42 <gmaxwell> To get maximum performance on a platform with 256bit SIMD you need to compute 8 chacha20s at a time. With ordinary stream cipher usage this is trivial. With "2-d stream cipher" you lose output.
+17:42 <sipa> if it were 1-dimensional, you could precompute stuff for the next packet?
+17:42 <gmaxwell> yes.
+17:42 <sipa> right
+17:42 <sipa> that's interesting
+17:43 <gmaxwell> and almost all (by count, at least) of our packets are small.
+17:43 <sipa> i wonder if it's worth changing the design for though... it's already so ridiculously cheap
+17:44 <gmaxwell> Well I assume that for many cheap messages the chacha20/poly1305 costs will be most of the processing time.
+17:44 <gmaxwell> its certantly not the limiting factor in performance for us right now, but we should fix that. :P
+17:44 <sipa> i doubt that :)
+17:44 <sipa> maybe ping.
+17:45 <gmaxwell> tx inv for an already has transaction is our most common p2p message.
+17:45 <sipa> but iirc it's 3 cycles/byte or so with a naive implementation
+17:45 <gmaxwell> FWIW, https://eprint.iacr.org/2013/759.pdf
+17:47 <sipa> it's only a 2x factor with avx2?
+17:47 <sipa> :)     
+17:47 <gmaxwell> over SSE2
+17:47 <gmaxwell> they also show 5.59cycles/byte for 64 byte messages.
+17:50 <gmaxwell> I don't know if it matters, but the decision to foreclose the optimization should be a conscious one, rather than an accident.
+17:53 <gmaxwell> interesting, okay, so the 128-bit SIMD chacha still works on one chacha block at a time.
+17:54 <gmaxwell> so 256 does 2 of them.
+17:55 <sipa> and avx512 does 4 simultaneously
+17:55 <sipa> makes sense
+17:57 <gmaxwell> uhh... we use a seperate chacha20 run for lengths...
+17:57 <sipa> those can be precomputed ahead, though
+17:57 <sipa> no?     
+18:05 <gmaxwell> yes, but we only get 4 bytes of output from each chacha run.
+18:05 <gmaxwell> so the chacha for the lengths would have an effective speed of 89 cycles per byte.

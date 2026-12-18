@@ -1,0 +1,342 @@
+04:19:16 <_aj_> sipa: mostly i'd expect it to reduce the instances where we get a backlog in the first place, which the scaling can't really help with since it only hits when there's already a backlog. in the last couple of days, i see a bit under 60 ten minute blocks with more than 4200 txs received; versus about 8 with more than 8400 reecived (highest was ~11,540 txs between 10:50 and 10:59 on the 16th)
+04:47:33 <phantomcircuit> it would be nice if the leveldb background compaction thread got renamed so it doesn't look like there's two msghand threads
+04:47:41 <phantomcircuit> (or whatever it gets duplicated from)
+04:48:02 <phantomcircuit> i've not a clue how to make that happen tho
+11:07:58 <sipa> _aj_: hmm, looking at the formula, it's just BASE + (to_send.size() / 1000) * 5, so the adaptive behavior does not kick in until the backlog is 1000 txn
+11:08:16 <sipa> if we think that's too much, maybe it's just the 1000 constant that should be reduced?
+11:14:09 <sipa> any reason not to do (BASE + to_send.size() / 200) ? 
+12:25:50 <hebasto> #proposedmeetingtopic Support for Ubuntu 22.04 LTS as a build platform
+12:39:26 <_aj_> sipa: the behaviour i was seeing is more the inv queue spiking to ~5000 then sticking there for a little while for a handful of nodes (presumably spy nodes who neer inv us, or poorly connected 0.1sat/vb nodes who don't have another source for many txs), for which i don't think that alternative would help much. i thought the argument that "7 tx/sec was chosen pre-segwit, and we've doubled capacity 
+12:39:26 <_aj_> since then so should have already switched to 14 tx/sec" made sense though? although i guess that argument was in #27630 but not re-stated in the new pr.
+12:39:27 <corebot> https://github.com/bitcoin/bitcoin/issues/27630 | p2p: Increase tx relay rate by sdaftuar · Pull Request #27630 · bitcoin/bitcoin · GitHub
+12:40:42 <_aj_> sipa: iirc i felt like immediately bumping the rate by +1 when the queue was >200 entries was a potential privacy leak, so thought some quantizing was a good idea
+12:50:36 <sipa> _aj_: yeah, i don't object to raising it 2x, but want to reason through it a bit more
+13:29:02 <darosior> Relevant to this discussion: https://mainnet.observer/charts/transactions-per-day/
+13:30:32 <darosior> The last setting was chosen in April 2016, when there was between 200-220k transactions a day. Nowadays there is between 400k and 600k transactions a day.
+13:40:17 <darosior> 200k transactions a day is 2.3 tx/s. Why was the value chosen to be thrice as much?
+13:41:19 <sipa> darosior: well you don't want the rate limit to be set to the expected value, because then you'll always have a backlog
+13:41:36 <sipa> so you want some overshoot to account for temporary variations around the average
+13:42:00 <instagibbs> aside: should we hard cap the inv queue size at some count? theoretically hard to hit but unbounded growth (even with fee payers) seems not great
+13:42:48 <darosior> Ok, i was thinking of it as the default value should roughly match usage, and the temporary increase would kick in for periods of above-average usage.
+13:45:55 <darosior> instagibbs: can it really be hit? Because the number of transaction you send will also grow arbitrarily large with the size of inv_to_send
+13:46:55 <sipa> darosior: in the steady state, the size of the queue will be ~200x the number of transactions you receive between any two sends
+13:47:39 <sipa> for sufficiently large inbound tx rate
+13:47:41 <instagibbs> Probably impossible in practice due to rate limiting of peers incoming messages or something else I missed? Have a set of 100 peers send tiny high paying fee txns directly, see what happens to inv queues?
+13:48:20 <darosior> instagibbs: yeah would be interesting to have a functional test for this. I suspect it would just lead you to blast INV messages to your peers.
+13:48:24 <sipa> per peer you're limited by the roundtrip time of an INV-GETDATA-TX cycle, times the number of transactions permitted in txrequest
+13:49:27 <instagibbs> I suppose it would be hard for attacker to get their hands on the txs fast enough, be first to send them to you unilaterally
+13:52:44 <darosior> sipa: sorry could you expand on the ~200x figure? Not sure to follow.
+13:53:19 <sipa> darosior: the formula for how much to send, approximated, is (invs_to_send.size() / 200)
+13:53:50 <sipa> in the steady state, the amount of tx you send equals how many transactions get added to the queue in between two sends
+13:54:32 <sipa> so if you receive say 300 transactions between every two sends, the queue size will tend to grow to a point where invs_to_send.size() / 200 equals 300
+13:54:48 <sipa> which is when invs_to_send.size() == 200 * 300 = 60000
+13:55:36 <darosior> Ok it's the "steady state" definition that i was missing. I wasn't seeing how if you receive on average 2.3 tx per second and send 35 every 5 seconds you end up with a queue of size 200 * 5 * 2.3. Thanks.
+13:56:50 <sipa> darosior: well the steady state is what you end up
+13:57:12 <sipa> the queue will grow until it hits that point
+14:06:50 * darosior clarified with sipa IRL, he was talking about instagibbs' question i was talking about _aj_'s proposal to increase the default rate
+14:07:59 <sipa> _aj_: do we actually care about treating the size of the queue as secret for fingerprinting reasons? because an attacker observing it gets to see the actual transactions too, which seems like a much stronger signal anyway
+14:08:56 <sipa> if not, i'd suggest something simpler like always send the top 20-40% (randomly selected) of the queue?
+14:09:45 <sipa> darosior points out that that may mean never actually sending the bottom part
+14:09:48 <instagibbs> darosior ok them I'm confused now
+14:10:18 <instagibbs> just throwing an idea out there, I've not thought hard about it
+14:10:34 <sipa> instagibbs: my answer to your question is: in the steady state, queue sizes (with the current formula) will grow proportionally with the incoming transaction rate
+14:10:52 <instagibbs> sipa 👍
+14:10:57 <sipa> so they can be unbounded, but only if the incoming transaction rate is unbounded, and txgraph prevents that
+14:11:00 <sipa> eh, txrequest
+14:11:12 <sipa> but the rate can be pretty high
+14:11:47 <darosior> txgraph txrequest txdownload
+14:11:52 <instagibbs> I think it only seems problematic if nodes arent sending invs to you and direct sending
+14:11:54 <darosior> tx* is the new *man
+14:12:50 <sipa> needs more "mini"
+14:13:43 <sipa> minitxman
+14:14:32 <darosior> if we call it mini it cannot grow unbounded
+14:15:59 <sipa> right
+14:26:16 <darosior> _aj_: so assuming we keep the same mechanism it makes sense to me to increase the default relay rate. This is because we've observed average transaction rate in the past years that were higher than 7 tx/s. But i'm not sure about doubling it though. We've never witnessed a sustained rate anywhere close to 14 tx/s. According to
+14:26:16 <darosior> https://mainnet.observer/charts/transactions-per-day/ the highest we've been using a 30-day moving average is ~7.75 tx/s, and using a 7-day moving average 8.6 tx/s. So it seems that using 14 tx/s would not be different from not having any limit 99.9% of the time?
+14:26:57 <darosior> s/the highest we've been/the highest we've seen/
+14:34:35 <sipa> another idea: add insertion time into the to_send queue, and always send everything whose insertion time is more than X seconds ago (which becomes some sort of timeout)
+14:34:59 <sipa> plus X% of the highest-feerate stuff in the queue that isn't timed out yet
+14:37:16 <instagibbs> dont have to sort timed out stuff either 
+14:37:19 <instagibbs> iiuc
+14:38:17 <sipa> we may still want to, to guarantee topology
+14:38:30 <sipa> and probably better for privacy anyway
+14:38:31 <instagibbs> ah right
+14:38:58 <instagibbs> doing stuff before sorting can help if you're *dropping* it for various reasons
+14:40:18 <sipa> yet another idea is to see where transactions fit in your mempool (in terms of how many MvB from top), and send everything that's up to say 2 MvB from the top, and X% of the rest
+14:48:01 <_aj_> instagibbs: capping the inv queue isn't great, because we sort high-fee child transactions after low-fee txs that only spend confirmed txs. maybe we could sort better with cluster mempool? alternatively, if we had rebroadcast behaviour, dropping some txs would be less of a problem
+14:49:32 <instagibbs> clearly not optimal, only better than crashing
+14:52:06 <_aj_> sipa: i suspect we don't care about keeping the queue size secret -- we effectively consider the contents of the mempool at inv-send-time public anyway
+14:52:18 <sipa> right
+14:52:51 <sipa> the primary privacy benefit the queueing/batching has is hiding the relative order of transactions
+14:54:01 <_aj_> darosior: "mini-inf, another name for aleph0 or the cardinality of the integers, ..."
+14:57:23 <_aj_> darosior: 2024-04-23 on that graph claims 927010 txs per day, which is 10.7/second
+14:57:31 <sipa> hmmm, i think my conclusion is that we should really set the amount of transaction sent as a function of the time since the last send
+14:58:24 <sipa> because it's a bandwidth consideration... we have some tx send rate that we think would be harmful for (some?) peers, and when we approach that, and can't send everything anymore, we should prefer higher-feerate things
+14:59:19 <sipa> but in addition, from a personal DoS protection perspective, we need to limit the size of the queue
+15:01:15 <sipa> what about: send_now = std::min(to_send.size(), time_since_last_send * R + (to_send.size() ** 2) / M)
+15:01:43 <sipa> where R is the "everyone can handle this tx rate" number, and M is the maximum queue size
+15:03:47 <sipa> R could be different for outbound and inbound; if not, the number of txn per inv will be lower for outbounds than for inbounds, as they have more frequent sends - but maybe that's ok
+15:04:21 <_aj_> i think the main benefit of the queue is that it allows the network to prioritise relaying the high-pri/high-fee txs at a rate similar to what can be confirmed, relegating low fee backlog txs to only being relayed when there's a lull. my take is that in that context, just dropping the low fee txs and not relaying them at all would be better, provided there's some way for them to get picked back up 
+15:04:21 <_aj_> when the mempool empties out (which could just be "the sending wallet resubmits")
+15:05:35 <sipa> _aj_: agreed, but i think dropping would be bad absent mempool retransmission - i'm not sure how reliably the network deals with resubmission on its own
+15:07:21 <_aj_> sure, bip153/sendtemplate's my answer to that :)
+15:07:54 <_aj_> anyone remember how many txs were in the mempool back when we had huge backlogs?
+15:09:34 <_aj_> hmm, i have significantly fewer txs in my mempool than mempool.space reports (87k vs 130k?)
+15:11:41 <sipa> is there an RPC to get node uptime?
+15:12:10 <sipa> ah, `uptime` ~!
+15:12:15 <fanquake> uptime
+15:12:21 <sipa> that was way too obvious
+15:12:26 <sipa> why isn't it getnodeuptimeinfo ?
+15:13:43 <sipa> _aj_: i have 117230 txn right now on my long-running node's mempool (which was recently updated to 0.1 sat/kvB policy ~33 days ago)
+15:14:43 <sipa> eh
+15:14:49 <sipa> 100 sat/kvB or 0.1 sat/vB
+15:17:01 <fanquake> sipa: how long running?
+15:17:07 <sipa> 33 days
+15:18:52 <_aj_> #10400 ; could have gone into `getinfo`, but that was already being deprecated
+15:18:55 <corebot> https://github.com/bitcoin/bitcoin/issues/10400 | [RPC] Add an uptime command that displays the amount of time (in seconds) bitcoind has been running by rvelhote · Pull Request #10400 · bitcoin/bitcoin · GitHub
+15:25:35 <_aj_> ah, a thought i had was that you could: (a) add a relayed_at timestamp to txs in the mempool, with index; (b) add a relayed_upto timestamp for each peer; (c) add txs to a peer's inv_to_send and update relayed_upto correspondingly in order, but stop once the inv_to_send hits 1000 txs; (d) sort and drain inv_to_send as currently. that way lagging peers will just get worse tx info during bursts, 
+15:25:35 <_aj_> without using up extra memory or compute
+15:32:07 <sipa> the mempool relayed_at index would use memory?
+15:32:51 <_aj_> whether or not peers lag wouldn't change how much memory was used, i mean
+15:33:35 <_aj_> i'm not sure why i wanted a timestamp rather than just the mempool seq number? maybe so you could time things out? or maybe i was just confused
+15:36:28 <_aj_> ohhh, i should read my notes. the idea was to have "rebroadcasting" happen by updating the relayed_at timestamp, but that could mean a parent's relayed_at timestamp was later than one of its children
+15:38:31 <_aj_> (ie, rebroadcasting via existing methods that currently work such as the wallet or sendrawtransaction)
+15:49:17 <QUBIT_ABHAY> hi
+16:00:32 <achow101> #startmeeting
+16:00:32 <corebot> achow101: Meeting started at 2025-09-18T16:00+0000
+16:00:33 <corebot> achow101: Current chairs: achow101
+16:00:34 <corebot> achow101: Useful commands: #action #info #idea #link #topic #motion #vote #close #endmeeting
+16:00:35 <corebot> achow101: See also: https://hcoop-meetbot.readthedocs.io/en/stable/
+16:00:36 <corebot> achow101: Participants should now identify themselves with '#here' or with an alias like '#here FirstLast'
+16:00:39 <Sjors[m]1> hi
+16:00:40 <darosior> hi
+16:00:41 <janb84> hi
+16:00:42 <hebasto> hi
+16:00:45 <dzxzg> hi hi
+16:00:47 <sipa> hi
+16:00:50 <achow101> #bitcoin-core-dev Meeting: abubakarsadiq achow101 _aj_ ajonas b10c brunoerg cfields darosior dergoegge fanquake fjahr furszy gleb glozow hebasto hodlinator instagibbs jarolrod jonatack josibake kanzure laanwj LarryRuane lightlike luke-jr maflcko marcofleon maxedw Murch pinheadmz provoostenator ryanofsky sdaftuar S3RK stickies-v sipa sr_gi tdb3 theStack TheCharlatan vasild willcl-ark
+16:00:51 <instagibbs> hi
+16:00:51 <hodlinator> hi
+16:01:00 <QUBIT_ABHAY> hi
+16:01:00 <pinheadmz> 🪇
+16:01:00 <TheCharlatan> hi
+16:01:00 <abubakarsadiq> hi
+16:01:03 <alvroble> hi
+16:01:07 <Murch[m]> hi
+16:01:09 <achow101> There is 1 preproposed meeting topic this week, any last minute ones to add?
+16:01:20 <brunoerg_> hi
+16:01:20 <QUBIT_ABHAY> #here
+16:01:21 <lightlike> hi
+16:01:49 <laanwj> hi
+16:02:02 <achow101> #topic Kernel WG Update (TheCharlatan)
+16:02:59 <kanzure> hi
+16:03:00 <TheCharlatan> not much to share this week besides wanting to ask for review on the API PR #30595
+16:03:03 <corebot> https://github.com/bitcoin/bitcoin/issues/30595 | kernel: Introduce initial C header API by TheCharlatan · Pull Request #30595 · bitcoin/bitcoin · GitHub
+16:03:18 <eugenesiegel> hi
+16:03:27 <l0rinc> hi
+16:03:48 <TheCharlatan> a bunch of people and teams are building on top of it now, which led to a bunch of improvements on it the past few months. 
+16:04:39 <TheCharlatan> that's all
+16:04:46 <achow101> #topic Cluster Mempool WG Update (sdaftuar, sipa)
+16:05:03 <sipa> main PR to review remains sdaftuar's #28676
+16:05:06 <corebot> https://github.com/bitcoin/bitcoin/issues/28676 | Cluster mempool implementation by sdaftuar · Pull Request #28676 · bitcoin/bitcoin · GitHub
+16:05:19 <sipa> which has been rebased and is getting reviews addressed
+16:06:03 <sipa> in parallel, i have a few other PRs; i think #33157 is close (28676 is rebased on top of that one, so it's a dependency)
+16:06:06 <corebot> https://github.com/bitcoin/bitcoin/issues/33157 | cluster mempool: control/optimize TxGraph memory usage by sipa · Pull Request #33157 · bitcoin/bitcoin · GitHub
+16:07:05 <sipa> we've been talking with glozow and sdaftuar about package RBF, for after cluster mempool
+16:07:09 <jonatack> hi
+16:07:37 <sipa> that's it from me, i think
+16:07:43 <instagibbs> sipa I wouldnt mind being included
+16:08:02 <sipa> #include "instagibbs.h"
+16:08:03 <corebot> sipa: Unknown command: #include
+16:08:20 <glozow> from gibbs import insta
+16:08:44 <achow101> #topic Stratum v2 WG Update (sjors)
+16:08:46 <Sjors[m]1> Review welcome on #33374. Would be nice to get in v30, but no need to delay the release for it. 
+16:08:46 <Sjors[m]1> There's also a bunch of fixes that have been backported, not sure when we want to cut rc2?
+16:08:46 <Sjors[m]1> ryanofsky anything you need? Just a subtree update or more?
+16:08:48 <corebot> https://github.com/bitcoin/bitcoin/issues/33374 | mining: add applySolution() to interface by Sjors · Pull Request #33374 · bitcoin/bitcoin · GitHub
+16:09:18 <fanquake> sjors: how are you planning to handle version in the multiprocess subtree going forward?
+16:09:23 <fanquake> *versioning
+16:09:45 <Sjors[m]1> fanquake: do you mean versioning of the interface or of the multiprocess dependency?
+16:10:04 <fanquake> I'm guessing release branches to match Core? Otherwise I'm wondering what the plan is if you need to land bugfixes from multiprocess that wont apply to release branches, due to api changes or similar
+16:10:06 <Sjors[m]1> For the latter we should probably tag whatever is in v30
+16:10:26 <fanquake> We also don't generally backport subtree updates, so this would also be new for multiprocess
+16:10:49 <sipa> if a subtree has a bugfix that matters, it does seem reasonable to backport it
+16:11:21 <fanquake> Sure, but that might have to be selective, rather than a full pull
+16:11:27 <sipa> yeah, makes sense
+16:11:28 <fanquake> so by default isn't a clean backport
+16:12:07 <fanquake> so just wondering what the plan is there, and if anything is going to be done to track things upstream in the multiproess repo
+16:12:53 <Sjors[m]1> Maybe ryanofsky has a specific plan. I would imagine indeed having a seperate branch to track minimal changes if anything needs to be backported to v30.1+
+16:13:28 <fanquake> Ok, can leave it up to you and him to figure out going forward
+16:14:33 <achow101> #topic MuSig2 WG Update (achow101)
+16:14:54 <achow101> No major updates. PR to review is #29675 and I've been addressing comments.
+16:14:57 <corebot> https://github.com/bitcoin/bitcoin/issues/29675 | wallet: Be able to receive and spend inputs involving MuSig2 aggregate keys by achow101 · Pull Request #29675 · bitcoin/bitcoin · GitHub
+16:15:29 <achow101> #topic v30.0
+16:16:22 <achow101> Any new issues found in testing rc1?
+16:17:09 <darosior> I think we backported a few issues we found already, any plans on an rc2?
+16:17:15 <achow101> Anything to add or remove from the milestone? https://github.com/bitcoin/bitcoin/milestone/72
+16:17:33 <fanquake> rc2 changes in https://github.com/bitcoin/bitcoin/pull/33424
+16:17:42 <hodlinator> #32132 causes an issue on master and probably rc1 with an extra uninstall entry on Windows.
+16:17:44 <corebot> https://github.com/bitcoin/bitcoin/issues/32132 | build: Remove bitness suffix from Windows installer by hebasto · Pull Request #32132 · bitcoin/bitcoin · GitHub
+16:18:07 <fanquake> rc2 backports done so far https://github.com/bitcoin/bitcoin/pull/33356
+16:18:41 <darosior> hodlinator: so should #33422 be added to the milestone?
+16:18:42 <corebot> https://github.com/bitcoin/bitcoin/issues/33422 | build: Remove lingering Windows registry & shortcuts (#32132 follow-up) by hodlinator · Pull Request #33422 · bitcoin/bitcoin · GitHub
+16:18:43 <achow101> added #33422 to the milestone
+16:18:44 <corebot> https://github.com/bitcoin/bitcoin/issues/33422 | build: Remove lingering Windows registry & shortcuts (#32132 follow-up) by hodlinator · Pull Request #33422 · bitcoin/bitcoin · GitHub
+16:18:49 <darosior> 🤝
+16:19:34 <fanquake> we are so going to be cutting 29.2, 28.3 & maybe 27.3 releases in the near future
+16:20:06 <darosior> 🚢
+16:20:15 <hodlinator> Thanks! That or reverting the one-line change which introduced the issue, could get it in the next release.
+16:21:01 <l0rinc_> Thanks for the reviews of the 2 PRs mentioned last week (#33333 and #33336)
+16:21:04 <corebot> https://github.com/bitcoin/bitcoin/issues/33333 | coins: warn on oversized `-dbcache` by l0rinc · Pull Request #33333 · bitcoin/bitcoin · GitHub
+16:21:08 <corebot> https://github.com/bitcoin/bitcoin/issues/33336 | log: always print initial signature verification state by l0rinc · Pull Request #33336 · bitcoin/bitcoin · GitHub
+16:21:33 <l0rinc_> for the record, I've compared V30 to previous releases (23-29) and it seems V30 is exactly 2x faster than v25 thanks to all the optimization efforts in the past releases, see https://x.com/L0RINC/status/1968392472717033927
+16:23:26 <achow101> #topic Support for Ubuntu 22.04 LTS as a build platform (hebasto)
+16:23:32 <hebasto> Ubuntu 22.04 reaches end of standard support in April 2027. See: https://ubuntu.com/about/release-cycle
+16:23:40 <hebasto> By the time Bitcoin Core v31.0 is released, Ubuntu 26.04 LTS will be available.
+16:24:10 <hebasto> Ubuntu 22.04’s default repositories provide dependency packages that are outdated and problematic to maintain, such as: CMake 3.22.1, Qt 6.2.4, Cap'n Proto 0.8.0
+16:24:18 <hebasto> Furthermore, Ubuntu 22.04’s default repositories do not provide the minimum required Clang version.
+16:24:27 <hebasto> My initial proposed action was to stop considering Ubuntu 22.04 as a build platform starting from the v31 release cycle.
+16:24:36 <hebasto> However, during conversation on IRC on 2025-09-09, sipa argued that we may end "in a situation where some important user chooses not to upgrade because they want to build from source, and they're stuck on an older platform"
+16:24:42 <hebasto> And fanquake pointed on such real world case where "a lot of Armory users are stuck on v27 branch".
+16:24:51 <sipa> do we actually have a "list of build platforms we support"?
+16:25:03 <hebasto> nope, I guess
+16:25:03 <fanquake> we've also since heard that a bunch of nodl (box?) users are also stuck on 27.x
+16:25:20 <achow101> why are they stuck?
+16:25:25 <hebasto> Considering, that every problematic dependency package can be build by our own depends build subsystem, the remaining issue boils down to the minimum supported CMake version, which is 3.22 now.
+16:25:28 <sipa> my impression is more that for individual upgrades/dependency requirements, we have an ad-hoc discussion for benefits vs. which use/build platforms those would drop
+16:25:49 <hebasto> The question for my fellow collegues is can we ask users who will build Bitcoin Core v31+ from source on Ubuntu 22.04 to install newer CMake from https://cmake.org/download/ or from some other package manager?
+16:26:03 <hebasto> If so, we can bump the minimum supported CMake version in the v31 release cycle up to 3.25, same as in Debian Bookworm (oldstable).
+16:26:03 <darosior> Tangentially, i've had report of people stuck on  27 because of our glibc bump. fanquake also had some. I would suspect there is more. It probably means a lot of people that won't upgrade in case of vulnerability disclosures. I don't know the upsides to breaking support for some platform in this instance, but i'd like to underline there are
+16:26:03 <darosior> substantial downsides to doing so.
+16:26:20 <sipa> fanquake, darosior: but that's due to runtime requirements, not build time?
+16:26:25 <fanquake> Why do we need to bump the minimum required CMake version?
+16:26:30 <hebasto> This gives us a few useful features such as (1) file sets; (2) `COMPILE_WARNING_AS_ERROR`; (3) better support for IPO/LTO; (4) scope management
+16:26:51 <sipa> hebasto: can we use those feature optionally?
+16:26:54 <darosior> achow101: the nodl boxes are stuck because of our glibc bump in 28
+16:26:58 <hebasto> Very useful for ongoing libkernel development
+16:26:59 <sipa> (i'm guessing no from 1 and 4, yes for 2 and 3)
+16:27:08 <fanquake> These seem like things that might be mostly nice for cmake devs/
+16:27:14 <fanquake> *?
+16:27:44 <achow101> I would prefer that we support platforms that are still in use and supported by upstream
+16:27:47 <hebasto> sipa: some of them, yes
+16:28:09 <achow101> if ubuntu 22.04 is supported until 2027, i'd rather not drop support for it until it is eol
+16:28:17 <darosior> sipa: yes, my examples are runtime, that's why i said it's only tangentially related
+16:28:46 <sipa> achow101: agreed
+16:28:57 <darosior> achow101: +1
+16:29:02 <hebasto> achow101: users still able build on ubuntu 22.04; they will need to install newer cmake
+16:29:04 <fanquake> It'd atleast be good to see an example of changes that could be made after dropping. Hard to infer the benefits from that list
+16:29:45 <fanquake> Also, what version are you trying to bump the minimum to?
+16:29:46 <achow101> hebasto: I don't think asking users to update a dependency from external sources is a reasonable ask
+16:29:59 <hebasto> fair
+16:30:05 <sipa> specifically for (2), i think it's not unreasonable to enable it whenever cmake is recent enough, and not otherwise - which will give the benefit for most people who compile, but not break compatibility?
+16:30:06 <fanquake> Oh, I see 3.25
+16:30:32 <fanquake> sipa: not that we already also have that feature
+16:30:35 <fanquake> *note
+16:30:46 <fanquake> We just aren't using the CMake *thing*
+16:30:55 <sipa> fanquake: sure, but we can simplify the cmake code with that feature, i assume - which is still possible by using it optionally
+16:31:28 <fanquake> I'd think that'd be more code, if we retain the old way, and add the new way
+16:31:37 <hebasto> ^ true
+16:31:39 <fanquake> unless you mean drop support of the feature for older users
+16:31:41 <sipa> fanquake: no, i mean use the new way, drop the old way
+16:32:08 <hebasto> that needs bump the minimum supported version
+16:32:08 <sipa> because people who care about the feature will almost certainly be on a new platform anyway (they're developers, not builders-on-old-platform-who-just-want-it-to-work)
+16:32:32 <sipa> hebasto: can you not enable it optionally?
+16:33:07 <hebasto> features that depends on cmake policy can be enabled optionally
+16:33:12 <dzxzg> Won't the flag just be ignored if used in a cmake version below 3.24?
+16:33:34 <hebasto> but also there are language features
+16:33:52 <l0rinc_> do we need to add a separate CI build with an old cmake version in that case?
+16:33:54 <hebasto> yes; with more coding
+16:34:39 <sipa> (if we're done with this topic, i'd like to also discuss the possibility of bringing back runtime compatibility with glibc 2.28 (or whatever it is that causes the reports of people unable to upgrade))
+16:35:59 <achow101> how difficult would it be to do that?
+16:36:23 <fanquake> Have to look at undoing a number of changes in Guix
+16:36:43 <fanquake> If people are trying to run on glibc < 2.28, I'm guessing this is on Ubuntu Bionic. Which shipped with 2.27
+16:36:45 <hebasto> if I recall correctly, there were issues with qt as well
+16:37:07 <darosior> One thing they could do to have new-bitcoind compatibility in their old machines would be to dockerize it. It's not impossible, but a bunch more work for them and therefore they're not doing it.
+16:37:10 <fanquake> Bionic went EOL sometime in 2023 I think
+16:37:11 <achow101> The bump was #29987
+16:37:15 <corebot> https://github.com/bitcoin/bitcoin/issues/29987 | guix: build with glibc 2.31 by fanquake · Pull Request #29987 · bitcoin/bitcoin · GitHub
+16:38:12 <fanquake> Would have to check if our current GCC would compile 2.27
+16:38:48 <sipa> hebasto: i'm less concerned about that, i assume people stuck on old platforms tend to use bitcoind as a backend, not the gui
+16:39:38 <fanquake> darosior: or we start shipping a flavour of static musl rel builds 
+16:39:40 <hebasto> I agree, than gui probably should excluded from guix script for that purpose
+16:40:05 <darosior> fanquake: 👁️
+16:40:25 <fanquake> rebased my old branch for doing that earlier today: https://github.com/fanquake/bitcoin/tree/depends_musl_cross_make
+16:40:38 <fanquake> Athough not sure we'd take that approach
+16:40:53 <sipa> fanquake: what are the downsides, besides it being less well tested?
+16:41:29 <fanquake> Less tested, would need to check if all the targets we support would work
+16:41:40 <darosior> sipa: might not be consensus compatible
+16:41:41 <fanquake> Although I guess if we ship x86_64 and aarch64, that'd probably cover most users
+16:41:46 * darosior hides
+16:41:51 <sipa> darosior: only if there are bugs in it :p
+16:42:30 <sipa> another possibility is having separate static-linux and modern-linux release builds
+16:42:37 <darosior> Differential fuzzing across libc's is something that came up recently when chatting with external people looking into fuzzing Core
+16:42:38 <fanquake> would also mean splitting the guix build in two, either to do a lts & the current build, or some sort of static bitcoind + utils & gui separate
+16:42:44 <sipa> i'm less a fan of that due to splitting testing, though
+16:42:56 <sipa> fanquake: multiprocess gui lalala
+16:43:05 <fanquake> we are already shipping releases built against different libc++ flavours
+16:43:38 <darosior> fanquake: for MacOS, right?
+16:43:44 <fanquake> I will do a POC in any case
+16:43:54 <sipa> fanquake: cool, curious about what you find
+16:44:02 <fanquake> darosior: yea, clang & libc++ for macOS, gcc & libstdc++ for linux
+16:44:18 <sipa> does libc++ have its own libc?
+16:44:22 <darosior> im sure nobody mines on macos :p
+16:44:22 <sipa> or does it use glibc
+16:44:24 <fanquake> they are working on it
+16:44:31 <fanquake> https://libc.llvm.org/
+16:44:39 <sipa> of course they are
+16:44:45 <sipa> what's next, their own kernel?
+16:44:45 <fanquake> It's getting close to the point where you can bootstrap libc++ against it
+16:45:08 <fanquake> we'll ship an LLVM OS container with bitcoind entrypoint
+16:45:30 <darosior> compatibility: solved
+16:46:59 <achow101> Any other topics to discuss?
+16:49:14 <achow101> #endmeeting
+16:49:14 <corebot> achow101: Meeting ended at 2025-09-18T16:49+0000
+16:49:15 <corebot> achow101: Raw log: https://achow101.com/ircmeetings/2025/bitcoin-core-dev.2025-09-18_16_00.log.json
+16:49:16 <corebot> achow101: Formatted log: https://achow101.com/ircmeetings/2025/bitcoin-core-dev.2025-09-18_16_00.log.html
+16:49:17 <corebot> achow101: Minutes: https://achow101.com/ircmeetings/2025/bitcoin-core-dev.2025-09-18_16_00.html
+16:50:17 <fanquake> For anyone interested, this was a prior look at staticly built bitcoind (with a similar branch): https://github.com/bitcoin/bitcoin/pull/23203
+17:32:00 <darosior> _aj_: re "2024-04-22 on that graph claims 927010 txs per day" -> sure if you use a 1-day moving average but in this case you should rely on the adjustment mechanism, shouldn't you? It seems suboptimal to use the highest, least sustained, transaction rate as the default. Because it means every day of the year except one you will end up not limiting
+17:32:00 <darosior> anything?
+17:43:46 <sipa> darosior: i think the number should be more picked based on what we see averaged over windows of maybe minutes or so?
+17:44:03 <sipa> which i'm guessing can be many times larger
+17:45:01 <darosior> Isn't it more appropriate for short burst to rely on the dynamic relay rate mechanism, and choose the default for what's most commonly observed?
+17:46:06 <sipa> i think the dynamic rate is to protect against "inv queue growing unbounded", not for normal the this-is-fine rate
+17:47:32 <sipa> like, i assume the network can deal just fine with a fairly nontrivial multiple of the average rate
+17:48:04 <sipa> there's no reason to limit anything when the actual rate is below that, if we don't care about the hiding-size-of-queue privacy
+17:56:07 <darosior> Ok that makes sense to me, thanks.
+17:56:58 <sipa> 11:01:15 < sipa> what about: send_now = std::min(to_send.size(), time_since_last_send * R + (to_send.size() ** 2) / M)
+17:57:02 <sipa> i still like this
+18:01:06 <darosior> 11:01 <sipa> where R is the "everyone can handle this tx rate" number, and M is the maximum queue size
+18:05:51 <darosior> So assuming R would be our current relay rate, time_since_last_send * R is what we do under normal conditions today. So this only differs in how we clear the queue faster when it gets too large, which today is `to_send.size() / M * 5`.
+18:06:15 <fanquake> Do we want to do this PR for 30? (#28592)
+18:06:18 <corebot> https://github.com/bitcoin/bitcoin/issues/28592 | p2p: Increase tx relay rate by ajtowns · Pull Request #28592 · bitcoin/bitcoin · GitHub
+18:06:28 <darosior> fanquake: i was thinking about it.
+18:06:41 <darosior> It kinda makes sense to go along with reducing the minrelaytxfee
+18:07:02 <fanquake> Will put it on the milestone, can decide
+18:07:40 <darosior> (re sipa's formula) The real difference is taking the square of the size of the queue rather than multiplying it by 5. That makes sense, but does it make that much of a difference in practice? I guess it gives clearer guarantees we won't OOM instagibbs.
+18:08:28 <sipa> darosior: at low rates i think it's more consistent too (by scaling with actual time between sends, not just the average)
+18:08:33 <sipa> but that's a minor point
+18:08:49 <dzxzg> dumb question: why not just be a function of the queue size? is it to set a floor on the relay rate?
+18:08:59 <darosior> Ah right time_since_last_send isn't exactly what we do today
+18:09:04 <sipa> dzxzg: it is a function of the queue size right now
+18:09:10 <sipa> and yes, i think it should be
+18:11:07 <sipa> currently it is std::min(to_send.size(), B + (to_send.size() / 1000) * 5)
+18:12:13 <darosior> sipa: ACK you formula. I think it makes it easier to reason about the growth of the queue.
+18:14:59 <sipa> dzxzg: i think i don't understand your question
+18:15:08 <dzxzg> sipa: My question is why use `R` instead of only being a function of `M` 
+18:15:17 <dzxzg> sorry not M I mean queue size
+18:15:28 <dzxzg> but I guess then the queue would not clear when it gets smal
+18:16:12 <sipa> dzxzg: yeah, it'd mean the queue really never completely drains, which seems silly (for propagation speed, etc) when it's low enough that the network can just deal fine with it
+20:18:41 <hodlinator> I've shaped up #33422 (the one added to the v30 milestone today) a bit and added some illustrative/motivating screenshots. Just waiting for fellow Windows fans to review. :)
+20:18:43 <corebot> https://github.com/bitcoin/bitcoin/issues/33422 | build: Remove lingering Windows registry & shortcuts (#32132 follow-up) by hodlinator · Pull Request #33422 · bitcoin/bitcoin · GitHub
+21:14:12 <dzxzg> ah, ok so the reason the current formula is so bad is that the inbound transaction rate (n) required to sustain a queue size of 1000
+21:14:22 <dzxzg> is n - R = 5
+21:15:43 <dzxzg> with sipa's formula it's n - R = M 
+21:16:32 <dzxzg> (n = R + 5M/M and n = R + M^2/M) 
+21:21:59 <dzxzg> and the time to clear (when n = 0)for a queue k if no new tx'es arrive is sqrt(M / R) * arctan ( k / sqrt(M * R) ) in sipa's suggested formula and (M / 5) * ln|1 + 5k/MR| in the current formula
+21:22:00 <dzxzg> with M=1000 and R=7: 11.95 * arctan(k/83.6) in the quadratic formula and 200 * ln|1 + k/1400| in the linear formula, with arctan(inf) = pi/2, the quadratic formula is bounded to never take longer than ~18.77 seconds to clear the queue if there are no inbound transactions
+21:22:33 <sipa> ... arctan :o
+21:23:31 <sipa> (i didn't expect that function to show up here, not saying it's wrong!)
+21:33:25 <dzxzg> My math could definitely be wrong: I got that from integrating dk / (R + k^2/M) and using  ∫dx/(a^2 + x^2) = 1/a * arctan(x/a) + C
+22:00:58 <dzxzg> ah ok, there was a little bit of a mistake in my equilibrium formula above for the current fomula: to sustain a queue size of 1000 you need n - R = 1
+22:02:16 <dzxzg> a new transaction rate of 8 tx/s would cause the queue to grow until it reached 1000 and then stay there 

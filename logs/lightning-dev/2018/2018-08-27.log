@@ -1,0 +1,218 @@
+18:09:36 <BlueMatt> wait, how are things expected to relay the new bits in channel_update?
+18:10:07 <BlueMatt> seems like its now required that channel_updates be kept around in originally-encoded form (ie up to 64KB per channel_update) and you cannot prune them down to their real size
+18:10:24 <BlueMatt> cause the signature covers the feature bits which you then MUST relay the htlc_maximum_msat
+18:11:13 <BlueMatt> also its definitely not backwards-compatible because any impl that wasnt storing a full up-to-64KB-encoded message for each channel_update now relays bogus channel_updates
+18:13:25 <BlueMatt> rusty: it was your proposal ^
+18:16:56 <BlueMatt> or, at least, given the message forwarding requirements means that such channel updates will never propagate until network has materially upgraded
+18:19:30 <BlueMatt> is the intent to stagger upgrades (which should probably be specified?) or should a node announce two versions of each channel_update - one without the capacity and one with with a timestamp one higher (which should be specified?)
+18:28:03 <BlueMatt> also, would anyone object to changing BOLT 7 to add an announcement_signatures SHOULD that indicates that you SHOULD wait to send an announcement_signatures until the both sides have funding_lock'ed? that way you never need to store the remote end's announcement_signatures anywhere
+18:52:56 <BlueMatt> ie https://github.com/lightningnetwork/lightning-rfc/issues/468
+19:23:47 <roasbeef> BlueMatt: relay the new bits? don't think it's landed yet, but it's the same bits just with a different interpretation now 
+19:24:12 <roasbeef> it isn't capacity, but max htlc accepted over that direction 
+19:24:49 <BlueMatt> roasbeef: mostly cause its extra data packed on the end
+19:24:57 <BlueMatt> and it did get merged into bolts
+19:25:15 <roasbeef> BlueMatt: you'd prob always need to store the ann sigs of the remote side, either in memory or persistently, we do persistently just to guard against nodes that don't retransmit the message 
+19:25:27 <BlueMatt> no you shouldnt?
+19:25:29 <roasbeef> ah must've missed that
+19:25:39 <roasbeef> you need to cache it _somewhere_ 
+19:25:58 <BlueMatt> only in your list-of-channels logic, essentially
+19:26:09 <BlueMatt> but if you're being super lightweight and arent storing that you dont care much
+19:26:14 <BlueMatt> cause everyone else will have it cached
+19:26:37 <BlueMatt> from what I can read in c-lightning it doesnt (though I presume it does in its channel/route db somewhere)
+19:26:39 <roasbeef> well i'm approaching from the PoV of do all you can in order to ensure the exchagne is reliable, if none do this, then it won't be 
+19:26:43 <BlueMatt> which is how I implemented it initially as well
+19:26:52 <roasbeef> if you drop if when you get it, and haven't sent it yet, how can you complete the handshake?
+19:27:15 <BlueMatt> well my point is if the proposed addition were a MUST from the beginning it'd be reliable
+19:27:22 <BlueMatt> as you can always recalculate your own sigs, obviously
+19:27:34 <BlueMatt> and c-lightning appears to already impelment it as such
+19:28:02 <BlueMatt> and its not a huge deal cause you still get at-least-one-side-announces just fine if its partially phased-in
+19:28:02 <roasbeef> i guess i'm getting more at retransmission here, that nodes should continually retransmit, some don't so it makes sense to cache it so that when you construct yours, you can send out the full an w/o waiting on them to retransmit 
+19:28:21 <BlueMatt> not to mention the new changes to channel_update will result in things not propagating until thats phased in anyway
+19:28:24 <BlueMatt> so its definitely not worse
+19:28:52 <BlueMatt> retransmit like retransmit your announce to your peers, or retransmit like on reconnect?
+19:29:16 <roasbeef> the ann sig on reconnect
+19:29:19 <BlueMatt> cause on reconnect is separate and the requirement that you have to at least respond to the first announcement_sigs after reconnect handles that just fine
+19:29:22 <roasbeef> until it's been fully announced 
+19:29:23 <BlueMatt> thats completely seprate
+19:29:34 <BlueMatt> you dont need storage for that as long as its post-lock
+19:29:41 <roasbeef> post-lock? 
+19:29:49 <BlueMatt> post both-sides-funding_locked
+19:29:53 <BlueMatt> ie the proposed change
+19:30:34 <roasbeef> don't see how that changes the reliability requirement here, if your impl sends ann only one time, and the other side doesn't cache, then it's possible the chan will never actually be announced 
+19:30:55 <BlueMatt> the proposed change doesnt effect that you must at least send after a reconnect
+19:31:39 <BlueMatt> if you assume no reconnect and everyone sends after they've both sent and received funding_locked both sides will see the announcements after they've sent and received funding_locked so they'll be fine
+19:32:21 <BlueMatt> then because you dont change that you must also respond to the first announcement_sigs after reconnect (assuming you're post both-sides-funding_locked) then you dont break reliability there either in case things got lost in transmission
+19:37:16 <roasbeef> ofc it can break reliablity, assume the other side crashes as soon as it gets the message, then you never retransmit 
+19:37:39 <BlueMatt> huh? no, when you reconnect you do? or do you mean the higher-level channel_announcement-sent-to-peers
+19:37:39 <BlueMatt> ?     
+19:37:49 <BlueMatt> my point is that that is separate
+19:38:15 <roasbeef> yeh i only care about ensuring this exchange is reliable, other things is like w/e as some async impl will likely vioalte it, but again you can recover from that with defensive meausres 
+19:38:16 <BlueMatt> my point is that the proposed change does *not* break reliability of generating a channel_announcement
+19:38:27 <BlueMatt> and it simplifies channel logic
+19:38:34 <roasbeef> yes, i get that, just want to stress that both sides must always retransmit the ann sig 
+19:38:41 <roasbeef> we've had issues with this in the past 
+19:38:43 <BlueMatt> storing the channel_announcement in a way that you can send it to your peers is a separate consideration
+19:38:57 <BlueMatt> retransmit the ann sig on reconnect is separate
+19:39:04 <BlueMatt> and already stated in its own text
+19:39:22 <roasbeef> i understand that, just stressing to ensure that impls do indeed retransmit that 
+19:39:29 <roasbeef> the ordering thing isn't as big of a deal 
+19:39:35 <BlueMatt> yea, I'm not suggesting that that text be change
+19:39:36 <BlueMatt> d     
+19:39:39 <BlueMatt> its there for good reason
+19:39:54 <BlueMatt> I'm suggesting the text around at what time you have to be changed which is pretty seprate
+19:47:02 <BlueMatt> roasbeef: you may want to chime in here: https://github.com/lightningnetwork/lightning-rfc/issues/469 since technically lnd implements it wrong, but I think the spec is just confused
+19:50:04 <roasbeef> yeh looks like that was never changed when we switched everything over to be 64bit as was 32bit in the past (amounts) 
+21:33:51 <kallisteiros> in lightning, will hubs have to open a channel with me, if i open a channel with them?
+21:34:25 <kallisteiros> in order to route payments to me from other parties
+21:34:55 <kallisteiros> and if so, how are they supposed to decide how much funds they need to allocate to me?
+21:36:28 <roasbeef> kallisteiros: channel right now are single funder, so nodes will need to decide out of band to open up a channel to your ot not 
+21:37:27 <kallisteiros> how would they decide?
+21:38:49 <kallisteiros> just guessing?
+21:40:24 <roasbeef> they wouldn't prob
+21:40:30 <roasbeef> depends really in the end
+21:41:39 <kallisteiros> if they wouldn't, I'm completely screwed. in order to receive lightning payments, a channel must be established from the hub to me
+21:41:47 <kallisteiros> long before I receive the payment
+21:42:17 <kallisteiros> if it's on demand, the hub would have to open a channel with me, but I would have to wait until it confirms on chain, which is useless
+21:43:29 <kallisteiros> I'm genuinely trying to understand, cause I'm working on a LN implementation, only for ethereum. what does a utopian LN future look like? what would it look like from the hub's side?
+21:45:02 <roasbeef> kallisteiros: nah you can shift around your funds yourself 
+21:45:09 <roasbeef> well eth is pretty diff
+21:45:22 <roasbeef> also there's like 4 or 5 teams doing similar things on eth, why not join em? 
+21:46:55 <kallisteiros> because they're all going different directions, and I don't like either of those
+21:47:22 <kallisteiros> what do you mean shift around my funds? I can shift around my funds, but how do I receive them in the first place via LN?
+21:47:28 <roasbeef> what don' tyou like about the direction they're going in? 
+21:47:35 <kallisteiros> assuming I don't have a direct channel with the sender opened
+21:48:10 <kallisteiros> Raiden, for example, instead of doing LN with native ether, they do ERC20 transfers only
+21:48:21 <roasbeef> ok 1 down, 4 to go
+21:48:57 <kallisteiros> Plasma is overcomplicated
+21:49:07 <kallisteiros> for a simple LN that I need for my next project
+21:49:15 <kallisteiros> it tries to run smart contracts etc.
+21:49:26 <kallisteiros> I don't need that, I just need to move coins around fast
+21:50:08 <molz> 2 down, 3 to go :D
+21:50:45 <kallisteiros> oh come on. show me a simple LN implementation on Ethereum, if you know one
+21:50:51 <kallisteiros> even state channels
+21:51:10 <kallisteiros> or payment channels
+21:51:13 <kallisteiros> between two participants
+21:51:42 <kallisteiros> and yet it seems very easy to actually implement using smart contract language
+21:51:55 <kallisteiros> much more flexible than bitcoin's Script, no offense
+21:52:18 <kallisteiros> HTLCs are easier, multisigs are easier
+21:53:25 <kallisteiros> surprised nobody did it yet
+21:54:38 <kallisteiros> but this is off topic. I just wanted to understand the high level picture when hubs are involved
+21:55:24 <molz> from what i understand the "hubs" idea isn't in the LN protocol 
+21:55:35 <molz> so you might as well stick with ETH
+21:56:28 <kallisteiros> it's not in the protocol, but it's heavingly implied
+21:56:58 <kallisteiros> it's a Lightning *Network*. why would anybody connect to you in the way that you would need several hops, and not directly?
+21:57:19 <kallisteiros> to facilitate the offchain payments. so the relay nodes in between are what I call hubs here
+21:58:29 <kallisteiros> LN was pitched as a solution to scalability problems, and hubs were a big part of the pitch
+22:12:11 <kallisteiros> *heavily
+22:37:46 <roasbeef> kallisteiros: you missed the actual teams 
+22:37:59 <roasbeef> would go back and re-investigate the existing efforts 
+22:41:56 <roasbeef> kallisteiros: scripts are a _very_ small part of actually making something like LN, like the scripts are prob not even 5% of the LoC for impls 
+22:42:34 <roasbeef> ppl always pitch that "oh vm makes it so much easier", but it's the case that most of the design and logic is related to the network component, not what scripts or how the vm you're using interacts with it 
+22:46:28 <lndbot> <conner> kallisteiros, also don’t underestimate the difficulty of mutable accounts when moving to offchain protocols
+22:48:31 <lndbot> <conner> iirc, many have recreated the utxo paradigm because it provides better L1 guarnatees
+22:49:31 <lndbot> <conner> so using native ETH is difficult even, as it may have to be utxo-ified, and those conversions = more onchain txns
+22:52:24 <kallisteiros> roasbeef: I didn't say scripts are the biggest part of LN, I just pointed out it's implementation is simpler and more flexible if additional constructs are needed
+22:53:31 <kallisteiros> roasbeef: but even then, some things are just easier: routing problem? there's no problem, ethereum addresses represent the nodes themselves, so all that is needed is to scan the blockchain for opened channels and do a Dijkstra on them or something
+22:54:08 <kallisteiros> Bitcoin is much more private with its utxo model and change addresses, but it makes things like routing harder
+22:54:42 <kallisteiros> anyway, not roasting bitcoin here, never mind about that
+22:54:45 <roasbeef> uhh using eth acounts as nodes id's really doesn't simplify the problem at all, i'd go back and do a bit more research on the current state of things
+22:56:23 <roasbeef> approaching off topic land tho 
+22:56:38 <kallisteiros> it does though. if you scan the opened LN channels, which are public record, and you see 0x01 opened a channel to 0x05, and 0x05 opened a channel to 0xab, you know you can route 0x01 to 0xab through 0x05
+22:56:56 <roasbeef> why bloat the chain with that info when it can be obtained over a p2p channel? 
+22:57:10 <kallisteiros> you do it anyway, opening the channel on chain
+22:57:16 <kallisteiros> only in BTC the address is constantly changing
+22:57:25 <roasbeef> you'd likely also need additional info to actually route, so again need to fetch from a network 
+22:57:47 <roasbeef> dunno what you mean by the addr is constantly changing 
+22:58:20 <kallisteiros> don't know about any additional info. I would just calculate locally the path to the destination, and tell the closest node to me from that path to route it to the next hop
+22:58:29 <kallisteiros> just like IP does you know
+22:59:18 <kallisteiros> BTC paradigm discourages from reuse of bitcoin addresses
+22:59:23 <kallisteiros> and rightly so, it helps privacy
+22:59:40 <kallisteiros> your change address is different from the input address
+23:00:05 <kallisteiros> not so in ethereum, you have a constant account address which you are discouraged from changing
+23:00:19 <kallisteiros> sucks for privacy, makes LN routing a charm
+23:01:32 <kallisteiros> conner: I have no idea what you said about utxo in eth, "better L1 guarantees" etc and how it's applicable, sorry
+23:02:06 <lndbot> <conner> might be something to look into before making vast oversimplifications in your model of how this is going to wokr
+23:02:15 <roasbeef> there are no addresses related to nodes, i'd check out the rfc docs first to get a handle on how things are set up atm 
+23:02:34 <roasbeef> you're working at a very hgih level rigth now, and making simplyfing assumptions that actually don't matter in practice 
+23:02:48 <kallisteiros> conner: I know how it works, it doesn't need any "utxo-fication" or whatever, works fine already as is
+23:03:09 <lndbot> <conner> looking forward to seeing a working demo then :slightly_smiling_face:
+23:03:16 <kallisteiros> roasbeef: I've read docs and BOLT. there are no addresses, but there are node ids
+23:03:49 <kallisteiros> in ethereum, node ids could be ethereum addresses from which the channels are being opened
+23:04:51 <kallisteiros> hard to explain quickly, cause EVM is a different beast, so I would be confused too if I worked with bitcoin Script and utxo model mostly
+23:05:08 <roasbeef> makes no material diff, but this is pretty off topic, and would recommend you do a bit more research on that state of the related space 
+23:05:13 <kallisteiros> but the main point is, if I need to receive me some lightning, some node must open a channel to me
+23:05:24 <roasbeef> answer to that is false 
+23:06:12 <kallisteiros> and do it long before the actual payment, not knowing whether this payment will come at all and in what amount
+23:06:58 <kallisteiros> what do you mean false? that's the only way to receive a lightning payment, to have a channel opened
+23:07:28 <kallisteiros> your way, not from you to the node, but from the node to you
+23:08:16 <kallisteiros> why would they lock money in a channel with a stranger like me, I got no idea, that's the part I'm trying to understand
+23:09:02 <kallisteiros> hoping to get some payment fees doesn't cut it; I can exhaust all such hub's funds by requesting a bunch of channels then
+23:09:15 <roasbeef> bbl will leave you to marinate on the answer 
+23:09:27 <molz> lol     
+23:10:09 <kallisteiros> well, thanks for trying, I'll wait for the correct one
+23:11:38 <molz> he answer that you want to hear is the "correct one"?
+23:11:45 <molz> s/he/the/
+23:13:00 <kallisteiros> it's the objectively correct one
+23:14:42 <kallisteiros> he just said I don't have to have a channel opened my way to receive a lightning payment. do you agree to this too?
+23:14:54 <kallisteiros> is this #ligthning-dev or what? this is like lightning 101
+23:15:14 <molz> he's correct
+23:15:49 <molz> i just got some payment from a coinjar that i don't have a channel to it, nor does it have a channel to me
+23:16:20 <molz> you need to read the correct info again and stop reading garbage about LN
+23:16:30 <kallisteiros> coinjar is the custodian of your funds in this case?
+23:16:35 <molz> nope
+23:19:28 <kallisteiros> I'd love to be proven incorrect on this one, but answers like "false" and "nope" don't help, you know
+23:19:44 <kallisteiros> cause I could say "true" and "yep" to that
+23:19:49 <lndbot> <r251d> Kallisteiros you can open a channel to a random node, spend funds over that channel, and then receive LN payments over that channel in amounts less than you’ve spent.
+23:21:33 <kallisteiros> r251d first, thanks for a more verbose response
+23:23:17 <kallisteiros> I don't see a technical way to do that though
+23:23:36 <kallisteiros> if it's a 2-of-2 multisig, this random node must sign the last transaction and broadcast it
+23:23:49 <kallisteiros> I can't do this without this node's permission
+23:23:56 <lndbot> <r251d> You should re-read how bidirectional channels work.
+23:23:59 <kallisteiros> (if we don't consider the timeout later)
+23:31:55 <kallisteiros> r251d: might have missed this, will reread the paper. so instead of the node having to open a channel my way, it can just sign over back to me some of the funds I gave up earlier in my channel? and if I didn't spend any funds yet?
+23:33:07 <kallisteiros> but at least it's more productive than hubs throwing money at random connections, this is a more interesting concept
+23:33:42 <kallisteiros> thanks for pointing me in this direction
+23:37:07 <kallisteiros> still no idea what molz said that though. "i just got some payment from a coinjar that i don't have a channel to it, nor does it have a channel to me"
+23:37:34 <molz> right
+23:38:21 <molz> it just means i have a channel with someone who probably has a channel with the coinjar and has liquidity to forward the payment
+23:39:07 <kallisteiros> and that's exactly what I said, "if I need to receive me some lightning, some node must open a channel to me"
+23:39:24 <kallisteiros> I didn't say the sender. actually, it wouldn't be the sender in most cases
+23:39:33 <molz> in the absolute sense?
+23:40:10 <kallisteiros> r251d pointed out to me that the direction have to be from the node to me, must read up on that
+23:40:14 <lndbot> <r251d> I don’t get why anyone would bother with implementing a trust-minimizing payment layer on Eth when so few people can run a Eth node trustlessly.
+23:40:38 <lndbot> <r251d> Don’t you need a trustless base layer to implement a trustless payment layer on top of it?
+23:40:41 <kallisteiros> cause of blockchain size, right?
+23:40:59 <lndbot> <r251d> Yeah, not storage size, but time to validate the chain.
+23:41:39 <kallisteiros> doesn't bitcoin have checkpoints and `assumeValid` directive as well?
+23:42:33 <kallisteiros> modern bitcoin full node doesn't validate transactions up to some hardcoded height, in assumeValid, forgot the exact number
+23:42:34 <lndbot> <r251d> I guess this is off topic for this channel, but assumeValid requires trusting someone to tell you what tip is valid, so that’s not really working in a trustless way.
+23:43:54 <lndbot> <r251d> Anyway, I’ll drop this topic here because it’s off topic.
+23:44:10 <kallisteiros> right
+23:45:10 <lndbot> <conner> assume valid is only for signatures iirc, the txns are otherwise still validated and applied to the utxo set
+23:46:38 <lndbot> <alexbosworth> it doesn’t just blindly trust assumevalid either
+23:46:42 <kallisteiros> don't you need to run scriptPubKey + scriptSig to validate the signatures?
+23:47:03 <kallisteiros> and if we skip that, not much less left
+23:47:08 <kallisteiros> *not much left
+23:47:38 <lndbot> <alexbosworth> I believe it’s all script execution
+23:48:36 <lndbot> <alexbosworth> assumevalid still checks work, it’s not a checkpoint
+23:48:58 <kallisteiros> what I'm trying to say is, the same is true for ethereum, there is a fast sync where only the headers and PoW is validated until the node catches up with everyone else, and then the full validation starts
+23:49:37 <lndbot> <conner> you also validate inputs, outputs amts <= iput amts, which is important
+23:49:40 <kallisteiros> it doesn't need to go very deep, since it's not a utxo system, but rather a merkle tree, where each transaction changes the leaves
+23:49:42 <lndbot> <conner> those are not the same thing, sorry
+23:50:01 <lndbot> <alexbosworth> You could say that SPV is similar because it skips over checking everything
+23:50:30 <kallisteiros> not the same, different mechanisms, I agree. anyway, not an expert on validation modes in eth, so... I reckon there's like 7 or 8 different modes
+23:50:34 <lndbot> <alexbosworth> I’m not sure fast sync is even as good as SPV though
+23:50:54 <lndbot> <conner> i think it probabilistically validates PoW too?
+23:50:58 <kallisteiros> alexbosworth: yeah, cause SPV relies on the fact that nobody would spend so much hashpower mining on the incorrect block
+23:51:04 <kallisteiros> that the full nodes would reject
+23:51:06 <lndbot> <conner> like 1/10k
+23:51:27 <lndbot> <alexbosworth> Not a great assumption given that we have forks sharing hash functions
+23:51:31 <kallisteiros> why probabilistically? it checks that the hash is under the proper difficulty
+23:52:06 <lndbot> <conner> because ethhash is super heavy, esp on resource constrained devices w/ not much memory
+23:52:37 <lndbot> <alexbosworth> You can spot check blocks with SPV at least
+23:52:38 <kallisteiros> you just need to do it once for each block, not mine them
+23:52:45 <lndbot> <alexbosworth> Not sure that is possible with ETH due to the state changes
+23:55:19 <kallisteiros> is this lndbot integrated to a lightning client or something?
+23:56:43 <molz> kallisteiros, if you have questions about "assumevalid", i would suggest to ask in channel #bitcoin, and currently a dev is active there, best time to ask, he'll explain well to you because he's the one that created that PR, iirc
+23:57:33 <molz> and for the record, "assumevalid" makes syncing a new bitcoind node go really fast, but it's offtopic here
+23:59:11 <kallisteiros> it's fine, thanks. I got the gist of it from the 0.14.0 changelog when it got introduced

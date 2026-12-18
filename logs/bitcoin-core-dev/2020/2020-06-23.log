@@ -1,0 +1,149 @@
+02:42:39 <bitcoin-git> [bitcoin] gwillen opened pull request #19356: build: Fix & improve the search for BDB (master...feature-bdb-search-fix-osx) https://github.com/bitcoin/bitcoin/pull/19356
+02:43:17 <gwillen> if anybody loves (or hates) autotools, I would love a look at the PR I just opened ^
+02:43:41 <gwillen> I made one change that I actually need to fix a specific issue on my OS X system, and some general cleanup that I will remove if it's controversial.
+02:43:48 * sipa summons cfields ^
+02:44:48 <gwillen> if anybody remembers my comment about mysterious segfaults when building another PR, this PR is the punchline (without it, I end up getting headers from one version of bdb, and libs from another version.)
+03:07:02 <cfields> gwillen: thanks. Looks more correct at a glance, will look in detail tomorrow.
+03:07:18 <gwillen> thanks very much for the quick look cfields!
+03:09:59 * cfields considers picking a CFLAGS fight just because gwillen seems to want it
+03:10:46 <cfields> Joking, of course. I agree with you. It's just sometimes hard to balance the fact that everyone wants CFLAGS as a hammer.
+03:11:22 * sipa idly suggests switching to maven
+03:11:49 <cfields> sipa: patches welcome!
+03:12:01 <fanquake> 😢
+03:12:02 <cfields> (comprehensive patches :p)
+03:12:02 <sipa> haha
+03:19:53 <gwillen> cfields: yeah I am happy to relinquish the CFLAGS/CPPFLAGS part of the change if that will make life easier, but I figured I'd try for a cleanup while I was poking around
+03:20:36 <gwillen> I can understand why people reach for CFLAGS, it is all over documentation everywhere, I would have done the same but I learned the difference in reading the documentation while making this change :-)
+03:39:26 <cfields> gwillen: the reason I think I'm going to have to fight you on it is because pkg-config uses the _CFLAGS convention. So if you do "./configure --help", all of the paths are _CFLAGS. Which is really unfortunate, because _CPPFLAGS would make much more sense for those.
+03:41:22 <cfields> But I'm not completely sure what your problem is independent of the _CFLAGS change. Is it just that the include-order is wrong in the brew case?
+03:52:27 <gwillen> cfields: correct, the change from CFLAGS/LIBS to BDB_CFLAGS/BDB_LIBS fixes the include order in the brew case, it pushes the BDB 4.8 include earlier, to override the inclusion of /usr/local/include elsewhere in the list of paths, which pulls in all kinds of random stuff
+03:53:03 <gwillen> whereas the CFLAGS/CPPFLAGS change is just for fun
+03:53:17 <gwillen> I confess I don't know much at all about pkg-config, I will read up on that
+03:59:51 <cfields> gwillen: many projects (like us) use pkg-config to add dependencies. Doing so automatically hooks up a FOO_CFLAGS and FOO_LIBS that can be used to supply the respective paths for that dependency.
+04:00:55 <cfields> gwillen: so when you run "./configure --help" you see those possible overrides. That's why the _CFLAGS convention is so (annoyingly) common for specifying an include path.
+04:02:08 <cfields> So while wishing to pass BDB_CPPFLAGS is *far* more correct, it's not what anything expects.
+04:03:21 <gwillen> yeah that makes sense, I see that at some point pkg-config apparently grew the ability to deal with CPPFLAGS, but late enough that it's probably locked in at this point
+04:04:28 <gwillen> let me fix it up to work the other way, I think there is a small annoyance I will have to deal with in the process and you can review the result
+04:05:14 <cfields> gwillen: it's up to package maintainers to supply their own flags...
+04:05:26 <cfields> as a data point, we don't use cppflags: https://github.com/bitcoin/bitcoin/blob/master/libbitcoinconsensus.pc.in
+04:05:34 <cfields> (maybe we should :)
+04:05:51 <luke-jr> libbitcoinconsensus is a C library..
+04:06:06 <sipa> cpp = c preprocessor
+04:06:07 <cfields> luke-jr: CPP == C PreProcessor
+04:06:22 <sipa> cxxflags is for c++ flags
+04:06:24 <gwillen> well the thing that makes it annoying is that automake does require it to be CPPFLAGS for BDB in particular, or CXXFLAGS, since we need it to be present for C++ compilation
+04:07:05 <luke-jr> the spec seems to say there is no cppflags for pkg-config
+04:07:22 <luke-jr> https://dev.gentoo.org/~mgorny/pkg-config-spec.html#keyword-value-interpretation
+04:08:51 <gwillen> I'm curious how other projects that use pkg-config with C++ deal with this
+04:09:51 <cfields> gwillen: afaik they all just assume paths are coming in via cflags.
+04:10:22 <luke-jr> the autoconf stuff for pkg-config also seems to be CFLAGS/LIBS only
+04:10:52 <luke-jr> "The flags encountered in Cflags are grouped into the two following groups: the -I (include path) flags, …"
+04:10:57 <cfields> I seem to recall getting really grumpy at some project for including an actual cflag there.
+04:11:04 <luke-jr> so yes, pkg-config cflags are *supposed* to include the -Is
+04:11:14 <gwillen> but automake does not feed CFLAGS to the C++ compiler
+04:11:24 <gwillen> so if you're building C++, you have to bridge that somehow
+04:11:38 <luke-jr> gwillen: it doesn't feed *_C*FLAGS to it either - you need to explicitly include those somewhere
+04:11:45 <luke-jr> not even for C
+04:13:37 <luke-jr> as much as it might makes sense to say CFLAGS = concat(*_CFLAGS), it really doesn't work that way <.<
+04:13:41 <cfields> gwillen: as an example of how it works...
+04:13:45 <cfields> https://github.com/bitcoin/bitcoin/blob/master/configure.ac#L1381
+04:13:55 <cfields> PKG_CHECK_MODULES([UNIVALUE],[libunivalue >= 1.0.4],[found_univalue=yes],[true])
+04:14:13 <cfields> That creates UNIVALUE_CFLAGS and UNIVALUE_LIBS for us
+04:14:45 <cfields> then: https://github.com/bitcoin/bitcoin/blob/master/src/Makefile.am#L25
+04:14:53 <gwillen> luke-jr: it doesn't automatically include BDB_CPPFLAGS, but it does automatically include libbitcoin_server_a_CPPFLAGS, which is what we put BDB_CPPFLAGS into
+04:14:53 <cfields> BITCOIN_INCLUDES += $(UNIVALUE_CFLAGS)
+04:15:18 <luke-jr> gwillen: point is, DEP_CFLAGS is supposed to be the place for -I and such
+04:15:19 <gwillen> anyway, I guess the answer is that someone somewhere stuffs the contents of CFLAGS into something named CPPFLAGS somewhere
+04:15:39 <cfields> gwillen: yep, that.
+04:15:46 <gwillen> hmmm actually I guess I understand luke-jr's point
+04:16:17 <gwillen> although I'm not sure if it quite makes sense for BDB which is itself a C++ library
+04:16:43 <luke-jr> gwillen: this is also how C++ libraries do it.. <.<
+04:17:03 <luke-jr> there is no Cxxflags in pkg-config either
+04:19:06 <gwillen> so basically pkg-config and automake just like, permanently differ on this, I guess?
+04:19:16 <luke-jr> seems so
+04:19:20 <gwillen> (e.g. ax_boost_base.m4 defines AC_SUBST(BOOST_CPPFLAGS), not BOOST_CFLAGS, for where it finds boost)
+04:21:04 <cfields> gwillen: I don't see those exported.
+04:22:11 <cfields> also, boost doesn't ship pkg-config files. Which is why we carry that monstrosity of a .m4.
+04:22:55 <gwillen> I'm looking at https://github.com/bitcoin/bitcoin/blob/master/build-aux/m4/ax_boost_base.m4#L80
+04:23:19 <gwillen> anyway this just confirms my existing hatred for build systems :D
+04:23:52 <luke-jr> could be worse - could be maven
+04:23:53 * luke-jr hides
+04:24:02 <cfields> gwillen: right, but that's available as an override (not visible externally via ./configure --help)
+04:24:34 <gwillen> ahh, yeah, because it is AC_SUBST and not AC_ARG_VAR
+04:25:03 <cfields> right
+04:25:28 <luke-jr> what I really don't get is how there are so many efforts to replace autoconf, and they always end up worse
+04:25:40 <cfields> *that's not availble. sorry. apparently you understood :)
+04:27:19 <sipa> xkcd 927 lalala
+04:41:21 <fanquake> It seems my Windows VM has "expired", and now shuts itself down ~ every 45 minutes.
+04:41:31 <fanquake>  Incredibly convenient
+04:43:04 <luke-jr> I bet illicit sources don't have that problem
+04:44:36 <fanquake> heh
+04:44:39 <fanquake> I will persevere while I wait for the 16GB of "new" VM to download
+05:13:02 <bitcoin-git> [bitcoin] jonatack opened pull request #19357: doc: add release note for bitcoin-cli -generate (master...cli-generate-release-note) https://github.com/bitcoin/bitcoin/pull/19357
+05:44:47 <fanquake> I think I have figured out the underlying issue with ipv6 & Windows (#18287)
+05:44:49 <gribble> https://github.com/bitcoin/bitcoin/issues/18287 | depends: Patch libevent build to fix IPv6 -rpcbind on Windows by luke-jr · Pull Request #18287 · bitcoin/bitcoin · GitHub
+05:45:01 <fanquake> The problem is deeper inside libevent, but hopefully can get that fixed up for 0.20.1
+06:06:53 <luke-jr> fanquake: ?
+07:12:11 <fanquake> luke-jr: the problem seems to be with the “hint” flags that libevent is setting before getaddr* calls. The changes in the PR don’t fix the issue for us entirely, as mentioned in the comments there.
+07:17:03 <luke-jr> hrm, been too long since I made that to remember about hint stuff :/
+07:17:13 <luke-jr> strange that it fixes it for some of us and not others
+08:04:56 <bitcoin-git> [bitcoin] Saibato opened pull request #19358: net: Make sure we do not override proxy settings in hidden service. (master...pr351-bitcoin) https://github.com/bitcoin/bitcoin/pull/19358
+08:15:30 <bitcoin-git> [bitcoin] fanquake pushed 9 commits to master: https://github.com/bitcoin/bitcoin/compare/e3fa3c7d671e...80fd474e402b
+08:15:31 <bitcoin-git> bitcoin/master b3394ab Carl Dong: contrib: macdeploy: Correctly generate macOS SDK
+08:15:32 <bitcoin-git> bitcoin/master 3381e4a Carl Dong: Adapt rest of tooling to new SDK naming scheme
+08:15:32 <bitcoin-git> bitcoin/master fbcfcf6 Carl Dong: native_cctools: Don't use libc++ from pinned clang
+08:15:49 <bitcoin-git> [bitcoin] fanquake merged pull request #19240: build: macOS toolchain simplification and bump (master...2020-06-macos-sdkgen-simplify) https://github.com/bitcoin/bitcoin/pull/19240
+09:28:03 <bitcoin-git> [bitcoin] vasild opened pull request #19360: net: improve encapsulation of CNetAddr (master...improve_encapsulation_of_cnetaddr) https://github.com/bitcoin/bitcoin/pull/19360
+11:56:44 <bitcoin-git> [bitcoin] prusnak opened pull request #19362: rpc/blockchain: Reset scantxoutset progress before inferring descriptors (master...rpc-scantxoutset-reset-progress) https://github.com/bitcoin/bitcoin/pull/19362
+13:29:02 <hebasto> ryanofsky: nice write-up https://github.com/bitcoin-core/bitcoin-devwiki/wiki/Settings-design-questions
+16:33:24 <sipa> MarcoFalke: i'm finding it a bit annoying that codebase changes often break existing fuzz tests, which require travis or an entirely separate build to find out
+16:33:53 <sipa> what do you think about "building" the fuzz tests in normal make all mode (but without the actual fuzzing enabled)
+16:34:06 <sipa> one caveat is that the fuzz tests currently already need c++17
+16:48:46 <bitcoin-git> [bitcoin] hebasto closed pull request #18710: Add local thread pool to CCheckQueue (master...200419-thread-pool) https://github.com/bitcoin/bitcoin/pull/18710
+16:49:06 <bitcoin-git> [bitcoin] hebasto reopened pull request #18710: Add local thread pool to CCheckQueue (master...200419-thread-pool) https://github.com/bitcoin/bitcoin/pull/18710
+17:11:04 <cfields> sipa / MarcoFalke: See top 2 commits here for how that could work: https://github.com/theuni/bitcoin/commits/build-fuzz
+17:57:10 <wumpus> sipa: I'm not sure it should be the default, but I do agree it should be easier (e.g. a single configure option) to build the fuzz tests as well sa everything else
+17:57:56 <wumpus> having to do a second build with either-or exclusive options is kind of a time sink and easy to forget
+17:58:46 <sipa> wumpus: it seems that building the actual fuzz tests within one configure is very hard
+17:59:14 <wumpus> okay
+17:59:15 <sipa> but just something that can test whether the fuzz tests build is great already, i think
+17:59:52 <sipa> because it's really easy to introduce compile errors in them (and this will likely worsen as their coverage increases)
+18:00:32 <wumpus> right
+18:01:37 <sipa> we could even have a minimal main() for the fake-fuzz tests that reads a single input from stdin, and runs the test code on it
+18:02:04 <sipa> or all entries in a directory... meaning it'd be actually useful as a test harness; you just wouldn't be able to fuzz with it
+18:06:55 <wumpus> that's a neat idea, at least the building feels less like dead weight in that case
+18:09:17 <sipa> as the travis fuzz build isn't actually doing any fuzzing, this may even be sufficient there
+18:09:21 <bitcoin-git> [bitcoin] jnewbery opened pull request #19364: net processing: Move orphan reprocessing to a global (master...2020-06-global-orphans) https://github.com/bitcoin/bitcoin/pull/19364
+18:11:15 <cfields> it seems getting them to link as real progs will have linker issues due to missing libs. I guess the linker doesn't go looking for unresolved symbols with no main?
+18:11:49 <sipa> cfields: hmm, what symbols are missing?
+18:12:19 <cfields> sipa: zmq/miniupnpc/etc.
+18:12:25 <sipa> oh
+18:12:34 <sipa> that sounds fixable?
+18:12:37 <cfields> We could tack them on, but that kinda sucks.
+18:13:04 <cfields> Yeah, there's another approach though to avoid linking altogether though, 1 sec.
+18:13:06 <sipa> or maybe it's just not an issue
+18:13:17 <sipa> because if it's not a problem for real fuzzing, why would it here?
+18:13:32 <sipa> perhaps it's due to not having main() indeed
+18:17:03 <cfields> different approach: https://github.com/theuni/bitcoin/commit/d36b2b9cfe7d3916f261e88b63c03a7a3edd9ea5
+18:17:15 <cfields> That one's verbose though, requires us to c/p the object names to that list.
+18:20:42 <sipa> that's somewhat annoying (it's already annoying to need to add a blob to the makefile for every new fuzz test)
+18:20:51 <sipa> but not terrible i guess
+18:24:02 <cfields> I'll play with the linker errors a bit, see if there's a quick fix.
+18:49:43 <wumpus> even just compiling and not linking would find the largest part of the errors introduced by changes and drift i guess
+18:50:07 <wumpus> link-time errors are kind of rare
+21:32:28 <luke-jr> in case I overlooked any remaining value, would be good to get extra eyes on https://github.com/bitcoin-core/bitcoincore.org/pull/707
+21:32:32 <luke-jr> sipa: instagibbs ^
+21:34:56 <sipa> luke-jr: it depends, i think
+21:35:57 <sipa> though it can certainly use a note at least that it's subject to users noticing they're being asked to sign multiple times
+21:36:47 <luke-jr> sipa: they might think they're only signing twice to 0.0001 BTC txs, and figure "meh, worst case I lose 0.0002 BTC"
+21:37:10 <luke-jr> (while the fee could end up being 100 BTC or whatever)
+21:38:14 <sipa> a weaker benefit also remains: you can sign without transfering all txn-creating-outputs-being-spent, in case you know they're correct 
+21:38:50 <sipa> while pre-segwit you just had to have the full transactions at signing time
+21:48:32 <bitcoin-git> [bitcoin] practicalswift opened pull request #19366: tests: Provide main(...) function in fuzzer. Allow building uninstrumented harnesses with --enable-fuzz. (master...provide-main-function-in-fuzzer) https://github.com/bitcoin/bitcoin/pull/19366
+22:04:19 <luke-jr> sipa: I don't understand what you mean
+22:04:58 <sipa> luke-jr: nvm, i'm wrong
+22:07:16 <luke-jr> sipa: there is a request to make a revision to taproot, and call it tarproot.
+22:08:04 <luke-jr> https://twitter.com/Ethan_Heilman/status/1275545432697995276?s=20 :p
+22:08:49 <sipa> ha
+23:15:44 <fanquake> sipa / wumpus: can you block kkarimalami if you haven’t already
+23:17:05 <sipa> fanquake: i already did

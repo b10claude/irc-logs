@@ -1,0 +1,68 @@
+03:07 <sipa> this is annoying... apparently if you shift a 32-bit int by a 64-bit value, the result is 32 bits by the C spec
+03:07 <sipa> MSVC however guesses you're making a mistake, makes it return a 64-bit value violating the spec, but gives a warning if you set the warning level high enough
+03:08 <gmaxwell> sipa: what happens if you cast specifically?
+03:08 <sipa> then it works fine
+03:09 <sipa> ah, i'm wrong; the compiler is guessing based on the context that you want a 64-bit result, and then actually computes a 64-bit result
+03:10 <sipa> we know in this case that the result is never more than 1<<13, so the warning is kinda stupid
+03:12 <sipa> the code is more obviously correct by starting with a 64-bit value, though
+03:12 <sipa> so i'll just PR that
+03:13 <sipa> oh i misread; it's not actually violating the spec; it's just warning for the implicit conversion from 32 to 64 bit
+04:36 <midnightmagic> lol
+20:02 <sipa> https://github.com/bitcoin-core/secp256k1/pull/607
+20:28 <gmaxwell> sipa: why multiply instead shifting the sizeof?
+20:29 <sipa> that's even better
+20:48 <roconnor> BTW, when doing math like: https://github.com/bitcoin-core/secp256k1/blob/1b8e50570c7227d958989d16fafa40313073a462/src/ecmult_impl.h#L962-L963 are we sure that the alignment of all these various kinds of structures will allow the maximum needed allocations to fit in the computed number of chars?
+20:51 <sipa> sizeof includes alignment padding, so i think yes?
+20:54 <gmaxwell> sipa: I think roconnor was asking, e.g. sizeof(int)=4 sizeof(int*)=8  but a struct of int,int* has size 16 due to padding. so if you try to compute the size of a struct yourself you'll mess it up.
+20:56 <gmaxwell> I audited that code for that before, but then again I also didn't catch (1<<foo) * bar.
+20:59 <roconnor> ya.  I'm not certain how scratch space works but you you alloc the size given by secp256k1_pippenger_scratch_size, for example, and then try to do pointer arithmetic and casting to pull out various arrays and structures from that allocation, you may accidentally create unaligned pointers.
+21:00 <roconnor> but I'm kinda speculating on how the scratch space works.
+21:00 <sipa> roconnor: the scratch allocation code actually rounds everything up to alignment size
+21:00 <sipa> (which is guessed when unavailable, but no practical systems need alignment over 16 bytes afaik)
+21:01 <roconnor> In that case, the issue would be that you haven't allocated enough room.
+21:01 <roconnor> because you haven't rounded during the scratch size allocation computation.
+21:02 <sipa> roconnor: the allocation code includes a per-object overhead to account for that
+21:02 <roconnor> (e.g. https://github.com/bitcoin-core/secp256k1/blob/1b8e50570c7227d958989d16fafa40313073a462/src/ecmult_impl.h#L998-L999 I see int arrays and pointer both being allocted form scratch.
+21:02 <sipa> and you tell it how many objects you'll need
+21:03 <roconnor> I mean https://github.com/bitcoin-core/secp256k1/blob/1b8e50570c7227d958989d16fafa40313073a462/src/ecmult_impl.h#L962 doesn't round up the sizeof(int)
+21:04 <roconnor> and it is an odd-sized int array.
+21:04 <roconnor> anyhow if you are fine with all this, that's okay with me.
+21:04 <sipa> why does it nees to round up?
+21:05 <sipa> the rounding is done when allocating the blob, and when allocating space inside of ot
+21:06 <roconnor> because if ints are 32-bit alligned and pointers are 64-bit aligned, then the allocator will round((WNAF_SIZE(bucket_window+1)+1)*sizeof(int)) when allocating an int[WNAF_SIZE(bucket_window+1)+1] array.  I.e. the allocator may give out more memory than you've computed here for the maximum memory needed.
+21:06 <roconnor> and then later run out of space.
+21:06 <sipa> i think you're missing something, but i don't know what
+21:06 <roconnor> okay.
+21:06 <roconnor> np.
+21:07 <sipa> but you also have a tendency to find issues nobody else sees, so i'd like to understand it
+21:07 <roconnor> well let me try to give a simplified example.
+21:08 <roconnor> we are doing computation that needs memory for 1 int pointer and an array of 3 ints.
+21:08 <sipa> okay
+21:08 <roconnor> We are on a system with 64-bit pointers with 64-bit alignment and 32-bit integers with 32-bit alignment.
+21:09 <sipa> okay
+21:09 <roconnor> We compute our needed scratch space as (sizeof(*int) + 3*sizeof(int)) and we get 8 + 3*4 = 20.
+21:09 <sipa> correct
+21:09 <sipa> but that will be rounded up by 2*16 for alignment
+21:10 <sipa> (if the assumed max alignment is 16)
+21:10 <gmaxwell> sipa: roconnor is squaking I think because there is a line adding the size requirements of hetrogenious types and it contains nothing about alignment in it.
+21:10 <roconnor> let me ammend my example then.
+21:11 <roconnor> we are doing computation that needs memory for 1 int pointer and two array of 3 ints.
+21:11 <roconnor> We compute our needed scratch space as (sizeof(*int) + 3*sizeof(int) + 3*sizeof(int)) and we get 8 + 3*4 + 3*4 = 32.
+21:11 <sipa> and it'll be incremented by 3*16
+21:11 <roconnor> which is a perfectly round value.
+21:11 <roconnor> oh it will?
+21:11 <roconnor> okay
+21:12 <sipa> https://github.com/bitcoin-core/secp256k1/blob/master/src/scratch_impl.h#L44
+21:12 <sipa> https://github.com/bitcoin-core/secp256k1/blob/master/src/scratch_impl.h#L51
+21:15 <roconnor> so at https://github.com/bitcoin-core/secp256k1/blob/1b8e50570c7227d958989d16fafa40313073a462/src/ecmult_impl.h#L991  the PIPPENGER_SCRATCH_OBJECTS value is 6 because there are 6 allocations below.
+21:15 <sipa> yup
+21:16 <roconnor> Got it.  Sorry for the trouble.
+21:16 <sipa> no worries! happy someone looks at this
+23:06 <gmaxwell> sipa: shift has weaker binding than addition.
+23:06 <gmaxwell> (this is just one of those things where it's not clear what the language designers were thinking, and you just need to remember it)
+23:07 <sipa> gah, now i look like a fool :)
+23:08 <gmaxwell> sorry I didn't review it faster.
+23:08 <gmaxwell> :)
+23:09 <gmaxwell> don't feel too silly, if someone that gave me nitty paren changes told me to fix a precidence I'd probably also disagree without thinking. :P
+23:11 <gmaxwell> I wonder if any of our tests would have caught that error?
+23:12 <sipa> yes. https://travis-ci.org/bitcoin-core/secp256k1/builds/513590794

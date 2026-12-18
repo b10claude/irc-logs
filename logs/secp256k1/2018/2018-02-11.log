@@ -1,0 +1,117 @@
+00:41 <gmaxwell> I'd like some help improving the handshake in BIP150.  The current one has a minor information leak that we can eliminate.
+00:43 <gmaxwell> Basically the BIP is designed to not leak who a peer is expecting.  The way it works is that when a client connects to someone it would like to authenticate itself, is it sends H(session_id||expected_pubkey).  The server side can now consult its list of public keys (Which is presumably short), and if it finds a match, can complete the auth.
+00:44 <gmaxwell> If it doesn't know of the public key the client is attempting, it doesn't learn anything else about the client's expectations.
+00:44 <gmaxwell> So for example, you can't MITM all traffic out of a client and make a list of the pubkeys it expects in order to track it around.
+00:44 <gmaxwell> The slight weakness is that if you know some of the expected public keys (e.g. due to people publishing them) then you can identify them when the client attempts to use them.
+00:46 <gmaxwell> We can harden against this by instead of the hash the client sends rG,E(rP||session_id) -- an ecdh encryption of the session ID. Now you can't reconize a client's attempt without knowing the private key.
+00:46 <gmaxwell> But I think if we drop the property that the server can have multiple public keys (per listening address) then we can achieve a much stronger privacy property.
+00:48 <gmaxwell> I think a protocol is possible where the client, expecting a particular server public key, sends a challenge to the server, the server processes the challenge with its private key and replies. If the server's key was the one the client expected, then the client knows he's talking to the server.  Otherwise he learns nothing of the key the server used.  And the server never learns if the client successfu
+00:48 <gmaxwell> lly authenticated him or not.
+00:49 <gmaxwell> This would be a nice privacy improvement, because it would make it harder for me to give different keys to different clients in order to tell which of them is connected to me.
+00:49 <gmaxwell> But I'm being blonde today and a candidate construction isn't coming to mind.
+00:51 <gmaxwell> the closest I have right now is that we can do a private set intersection on the server's public key, where the client learns if a key the server is claiming to have is the one he was expecting, but the server learns nothing, and the client learns nothing of the server's key if it wasn't the one he was expecting... but that protocol completes even if the server doesn't know the private key.
+00:52 <gmaxwell> and I want a version where the protocol only completes if the server knows the right private key.
+04:02 <gmaxwell> Got it, I'm pretty sure.
+04:04 <gmaxwell> The idea is that the client uses ECDH to send the server an encryption of a random number.  If the server uses the wrong key, he gets uniform nonsense.   Client and server hash the resulting random number with the expected public key and the session ID.
+04:05 <gmaxwell> Then the client constructs a polynominal which is zero only at the resulting hash.  The client then creates an elgamal encryption if the coefficients, and send them to the server.
+04:06 <gmaxwell> The server evaluates the encrypted polynomial at the hash location, and multiplies the result by a random number.
+04:07 <gmaxwell> It then sends this to the client, which then decrypts to find out if it got an encryption of zero.
+04:08 <gmaxwell> So in this process the server learns nothing about the identity the client is looking for. And the client learns that its talking to the server if and only if it's talking to the right server.
+04:08 <gmaxwell> The client can't save its traffic and try it against a list of server public keys, he can only try one server key per connection interactively.
+04:08 <gmaxwell> now I only need a pithy name for it.
+04:09 <gmaxwell> The server also doesn't learn if it succesfully authenticated... so it learns nothing that could help it track clients.
+04:12 <gmaxwell> now I can finally eat.
+05:16 <gmaxwell> This protocol generalizes to an arbritary (but visible) number of attempted and offered identities.  Though the part accepting the authetication can tell which one was accepted. Though perhaps I could make that semi-honest secure so they didn't.
+05:17 <gmaxwell> e.g. you attempt ECDH with everyone that you would accept. Then make your polynomial have zeros at for each of them... but then the evaluations could be returned in some sorted order instead of the original order.  I'm not sure, in my concrete construction I do random*EncPoly(x)+x so the decryptions are distinguisable.
+05:18 <gmaxwell> The server->client auth its totally reasonable to have only one candidate on each side, but client to server auth if it used the same protocol would want to have multiple candidates.
+06:19 <Taek> There are a couple of things that you can do with unlinkable outsourced mining, though it mostly relates to unfinished work (microchains, anonymous internet routing)
+06:20 <Taek> Mining a block is one of the most anonymous ways to get a payment
+06:20 <Taek> In a system where thousands or even millions of blockchains exist that all use the same PoW scheme, you could get anonymous money without having mining hardware yourself if you could outsource the mining to a person who had no idea what blockchain they were extending
+06:22 <Taek> I was also thinking this could be useful for anonymously paying for bandwidth where you don't necessarily have payment channels open with the people you are routing thorugh
+06:22 <Taek> Though I'm not sure if that's ultimately the best way to solve that problem
+06:23 <Taek> Within microchains, one of the things you can do is have everyone mine their own blocks
+06:23 <Taek> since blocks are very tiny, and also very infrequent, and the network has burst mining instead of continuous mining, you can outsource your PoW every time you want to make a transaction
+06:24 <Taek> This means you have access to fee revenue that no other miner has access to
+06:24 <Taek> (your own)
+06:24 <Taek> When I was working on braids, basically the thing I really could fix was making an even playing field for transaction fees
+06:25 <Taek> no matter how I mixed things up, I couldn't get to a point where better connected miners didn't also have higher revenue from transaction fees
+06:25 <Taek> but if everyone is mining their own blocks, this problem completely disappears. If there is no mempool, and the best you can do as a miner is make yourself available to outsourcing, then you can't gain an advantage in fees by being well connected
+06:26 <Taek> Hiding the block that you mined from the miner who mined it is not super important, but it's a nice feature to have and I think would boost overall privacy if you assume a microchains ecosystem
+16:07 <andytoshi> gmaxwell: i'm confused about the goal "the server never learns if the client authenticated or not", if the client fails to authenticate he's going to disconnect..
+16:08 <andytoshi> also, does a simple protocol where the client sends an ECDH-encrypted random value x and expects to recieve x^2 (encrypted w same ECDH secret) do what you want?
+20:01 <gmaxwell> andytoshi: no he isn't.
+20:02 <gmaxwell> You just leave the connection up and treat it like a ordinary random peer, perhaps flaged to be the first you replace.
+20:02 <gmaxwell> while sounding your klaxons.
+20:03 <andytoshi> ah ok
+20:08 <gmaxwell> as far as the alternative goes, that doesn't work:  say the far end uses pubkey Q instead of P that the client expects.  Requester sends the ECDH nonce, gets back the reply with respect to Q.  Client can then go down his list and see who he was talking to and find out that Q works. (or save the data and later when he learns of Q confirm it).
+20:13 <andytoshi> ah k, i missed that in your giant list of requirements :)
+20:21 <andytoshi> ok, so your proposal is: client sends x, the pair compute H(x || expect pk || session ID) .. then the makes a polynomial p(Z) = x - Z which is zero only at x and sends elgamal encryptions of P0, P1 of x, -1 ... the server replies with xP0 + P1 which will be an encryption of 0 iff the server and client are thinking of the same x
+20:21 <andytoshi> but if they're not, the server will reply with an apparently-random point which the client can't do anything with
+20:21 <andytoshi> is that right?
+20:22 <andytoshi> oh i'm using el-gamal commitments here rather than encryptions
+20:22 <andytoshi> lemme remind myself how encryption works, one sec
+20:23 <andytoshi> oh encryption maps the message space to points rather than numbers.. i think you were thinking of commitments too.
+20:23 <sipa> map point to group element, and add an ECDh derived shared group element to it
+20:24 <sipa> ^ that's elgamal encryption?
+20:24 <andytoshi> yep. according to wikipedia anyway
+20:24 <sipa> *map msg to group elememt
+20:26 <andytoshi> gmaxwell: yeah, this is really cool
+20:44 <sipa> why is it not sufficient that the responder replies with H(session || ecdh derived point) ?
+20:45 <sipa> he doesn't know if that's the expected value or not
+20:45 <andytoshi> because the client knows `ecdh derived point` for many peers
+20:45 <andytoshi> so he can infer from the response who he's actually connected to
+20:46 <sipa> ah, of course
+20:48 <gmaxwell> and/or save the value and figure it out later when he learns more keys.
+20:48 <sipa> yup, i see
+20:49 <gmaxwell> this was the limitation in BIP150 that I started off trying to fix, in fact. Only after I first came up with send H(session||point) did I realize I could also get the property that the responder couldn't tell if auth was successful or not.
+20:50 <sipa> well, one of them
+20:50 <sipa> bip150 also has the property that the responder knows whether he has the key the requester wants
+20:51 <sipa> oops, i need to read whole sentences before responding
+20:52 <sipa> a polynomial a*x + b has -b/a as root
+20:53 <sipa> if you encrypt the coefficients, it becomes (a+r1)*x + (b+r2), with r1 and r2 ecdh derived things, right?
+21:01 <gmaxwell> it's useful to think of the encryption as multidimensional number pedersen commitment.  xP, zP+xQ the fact that the originator knows the DL between P/Q and so they can decrypt isn't important.
+21:01 <gmaxwell> I think that makes it more clear how the encrypted evauluation works.  when you multiply the ecryption you multiply both parts, when you add you add both parts.
+21:02 <sipa> multiplying the coefficients certainly results in the evaluation being multiplyed by the same value when evaluated in the same point
+21:02 <sipa> but the same is not true for addition
+21:04 <sipa> i think i need to see it a bit more concretely
+21:06 <gmaxwell> I don't follow.
+21:07 <gmaxwell> The protocol doesn't multiply the coefficients except to evaluate the encrypted polynomial.
+21:07 <sipa> i guess i don't understand what 'encrypting the coefficients' means
+21:07 <sipa> or at least not how that results in an encryption of 0
+21:08 <sipa> when evaluated in a root
+21:08 <gmaxwell> so a*x + b, a is set randomly and b is set so that h (our shared ECDH derrived secret) is a root.
+21:08 <sipa> yup, so a*h + b = 0
+21:09 <gmaxwell> right
+21:09 <sipa> a x and b are all scalars here, mod the curve size, right?
+21:09 <gmaxwell> Yes.
+21:12 <sipa> can the requester not just send a*G and (b+r)*G, which the responder then evaluates in h and returns?
+21:13 <sipa> and if the result is not r*G, the authentication fails
+21:15 <gmaxwell> No. To make it zk when the server evaluates the encrypted polynomial he multiplies it with a random value.
+21:15 <sipa> who is tbe server?
+21:15 <sipa> right, this is not zk, because if i can predict what h you're going to evaluate in, i know the evaluation
+21:16 <gmaxwell> The client is the guy asking the server (listener) to authenticate himself.
+21:16 <gmaxwell> Otherwise the client could try different evaluation locations, and see what he gets.
+21:16 <gmaxwell> right
+21:16 <sipa> please stick to requester and reponder :)
+21:17 <gmaxwell> concretely the elg enc of a  is  {xG, aG+xP} with P=yG some random x and y known to the client.
+21:18 <sipa> i have no idea who 'server' and 'client' refer to
+21:19 <sipa> client = requester, server = responder?
+21:19 <gmaxwell> yes     
+21:19 <gmaxwell> sorry, andrew was using client and server above.
+21:21 <sipa> so how do you evaluate a polynomial whose coefficients are pairs of points?
+21:27 <andytoshi> why is zk needed?
+21:28 <gmaxwell> sipa: h*e(a) + e(b) = e(ha + b) =  {hxG,h(aG+xP)} + {x'G, bG+x'P}
+21:28 <andytoshi> requester sends an ECDH-encrypted challenge, responder responds with an elgamal encryption which is either something specific or uniformly random
+21:28 <gmaxwell> andytoshi: so the requester (client) and try a bunch of candidate server pubkeys online or offline.
+21:29 <gmaxwell> It's not uniformly random unless the responder multiplies it by a random number.
+21:29 <andytoshi> ah ok i see
+21:29 <andytoshi> and that's also why you have to use encryption rather than commitments
+21:31 <sipa> gmaxwell: what is x' ?
+21:31 <gmaxwell> sipa: just a different random secret for the encryption sent for the second value.
+21:32 <gmaxwell> wouldn't want to encrypt a and b with the same value. (Though I suppose you probably could get away with it in this protocol)
+21:40 <gmaxwell> its nice that the protocol only needs one round trip. Should make creating an interface for it easy.
+21:50 <gmaxwell> interface would be something like:
+21:50 <gmaxwell> start_handshake(*state_handle, *messagebuf, mbuff_size, m_keys_he_can_try, *pubkeys_accepted_list, n_keys_accepted, *rngdata);
+21:50 <gmaxwell> respond_handshake(*replym, replym_size, *chalmessage, chal_size, *privkey_list, *n_privkeys, *rngdata);
+21:50 <gmaxwell> vrfy_response(*state_handle, *replym, replym_size);
+21:52 <gmaxwell> plus some helper functions to tell you how big your message buffers need to be.

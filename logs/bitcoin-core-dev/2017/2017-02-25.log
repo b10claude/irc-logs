@@ -1,0 +1,349 @@
+00:02:22 <cfields> sipa: want me to PR that? Or you have something else in mind?
+00:02:59 <BlueMatt> sipa: ok, here's a theory......"10:39:08 Prune:" is the prune called by AcceptBlock's FlushStateToDisk call (seems obvious given the Pre-allocating blk just above)....now, that flush call hit fDoFullFlush triggering a pcoinsTip->Flush(). OK, so now in CCoinsViewDB::BatchWrite we iterate over the entries in mapCoins, allocating memory for each one in the leveldb batch, erasing *AS WE GO*...at some point it ran out of memory, throwing 
+00:02:59 <BlueMatt> bad_alloc and leaving pcoinsTip in an inconsistent state, but std::bad_alloc is not an std::runtime_error so the catch at the end of FlushStateToDisk didnt catch it. OK, phew, so now we go to connect the next block and fail to connect its inputs (without allocating new disk space). I /think/ that explains your debug.log without hand waving about hardware errors
+00:04:36 <sipa> BlueMatt: sounds like a plausible theory
+00:04:40 <sipa> cfields: PR what?
+00:04:49 <cfields> BlueMatt: that was my reading of it as well
+00:05:11 <cfields> sipa: https://github.com/theuni/bitcoin/commit/28afe574567ba838d46959047282460dbab39b91
+00:05:24 <sipa> if that's the problem (and that seems to become more plausible as dbcache gets set higher, as you get the duplication only at flush time)
+00:05:43 <sipa> we should probably make the batch construction not erase things for ccoinscache
+00:06:12 <BlueMatt> sipa: yes, an easy way to make this particular, very specific issue, less likely is to not erase as we go
+00:06:19 <BlueMatt> ofc that means more memory usage, but...better than blowing up
+00:08:15 <sipa> BlueMatt: alternatively, we could fail to flush, and still delete everything
+00:08:18 <sipa> from the cache
+00:08:36 <BlueMatt> sipa: hmm?
+00:08:57 <sipa> ... and then reset pcoinsTip->hashBlock and chainActive to the last succesfully flushed block (which may be 1000s ago)
+00:09:21 <BlueMatt> sipa: in that case we must AbortNode, I think?
+00:09:28 <sipa> oh, absolutely
+00:10:18 <sipa> but i'm worried we may not be able to to instantly abort (due to locks being held all over the place while the OOM occurs)
+00:11:10 <BlueMatt> yea, I mean ideally we'd broaden the catch in FlushStateToDisk and use the AbortNode there
+00:11:23 <BlueMatt> just this time dont let the coins map get into an inconsistent state
+00:12:20 <sipa> cfields: looks good
+00:13:17 <BlueMatt> cfields: oh, somehow I missed that that /is/ only for bad_alloc
+00:13:32 <BlueMatt> yea, lets totally do that!
+00:13:33 <cfields> <BlueMatt> wait, does this apply to more than bad_alloc?
+00:13:33 <cfields> <cfields> no
+00:13:35 <cfields> :)     
+00:13:44 <BlueMatt> oh, reading comprehension fail
+00:18:08 <cfields> sipa: want to switch prevector to new[] and ditch realloc()? Or call get_new_handler()() if they return null?
+00:18:23 <cfields> (or just leave it alone and let something write to 0 :p)
+00:18:41 <sipa> cfields: just switch it to new[]
+00:18:57 <cfields> ok     
+00:18:59 <BlueMatt> it would suck to drop realloc?
+00:19:20 <BlueMatt> just assert(new_ptr)
+00:19:39 <sipa> how often does realloc actually help?
+00:20:02 <BlueMatt> no idea, but the difference between get_new_handler()() and assert(new_ptr) is minimal
+00:20:51 <sipa> well i don't like making prevector assume that OOMs are fatal
+00:20:59 <sipa> that's something application level
+00:21:29 <BlueMatt> sipa: yea, and in our application they always are :p
+00:22:46 <sipa> still, it's nicer to have that knowledge in only one place
+00:26:14 <BlueMatt> sipa: internet says realloc is useful, though in our usage of prevector its likely not super noticeable
+00:26:22 <BlueMatt> so I'm fine with whatever
+00:30:42 <sipa> BlueMatt: oh, i just realized... calling get_new_handler()() in prevector doesn't imply it's going to fail
+00:31:58 <BlueMatt> huh? you mean doesnt imply its going to std::terminate instead of throwing or so?
+00:31:58 <sipa> yes     
+00:32:05 <sipa> so, i don't care.
+00:32:05 <BlueMatt> ok, if you prefer that, do that
+00:41:07 <bitcoin-git> [bitcoin] jtimon opened pull request #9855: RPC: Use integer satoshis instead BTC with decimals (master...0.15-rpc-satoshis) https://github.com/bitcoin/bitcoin/pull/9855
+03:35:24 <sipa> cfields, BlueMatt: crap, it seems i reported this exact same bug a year ago already...
+04:06:44 <cfields> sipa: heh. Well, at least we can get it in for 0.14
+04:06:59 <cfields> sipa: does that mean it takes 1+ years to sync your rpi? :)
+04:18:34 <sipa> cfields: it's a new one
+04:18:48 <sipa> it took 2 days to sync to the point where it was
+05:06:28 <cfields> sipa: i have no clue how representative the CCheckQueueSpeedPrevectorJob bench is, but there's a noticible difference when switching to new[] and dropping realloc
+05:07:37 <cfields> sipa: for the sake of being conservative this late in the release cycle, i think get_new_handler()() is likely to have much less impact
+05:29:19 <sipa> cfields: ack
+05:30:30 <bitcoin-git> [bitcoin] theuni opened pull request #9856: Terminate immediately when allocation fails (master...bad_alloc_terminate2) https://github.com/bitcoin/bitcoin/pull/9856
+05:32:36 <cfields> damn fanquake, you're fast!
+05:59:35 <cfields> sipa: well i guess that discussion has been rendered moot. assert for 0.14, and do an efficient specialized unsigned char* prevector for master?
+05:59:49 <sipa> cfields: ok
+07:46:07 <wump> bah, #9856 is really ugly :/
+07:46:09 <gribble> https://github.com/bitcoin/bitcoin/issues/9856 | Terminate immediately when allocation fails by theuni · Pull Request #9856 · bitcoin/bitcoin · GitHub
+07:52:00 <wumpus> I understand wanting to terminate immediately on a memory error in some cases, but can't you just catch the exception at some point instead of registereing a global handler?
+07:52:43 <sipa> wumpus: the problem is exactly that it is being caught... and then we continue in an inconsistent state
+07:52:59 <wumpus> well then crash the program at the catch site!
+07:53:12 <sipa> that's what this does
+07:53:34 <sipa> tell the program to crash whenever new fails
+07:53:39 <wumpus> no, this uses some poorly documented feature of c++ to change a global callback for every failed allocation
+07:53:48 <wumpus> instead of just in the consensus code or wherever it is actually dangerous
+07:55:06 <wumpus> some allocation errors, either in bitcoin itself or in libraries may actually be recoverable, and they would now cause a crash
+07:56:13 <sipa> oh, sure, longer term i think we can find something more specific
+07:56:39 <sipa> but as long as we have "catch std::exception& e" everywhere, which catches everything, that's pretty hard
+07:56:54 <wumpus> I think this is a bad direction to go in with the code base
+07:56:59 <wumpus> shoudln't we be addressing that then?
+07:57:14 <sipa> in 0.14?
+07:57:40 <wumpus> for 0.14 this is ok, but this is a PR to master
+07:58:17 <sipa> hmm, you think this should go in just 0.14?
+07:58:42 <wumpus> the way the PR is now? yes, I think so. This just too aspecific an hack
+07:58:47 <sipa> i think terminating when OOM is a very reasonable thing, and certainly more reasonable than trying to continuing
+07:59:01 <wumpus> I think terminating on OOM in select cases is a reasonable thing
+08:00:07 <sipa> there may be more user-friendly things to do in some cases, but it's very hard... allocation failures can occur pretty much everywhere, and it seems really hard to avoid inconsistent states
+08:00:36 <wumpus> sure, it's difficult
+08:00:45 <wumpus> but this just feels like giving up on any kind of sane error handling
+08:01:20 <sipa> i don't think so... OOM is different from disk errors, for example
+08:01:29 <sipa> you can cleanly recover from that, usually
+08:01:33 <wumpus> I really dislike global handlers like this, and I don't think much software uses this
+08:01:52 <wumpus> it just changes the expectation of the c++ standard that allocations return an exception
+08:02:17 <wumpus> which is adding surprising behavior at a low level
+08:04:27 <sipa> i'm surprised to read that
+08:04:46 <gmaxwell> on many systems allocation failures are just silently ignored and the program just crashes when it tries to use the memory.
+08:04:59 <sipa> i think that most software just doesn't try to catch bad_alloc
+08:05:13 <sipa> and it just crashes
+08:05:18 <gmaxwell> In virtually none of the software could an allocation even possibly be handled, esp as almost everything we do involves allocation.
+08:05:44 <wumpus> ok ,never mind
+08:06:00 <wumpus> seems you all agree, just do this
+08:06:35 <gmaxwell> but I agree that just fixing the badalloc is not a full solution. What about other exceptions? If bad alloc can cause spurrious block invalidations how long until the next thing.
+08:07:17 <sipa> well, i think we should get rid of the catch std::exception and catch ... everywhere
+08:07:20 <wumpus> yes if the code is not exception-safe, that should be addressed
+08:07:28 <sipa> and only catch expected exceptions
+08:07:32 <gmaxwell> So I am of the opinion that bad alloc should just crash but also that the software needs to deal better with unexpected exceptions in block validation... as I mentioned before this is the third case of exceptions causing bogus block rejection that we've had.
+08:07:56 <sipa> but by doing that, we'd still just crash in case of an OOM
+08:08:06 <sipa> at least with this PR, we write to debug.log what happened
+08:08:26 <wumpus> but unlike AbortNode() no attempt is made to show a dialog to the user
+08:08:47 <gmaxwell> can't show a dialog without allocating.
+08:09:06 <sipa> well in many cases, that would be possible
+08:09:06 <wumpus> well the point is: maybe it needs less allocation than the original allocation request
+08:09:10 <wumpus> not all allocations are equal
+08:09:13 <sipa> indeed
+08:09:22 <sipa> typically those that trip an OOM are large ones
+08:09:32 <wumpus> someone might be trying to allocate a 4GB buffer, which fails, then after that the program could continue keeping in mind that it can't have that buffer
+08:09:37 <gmaxwell> That is a fair point. Also if it did something like shut down the mempool it might free enough to display a message.
+08:10:14 <gmaxwell> I wonder what the distribution of vm_overcommit settings is, it used to be ubiquitious, the fact that sipa even saw this suggests that it isn't anymore.
+08:11:04 <sipa> for this specific issue, it may be possible to catch the bad_alloc inside the leveldb wrapper, and if so, mark the db object as read-only
+08:11:11 <gmaxwell> apparently some hurestic is now the default.
+08:11:16 <wumpus> in many cases showing a simple modal dialog woudl still work, especially on windows where it's sort of a direct sytem operation. It should at least we attempted
+08:11:24 <sipa> that's fair
+08:11:39 <sipa> but i think it requires too many changes for 0.14
+08:11:42 <gmaxwell> I have no issue with that, so long as if it fails the system still shuts down.
+08:11:42 <wumpus> and we have a general 'A fatal issuee has occured check debug.log' already in AbortNode
+08:12:16 <sipa> i really want to think harder about possible inconsistent states
+08:12:27 <wumpus> well an allocation failure in qt will just propagate the std::alloc_error 
+08:12:31 <wumpus> qt is exception safe
+08:12:41 <gmaxwell> sipa: I'm kinda surprised that cfield's patch works.  IIRC from gdbing boost asio it used to try to allocate 4TB of memory and the fail. I'm surprised nothing else in boost does.
+08:12:57 <wumpus> so just catch that and abort() if there is one
+08:13:03 <sipa> gmaxwell: it's c++11
+08:13:07 <sipa> boost does not assume c++11
+08:13:29 <sipa> for example, do we want to prevent writing to mempool.dat after some unhandled system error, to prevent corrupting it?
+08:14:02 <wumpus> yes     
+08:14:16 <sipa> if catching of the exception occurs higher up, there is less risk of those things
+08:14:26 <sipa> but what about writes that happen in unrelated background threads
+08:14:34 <sipa> the wallet gets flushed in a background thread
+08:14:44 <wumpus> set a flag and don't flush anything anymore
+08:14:56 <wumpus> I mean all the databases are atomic right?
+08:15:09 <wumpus> you can call writes, and as long as you don't flush, they'll be ignored on shutdown
+08:15:28 <sipa> but a flag where? an exception can only propagate up to its threads' main function
+08:15:36 <wumpus> a global flag
+08:15:41 <wumpus> checked before each database flag
+08:15:43 <wumpus> flush*
+08:16:15 <sipa> if an OOM occurs inside the background runner thread, it will - if uncaught - just kill the background runner
+08:16:18 <wumpus> a kind of alarm state, which makes sure nothing is permanently committed 
+08:16:36 <wumpus> catch the exception and call a handler to set that flag?
+08:16:47 <sipa> that's really ugly...
+08:17:34 <wumpus> why is that ugly? you should catch exceptions such as std::alloc anyway to warn the user, log something , and initiaite shutdown
+08:17:38 <sipa> doesn't leveldb have some background writer thread?
+08:17:58 <wumpus> why is leveldb's background thread a problem here?
+08:18:06 <wumpus> we're concerned with corruptions of our own state, right?
+08:18:22 <wumpus> leveldb won't be writing anything that we haven't committed
+08:18:48 <wumpus> so as soon as there is the  suspicion of inconsistent state, don't write anything to leveldb anymore
+08:20:29 <sipa> i'm worried about an OOM caused by a thread we don't control
+08:20:44 <wumpus> then the inconsistent state won't be committed to disk, and leveldb should be fine. Same for the wallet
+08:20:45 <sipa> but i assume that would just cause a crash, as we can't catch a bad_alloc there anyway
+08:21:26 <wumpus> well yes the writer thread could die in the middle of writing, sure, but there's no way to avoid that. The database needs t obe able to handle that, also for other crash robustness
+08:22:19 <wumpus> what it won't do, however, is write inconsistent state if we haven't told it to
+08:22:29 <sipa> yes, indeed
+08:23:34 <sipa> i think you're right - with some changes it may be possible to do this safely
+08:23:53 <sipa> if we make sure there is no code that may unintentionally catch a bad_alloc
+08:24:02 <wumpus> right
+08:24:12 <sipa> and that all the catches that do, also call AbortNode, which sets this flag
+08:24:24 <wumpus> I think there should be a rule: if you catch a general std::exception, you can't continue there, and need to stop the program
+08:24:47 <wumpus> as you have no idea what kind of error you have and whether it's recoverable
+08:24:51 <sipa> right
+08:24:58 <wumpus> (so that's for top-level handlers only)
+08:25:52 <sipa> we have 53 places where std::exception is caught
+08:26:06 <sipa> and 22 where ... is caught (even worse, as you can't even inspect the object)
+08:26:13 <wumpus> the ptential worry is in the networking code... some parsing problems throw exceptions, we need to be really sure to catch them and continue otherwise there's a DoS
+08:26:56 <wumpus> e.g. serialization throws std::runtime_error instead of something specific
+08:27:29 <sipa> serialization throws std::ios_base
+08:27:36 <sipa> serialization throws std::ios_base::failure
+08:27:59 <wumpus> okay That's always an i/o error. Better than I thought
+08:28:12 <sipa> there are some other things that can throw that
+08:28:31 <wumpus> catching that and just reporting it and continuing in the network code would be ok
+08:28:52 <sipa> network code or net_handling?
+08:29:18 <sipa> net handling should catch serialization failures, and disconnect the offending peer
+08:29:29 <wumpus> well the packet processing. It should make sure that one node is disconnected and not thewhole program comes tumbling down
+08:29:35 <wumpus> yes     
+08:29:43 <sipa> right
+08:29:53 <sipa> in fact, it's that except catch this is the culprit here
+08:30:02 <sipa> *that exact
+08:30:24 <wumpus> right, it should be more specific
+08:30:42 <wumpus> catching ios::base and potentially a few others instead of std::exception would go a long way
+08:30:48 <sipa> agree
+08:33:22 <wumpus> and some exceptions like std::bad_alloc should initiate a quick shutdown. It could still be a DoS, but the program is probably in such a bad state when it happens that continuing with the other nodes is hopeless.
+08:33:53 <wumpus> (though theoretically it could stil be a botched alloc due to the remote peer specifying a very large buffer which would never occur in reality)
+08:36:44 <wumpus> so I guess uploading executables for rc2 is no longer necessary and we should merge #9856 and do rc3?
+08:36:45 <gribble> https://github.com/bitcoin/bitcoin/issues/9856 | Terminate immediately when allocation fails by theuni · Pull Request #9856 · bitcoin/bitcoin · GitHub
+08:42:58 <wumpus> speaking about memory usage: another report of running out of memory with 0.14. #9857
+08:42:59 <gribble> https://github.com/bitcoin/bitcoin/issues/9857 | Sync problem crashes Bitcoin: EXCEPTION: St9bad_alloc · Issue #9857 · bitcoin/bitcoin · GitHub
+08:43:09 <wumpus> maybe 0.14 increased steady-state memory usage?
+08:49:22 <sipa> maybe
+08:49:37 <sipa> the reuse of mempool memory by coincache may contribute to it
+08:49:59 <sipa> though that doesn't affect worst-case memory usage, it may increase the average
+08:50:55 <sipa> for RPi we should recommend lowering the default settings, i'm afraid
+08:56:43 <wumpus> bah, what really helps when creating a gdb parachute is propagating the exit code, if not it will just always return success https://github.com/bitcoin/bitcoin/pull/9851/commits/6d7a789fb510d540906955c377143b92acb1fbb6 . Forgot this and might have been spinning for nothing for a while :p
+09:07:02 <wumpus> uhm. Caught that issue in the act now. Unfortunately, the traceback is useless. Gdb near-crashes while generating it!
+09:07:27 <wumpus> "Error while running hook_stop: Cannot access memory at address 0x24"
+09:08:01 <wumpus> okay, so much for gdb...
+09:11:07 <wumpus> that leaves trying to make it cough up a core dump, and uploading that somewhere...
+09:12:22 <jeremyrubin> wumpus: cuckoocache in theory may have increase memory usage a bit
+09:13:06 <jeremyrubin> (if you're curious for all steadystate memory usage increases)
+09:13:29 <wumpus> by how much?
+09:13:35 <jeremyrubin> unclear
+09:14:00 <jeremyrubin> it always uses 100% of whatever's it's allocated
+09:14:25 <jeremyrubin> whereas the previous one only uses space when it has entries (in theory)
+09:14:42 <sipa> the default max is 32 MB instead of 40 MB though
+09:14:47 <sipa> so at peak, it's smaller
+09:14:48 <jeremyrubin> so at startup, would be using 32 MB whereas the prior was 0
+09:15:53 <jeremyrubin> it's just unclear how long you have to be on the network to experience a full cache w/ old code 
+09:16:32 <jeremyrubin> anyways I'm pretty sure this isn't the cause :)
+09:17:23 <sipa> 1GB of memory is not much
+09:18:10 <wumpus> indeed, runninga node with 1GB of memory has always required tweaking
+09:18:26 <sipa> it's more surprising to me that 0.13.2 worked, though
+09:18:33 <sipa> he's even reducing dbcache
+09:19:04 <wumpus> I do see increased reporting of out-of-memory errors with 0.14
+09:19:41 <jeremyrubin> yeah, totally could be the sigcache, could definitely put someone over-edge 
+09:19:49 <jeremyrubin> especially if they set the value higher
+09:19:57 <jeremyrubin> e.g., 128 mb
+09:20:14 <jeremyrubin> prior version you could set it to a GB and run happily for a while
+09:20:28 <wumpus> they don't touch that setting, just dbcache
+09:20:43 <wumpus> possibly they should. We should update the recommedations for low-memory nodes.
+09:21:28 <jeremyrubin> I don't think practically they'd need to adjust it down, just be less agressive adjusting it up -- not much benefit in making it too large
+09:22:32 <jeremyrubin> Can we (by any chance) fast track sipa's hack to get cuckoocache back to be non pow 2?
+09:23:14 <jeremyrubin> it sucks if they're picking between 8 16 32 MB sizes, some more resolution there would be good
+09:23:40 <wumpus> which # is that?
+09:24:09 <jeremyrubin> #9533
+09:24:11 <gribble> https://github.com/bitcoin/bitcoin/issues/9533 | Allow non-power-of-2 signature cache sizes by sipa · Pull Request #9533 · bitcoin/bitcoin · GitHub
+09:26:05 <wumpus> jeremyrubin: would help to have more than a concept ACK there from you
+09:26:43 <jeremyrubin> k I'll do some more thorough review
+09:26:47 <wumpus> thanks
+09:28:59 <wumpus> also like gmaxwell I wonder what the performance difference would be, 8 multiplication would be slower than 8 logical AND
+09:31:37 <jeremyrubin> I'm not currently set up to run great performance tests currently (will take some work to reset up my benching environment)
+09:31:57 <jeremyrubin> But honestly performance was fine even when it was %
+09:32:11 <wumpus> 'fine' hehe
+09:32:17 <jeremyrubin> *shrug*
+09:32:20 <sipa> jeremyrubin: i'm sure that for the sigcache it doesn't matter
+09:32:33 <sipa> but maybe it does for other things in the future
+09:32:36 <wumpus> well it's obviously a compromise between memory usage and performance
+09:32:47 <jeremyrubin> I mostly changed it to hash_mask to make sipa happy :p 
+09:33:02 <wumpus> neither '&' or '* >>' is 'better', but we need to be careful what to choose
+09:33:15 <sipa> well you violated the core tenet of never using integer division by a variable!
+09:33:23 <sipa> it invokes the wrath of maxwell
+09:33:31 <jeremyrubin> It was checked to not be 0 ;) 
+09:33:58 <jeremyrubin> anyways...
+09:34:04 <wumpus> division? where?
+09:34:18 <jeremyrubin> (old version of cuckoocache used % in the hash computation)
+09:34:33 <wumpus> I saw only multiplies, if there's a division, I'm going to NACK this one
+09:34:33 <wumpus> ooh :p
+09:35:08 <sipa> and that PR brings back the flexibility of variable sizes, but with a * and a >> instead of a %
+09:35:22 <jeremyrubin> I recall benchmarking and not being able to see a difference between %, &, >>
+09:35:39 <wumpus> yes using % would be more straightforward code readability wise but division is even worse than multiplication
+09:35:44 <jeremyrubin> yeah
+09:35:54 <jeremyrubin> so I think it's fairly safe to take this one.
+09:36:00 <wumpus> yes     
+09:36:07 <jeremyrubin> My one suggestion sipa is to convert size to a uint64_t
+09:36:11 <jeremyrubin> like the member
+09:36:20 <jeremyrubin> so you can get rid of all the casts in the hash part
+09:36:34 <wumpus> would this result in more efficient code on 32-bit though?
+09:36:41 <wumpus> as it guarantees that the top bits are zero
+09:36:50 <jeremyrubin> I'm not sure
+09:37:01 <jeremyrubin> but they have to be cast to uint64_t in hashing part now
+09:37:17 <jeremyrubin> so my thought is not having to do that cast every hash is slightly more efficient code
+09:37:34 <wumpus> casts don't generally generate code
+09:37:48 <jeremyrubin> uint32_t to uint64_t even?
+09:37:59 <jeremyrubin> there are instructions that auto-0 it to the alu?
+09:38:02 <jeremyrubin> that's fine then
+09:38:14 <wumpus> no. on 32-bit, it just means 'assume top bits are 0'. On 64 bit evrything is stored in 64-bit registers and the top bits are always 0
+09:38:37 <jeremyrubin> cool, then that's fine as is 
+09:38:43 <wumpus> at least on x86_64 you can't load something into the lower 32 bits without zeroing the upper bits
+09:39:11 <jeremyrubin> I'd consider it an Ack from me then.
+09:39:59 <jeremyrubin> The tests are pretty agressive on cuckoocache, so if the hashing idea were broken in some way it would either catch it or it would be broken in a very minor way.
+09:40:00 <wumpus> of course the considereations depend on the specific architecture, but in general casts are very cheap or generate no extra code at all especially between big types. Arithmetic with 8-bit and 16-bit values can result in extra 'ANDs' in some architectures you're right
+09:40:18 <wumpus> but then it's not so much the cast that generates the code
+09:40:53 <wumpus> yes, having good tests is great!
+09:41:40 <wumpus> the state of testing in bitcoin core improved a lot last year
+09:42:06 <jeremyrubin> *cough* merge my checkqueue tests *cough* :P 
+09:42:21 <wumpus> which reminds me I should merge #9847
+09:42:23 <gribble> https://github.com/bitcoin/bitcoin/issues/9847 | Extra test vector for BIP32 by sipa · Pull Request #9847 · bitcoin/bitcoin · GitHub
+09:42:26 <wumpus> jeremyrubin: oh, aren't they yet?
+09:42:54 <jeremyrubin> #9497
+09:42:56 <gribble> https://github.com/bitcoin/bitcoin/issues/9497 | CCheckQueue Unit Tests by JeremyRubin · Pull Request #9497 · bitcoin/bitcoin · GitHub
+09:42:58 <wumpus> usually test-only pulls are merged very quickly
+09:43:25 <wumpus> then again I cannot really keep up anymore with the volume of pulls
+09:43:52 <jeremyrubin> It's actually fine that they weren't, I found a mixed up loop condition (such that one test wasn't doing much) when I was sitting with kalle
+09:43:55 <wumpus> which is good and bad
+09:43:59 <bitcoin-git> [bitcoin] laanwj pushed 2 new commits to master: https://github.com/bitcoin/bitcoin/compare/f19afdbfb4cb...6206252e5073
+09:44:00 <bitcoin-git> bitcoin/master 30aedcb Pieter Wuille: BIP32 extra test vector
+09:44:00 <bitcoin-git> bitcoin/master 6206252 Wladimir J. van der Laan: Merge #9847: Extra test vector for BIP32...
+09:44:01 <sipa> but division is even worse than multiplication -> nehalem can issue a 64-bit mul every 2 cycles; a division every 19-69 cycles
+09:44:14 <jeremyrubin> But that's all fixed now
+09:44:19 <bitcoin-git> [bitcoin] laanwj closed pull request #9847: Extra test vector for BIP32 (master...bip32up) https://github.com/bitcoin/bitcoin/pull/9847
+09:44:33 <wumpus> sipa: yeah, that would classify as 'bad' in my eyes :)
+09:44:37 <sipa> wumpus: the mul or the div?
+09:44:40 <wumpus> the div
+09:44:46 <jeremyrubin> nehalem?
+09:44:51 <sipa> yes, absolutely
+09:45:08 <sipa> but 'even worse' sounds like multiplication is already pretty bad... every 2 cycles is pretty good i'd say :)
+09:45:23 <wumpus> divs have historically been really bad, some CPUs don't even have a specific instruction for it, but even those that have it's generally terrible
+09:45:42 <wumpus> because of the underlying computational structure of course, not because those CPUs are badly implemented or so :)
+09:45:49 <jeremyrubin> ah, nehalem:  an intel arch name I'd thoroughly forgotten :) 
+09:46:32 <wumpus> 2 cycles is pretty good, espeically if it's *every* 2 cycles
+09:46:47 <jeremyrubin> and that hash routine should pipeline well
+09:46:54 <sipa> the latency is higher than 2 cycles
+09:46:55 <wumpus> usually mul is quite quick but the number of multiplication units is limited, so issuing a lot will bottleneck on that
+09:47:01 <wumpus> but not on nehalem, apparently :)
+09:47:05 <sipa> but the throughput is once every 2 cycles
+09:47:19 <sipa> same on skylaky, btw
+09:47:22 <wumpus> what would be the throughput for logical and?
+09:47:53 <sipa> 0.5 or 1, depending on the type of inputs
+09:47:54 <wumpus> can't be much faster than per 2 cycles
+09:47:55 <wumpus> oh!     
+09:48:05 <sipa> 0.25 for and with a constant, even
+09:48:21 <sipa> http://www.agner.org/optimize/instruction_tables.pdf
+09:48:22 <wumpus> modern CPU architectures are so fast we can almost ignore computation overhead. Too bad memory didn't keep up :)
+09:48:42 <jeremyrubin> Also if you want to really make that hashing faster, could switch to balke2b or something 
+09:49:34 <wumpus> sipa: thanks , that seems like a very useful document
+09:50:09 <jeremyrubin> wumpus: +1 thanks!
+09:50:58 <sipa> LOCK ADD... 18 cycles!
+09:53:25 <wumpus> ieeeh
+09:57:38 <jeremyrubin> so I'm trying to write some test software
+09:57:47 <jeremyrubin> and I want to force segwit active
+09:58:05 <jeremyrubin> seems that isn't trivial to do?
+09:58:10 <sipa> regtest?
+09:59:19 <jeremyrubin> it seems to still require some blocks to vote for it before it can be made active?
+09:59:36 <sipa> yes     
+09:59:55 <sipa> 3*144 blocks
+10:00:47 <jeremyrubin> hmm... would be kinda nice to not have to do that, similar to how I can set BIPxxxHeight = 0.
+10:14:13 <jeremyrubin> would it be safe to change VersionBitsState to read VersionBitsDeploymentInfo for an override state parameter?
+10:19:02 <jeremyrubin> no I guess I'd neet to change GetStateFor
+12:42:13 <btcdrak> jeremyrubin you could just turn down the number of blocks required on regtest from 144 to something lower like 10.
+15:45:25 <cfields> woohoo, 0.13 ec2 sync finally finished :)
+15:58:45 <cfields> for those interested... ec2 xlarge 4core, 16gb ram. All default settings:
+15:59:02 <cfields> v0.13.2: 01:12:39:43
+15:59:02 <cfields> v0.14.0: 00:06:24:17
+16:01:09 <paveljanik> nice!
+16:03:53 <cfields> Setting a reasonable dbcache cuts the 0.14 time in half. Unsure what it does for 0.13. Similar, I assume
+16:05:02 <cfields> Actually no... 0.13 is doing lots more validation. So it'd still be much more than half.
+16:48:24 <wumpus> FYI rc2 executables are online: https://bitcoin.org/bin/bitcoin-core-0.14.0/test.rc2/
+17:06:47 <Lauda> sync is faster with 0.14.0?
+19:57:47 <bitcoin-git> [bitcoin] jameshilliard opened pull request #9858: remove TestBlockValidity from CreateNewBlock critical path (master...remove-tbv) https://github.com/bitcoin/bitcoin/pull/9858
+21:48:48 <cfields> luke-jr: jinx :)
+21:48:54 <luke-jr> ?     
+21:49:08 <cfields> luke-jr: 9858
+21:54:20 <luke-jr> i c ☺
+22:24:45 <luke-jr> would be nice if everything that went into stable branches were daggy fixes.
+22:25:35 <sipa> daggy?
+22:27:33 <luke-jr> sipa: http://wiki.secondlife.com/wiki/Creating_a_version_control_repository#The_.22Daggy.22_Fix
+22:31:17 <luke-jr> basically means bugfix commits are parented to the bug-introducing commit, allowing a merge into each branch of the same fix commit
+22:37:16 <gmaxwell> are really that many of our fixes ones where there is a obvious bug inducing commit which is recent enough for that to be useful?
+22:41:34 <luke-jr> gmaxwell: maybe not. as a middle-ground, I typically just try to rebase to the most recent branching point that is a clean merge to master
+22:42:01 <luke-jr> eg, everything I do now would be based on 9828f9a at the latest (if possible)
+22:42:24 <luke-jr> (which I have simple-tagged as "branch-0.14" in my repo)

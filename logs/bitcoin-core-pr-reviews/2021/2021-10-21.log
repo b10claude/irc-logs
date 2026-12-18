@@ -1,0 +1,81 @@
+14:01 <pinheadmz> sipa interesting comment, I've been running bitcoind on a RPi with USB-SSD for years. I even build and sell pre-synced nodes as an art project. I've only rarely ever had issues and almost none in the last year or two
+14:02 <pinheadmz> This is my go-to: https://www.amazon.com/gp/product/B0874XN4D8
+14:08 <sipa> pinheadmz: i'm sure my statement isn't absolute, and if you find the right hardware it can work
+14:08 <sipa> but for a number of years, a large majority of all corrupted blockchain reports i saw were all ones with datadirs on usb drives
+14:08 <pinheadmz> heh, dang
+14:08 <pinheadmz> I used to get better performance with ext2 but the newer RPis work just as fast with ext4
+14:09 <pinheadmz> the ext2 would get corrupted in a nasty way, that was like 2016/2017 though
+14:32 <DavidBakin> (agree: USB is fairly reliable now - but for many years was unreliable as heck for storage.  I think things got better with 1) experience on the part of chip makers and driver writers that shows up in USB 3/3.1/etc and MAINLY 2) higher power available to the drive on the newer USB standards - I bet drives starved of power during heavy load was the principal cause, with bad chipsets/drivers second.)
+14:34 <DavidBakin> (also agree that the Samsung Tn series external USB are absolutely great - reliable as anything and can be powered from the usual connector (doesn't need hub).  Though TBH, my RaspiBlitz setup only worked reliably with the T5 - the newer T7 draws a bit more power ...)
+14:52 <sipa> actual USB SSDs is probably a lot better than spinning disks in enclosures, or cheap usb sticks
+14:52 <sipa> *are
+14:53 <DavidBakin> oh ... well ... the sticks ... didn't even occur to me we were talking about _those_ since we were talking about high duty cycle and reliability ...
+14:54 <DavidBakin> but it true for portable devices SSD is far far ahead of HDD in reliability ... also true IMO for non-portable machines but the reliability of HDDs is so high there, given proper enclosures and cooling, that in practice I don't think there's that much of a difference
+14:56 <sipa> i wasn't solely talking about usb sticks; mostly about spinning disks actually
+14:56 <sipa> i think my information may date from a time when SSD USB drives weren't very common
+14:58 <DavidBakin> now ... on a related topic ... I would have thought there were reliability problems due to leveldb - at least, if you read various articles on the web (remembering they might be written with various biases and also that they might be out of date due to subsequent progress) - the main reason for the rocksdb fork was leveldb UNreliability ... true/false?
+14:59 <sipa> i've never been able to corrupt a leveldb database on my own hardware
+14:59 <sipa> including with power failures etc
+14:59 <DavidBakin> ok good to know! and a good reminder to be careful interpreting what I read ...
+15:00 <sipa> i thought rocksdb was mainly faster and better for multi-threaded applications etc
+15:01 <sipa> bitcoin's usable is fairly unusual, in that its records are typically written once, read once, deleted once
+15:01 <sipa> *use case
+15:01 <DavidBakin> yes - and though I'm sure that's taken advantage of in the current implementation I'm wondering if there are other advantages of that yet to be taken - I'm actively looking at the code with that in mind (it's an interest of mine)
+15:02 <sipa> it'd be interesting to try swapping it out and seeing if you get a performance difference
+15:02 <sipa> just changing src/dbwrapper.cpp is probably enough (+ build system changes)
+15:03 <sipa> though, rocksdb is also more complex, which raises questions about attack surface etc
+15:03 <sipa> not that that's likely, but in the context of bitcoin we do need to be extra careful - an actual bug in the database layer could mean a consensus fork
+15:03 <sipa> (see the march 2013 bdb/leveldb event)
+15:11 <DavidBakin> yes i remember the 2013 issue ... (though IMO from my reading that was about process too: recommending a change in consensus only a month before pushing a release with a completely rewritten layer - happened to be the database layer but could have been a different component/layer - but that is (again) based on reading, correct me PLEASE if I'm wrong)
+15:12 <sipa> 2013 was a different time :)
+15:12 <sipa> which consensus change are you talking about though?
+15:13 <DavidBakin> that was my interpretation of changing to allow more transactions/block?  or something like that ... it was the combination that made the problem right - too many transactions caused too many blocks to be locked but that was something that had just been told to the miners they could up ... I definitely remember reading that ...
+15:13 <sipa> there was no such consensus change, only a policy
+15:14 <sipa> i don't think anyone could have expected an interaction between those two
+15:14 <sipa> it wasn't just more transactions that caused the issue
+15:14 <DavidBakin> oh, ok, guess i'm not clear on the difference between consensus and policy - but the effect was that the problem _could_ have been caught if the policy change had had time to be field tested (miners would have complained that blocks they thought would be valid were causing problems)
+15:15 <sipa> i don't think so, actually
+15:15 <sipa> the problem wasn't just the number of transactions - though it compounded the effect
+15:15 <sipa> the real issue was transactions spending unusually high number of inputs compared to the number of outputs
+15:16 <sipa> as the total number of transaction inputs correlated with the number of database pages that needed to be locked in bdb
+15:16 <sipa> (in the whole block)
+15:16 <sipa> and that number of locks was set based on a conservative overestimate based on what was actually seen in production, a long time before
+15:16 <DavidBakin> ok, obviously i defer to your knowledge - you're suggesting that at that time - coincidentally - there were transactions getting more inputs due to the way bitcoin usage was evolving ... and it didn't just trigger the lock bug but also happened to coincide with the new release?
+15:17 <sipa> not due to evolving
+15:17 <sipa> it was due to tons of dust being cleaned up by miners or something like that
+15:17 <sipa> or maybe it was all the tiny "correct horse stable battery" outputs being spent simultaneously
+15:17 <DavidBakin> oh! i thought it had to do with exchanges beginning to group transactions - i forget what that's called ...
+15:17 <sipa> it was a very one-time thing
+15:18 <sipa> it took almost a year before the old code saw the same issue again
+15:18 <sipa> (long after the network was upgraded to the leveldb code which didn't have a limit)
+15:18 <DavidBakin> well! if it was a one time thing why are we talking about it!  you brought up the problem of a DB bug causing an inadvertent fork but if it was a one-time thing!  (just kiddding)
+15:19 <sipa> really, i'd say the root cause was a bug in the code - it treated failure to acquire a database lock as an error, which resulted in the block being marked as permanently invalid
+15:19 <sipa> without that, we'd have had a DoS attack, but not a fork
+15:19 <DavidBakin> (because "one time thing" is definitely "famous last words" to anyone who's ever dismissed a bug report/ticket due to "transient error" ... as I'm sure you know!)
+15:20 <sipa> of course, i'm definitely not excluding that something vaguely similar could occur again (which is why i caution against just switching to another database layer)
+15:21 <DavidBakin> hmm, i'll have to think about it but generally the correction to a failure to acquire a lock is to retry - but in this case we're talking about the single process was in fact _holding_ all the locks and would _continue_ to hold the locks therefore retry would be useless - and so why would anyone have coded it that way?  treating it as an error seems correct, no?
+15:21 <sipa> it should have been treated as a system error, and do a graceful shutdown or so
+15:21 <sipa> not mark the block as invalid
+15:21 <DavidBakin> ah! a different kind of error, yes I see that
+15:21 <sipa> it's like a file system error
+15:22 <sipa> but still, it made it clear how the database layer could in subtle ways influence consensus
+15:22 <sipa> if somehow the database would write/read some record incorrectly, and it'd do so in a vaguely deterministic way, we could actually have a problem
+15:23 <sipa> again, that's highly unlikely, but it's the reason why the database code is subtreed into the source code, and it's not using system leveldb
+15:23 <sipa> so that at least every node uses the same one (and we can review code changes before updating)
+15:23 <DavidBakin> hmm, and yet, the database usage here is so simple - doesn't even need ACID since, as you pointed out, it's mostly write once (and the parts that aren't - UTXO - probably could be ...)
+15:24 <sipa> leveldb is also entirely single-process
+15:24 <DavidBakin> only a single writer ...
+15:24 <sipa> and writing is restricted to a single thread at a time
+15:24 <sipa> indeed
+15:24 <DavidBakin> yep
+15:29 <DavidBakin> here's something I'd like to know about bitcoin core development: has any interest ever been expressed in having sufficient modularizatoin so that you could do A::B comparison of different implementations of modules - e.g., have the database layer not just pluggable but also able to call _two_ different implementations of the module with the same calls and verify you get the same results?  I've used this before 
+15:29 <DavidBakin> on major $$-producing production systems as both a way to _evolve_ it (compare new vs old) and also as a way to test for agreement to the spec (in the same way that avionics will implement the same function with two differnet approaches)
+15:29 <DavidBakin> if it has been talked about what was the result?
+15:37 <sipa> "is there interesting in sufficient modularization": more modularization is always welcome of course, for a variety of reasons, but refactoring code is often risky on itself
+15:38 <sipa> and it's important to realize, for almost everything in consensus-related aspect: consistency is more important than correctness
+15:42 <DavidBakin> yes I do get that.  I was talking about that that technique could be used to _confirm_ consistency (in fact, that's _all_ it can do)
+15:43 <sipa> so we do have functional tests that compare behavior between old and new nodes
+15:43 <sipa> as in: literally run an old bitcoind and a new one, and subject them to certain P2P/RPC calls, and see if they behave identically
+15:44 <DavidBakin> yes, that's the traditional way to do it! just curious because, as I said, I've actually used the technique when migrating important legacy systems to newer technology. thanks!
+15:44 <DavidBakin> (in production!)
+15:45 <DavidBakin> (where the issue is that things happen in production in different orders, different timings w.r.t. each other, different relationships to other things happening at the same time ... you see more than funcitonal tests - but I'm not trying to beat a drum here ... just asking)

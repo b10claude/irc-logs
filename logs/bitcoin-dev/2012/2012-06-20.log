@@ -1,0 +1,861 @@
+00:03:30 <EricLombrozo> I have another question - for scripts that use only the x coordinate of the EC point for the public key, do you need to compute first the full 65-byte public key and then hash to get the bitcoin address?
+00:03:51 <EricLombrozo> if so, it appears blockexplorer.com and blockchain.info's implementations are wrong
+00:04:33 <EricLombrozo> and if not, it appears there would be two bitcoin addresses corresponding to a single ECDSA key
+00:04:44 <EricLombrozo> so which is it?
+00:06:06 <gmaxwell> There are more than two addresses in fact, because the encoding isn't constrained to a minmal form.
+00:06:51 <gmaxwell> This isn't at all surprising that there is not a 1:1 correspondence in the context over the overall system.
+00:07:01 <gmaxwell> The blockchain has no concept of adresses at all.
+00:07:02 <EricLombrozo> so the bitcoin scripts don't care about ECDSA keys
+00:07:17 <EricLombrozo> the scripts do have a concept of pubkey has
+00:07:20 <EricLombrozo> the scripts do have a concept of pubkey hash
+00:07:27 <gmaxwell> Scripts are programs. Addresses are just data that gets filled in a template of a standard script.
+00:07:35 <EricLombrozo> of course the block chain doesn't have base58check
+00:07:48 <gmaxwell> An address is not an ECDSA key.
+00:07:59 <EricLombrozo> I understand that
+00:08:15 <EricLombrozo> an address is a base58check representation of a hash of the public ECDSA key
+00:08:37 <gmaxwell> hopefully. At least if its to be used in a standard script and redeemed! :)
+00:09:21 <EricLombrozo> the bitcoin script has hash ops - but it doesn't explicitly deal with digital signature schemes
+00:09:40 <EricLombrozo> so it's just assumed that ECDSA with a particular choice of curve is used?
+00:10:04 <gmaxwell> Well— CHECKSIG. But just like the hash ops are hardcoded the behavior of checksig is hardcoded.
+00:10:36 <EricLombrozo> ok, right - so checksig needs to be able to use multiple representations for the public key, then
+00:10:44 <EricLombrozo> and automatically detect which representation is being used, right?
+00:10:49 <gmaxwell> (though there is some more flexiblity in hashes, which may be useful for using zero knowledge proofs to lock payments)
+00:11:07 <gmaxwell> EricLombrozo: correct. It's signaled explicitly in the encoding.
+00:12:07 <EricLombrozo> ok, so this means that the pubkey hash used must match the hash of the public key encoding used to redeem the output (in a standard transaction), yes?
+00:12:27 <gmaxwell> Correct.
+00:12:29 <EricLombrozo> which might only be one of several possible encodings of the pubkey
+00:12:29 <luke-jr> EricLombrozo: also, modern addresses don't necessary contain a key relation at all
+00:12:39 <luke-jr> EricLombrozo: they represent a script
+00:14:49 <EricLombrozo> ok - thanks for the help
+00:16:30 <gmaxwell> Hm. in 0.7.0 callgrind thinks most of the time is being spent the rbtree in CreateNewBlock, esp in the heap allocations its doing.
+00:27:09 <jgarzik> gmaxwell: mining definitely alters the profile significantly
+00:28:49 <gmaxwell> jgarzik: 0.7.0 killed the #1 cycle user for the getmemorypool workload: ecdsa validation.
+00:34:51 <sipa> wait... getmemorypool doesn't/didn't do ECDSA checks, did it?
+00:46:36 <gmaxwell> sipa: yes. :(
+00:46:45 <gmaxwell> not itself, but connect input was doing them.
+00:46:49 <gmaxwell> Every time it was called.
+00:50:39 <jgarzik> gmaxwell: jfyi it should be straightforward to remove the locks serializing GW/GMP RPC calls, making those RPC-heavy calls more parallel
+00:51:12 * jgarzik has been meaning to add an easy way to mark an RPC call as thread-safe
+00:52:23 <gmaxwell> sipa: call tree for getmemorypool for 0.7.0 http://people.xiph.org/~greg/gmp.png
+00:52:34 <AntKinGTube> anybody noticed the strange swings in the price of btc lately
+00:52:42 <gmaxwell> and for 0.6.2.2: http://people.xiph.org/~greg/gmp_old.png
+00:52:43 <AntKinGTube> lets try to stabilize our buy peeps :)
+00:52:49 <gmaxwell> AntKinGTube: wrong channel.
+00:53:03 <AntKinGTube> ah yes
+00:53:06 <AntKinGTube> thanks gm
+00:58:44 <BlueMatt> jgarzik: might make more sense to just move the locks to the function calls themselves, for when someone gets around to doing read-only locks, also, I moved some locks over to function calls and most of the functions dont need both cs_main and cs_wallet, and one or two would make more sense with something else that isnt locked
+00:59:51 <doublec> gmaxwell: In CreateNewBlock, the priotity ordering of the transactions, is what appeared to be causing the increase in cpu load on my pool recently.
+01:01:21 <luke-jr> gmaxwell: how about with txn_prio ?
+01:01:25 <BlueMatt> jgarzik: I spent like 10 minutes on this: https://github.com/TheBlueMatt/bitcoin/compare/669a5d4c9e49fb3027ec7110664faa42615698bc...e2616f533c0b2c12c852c50e70cd852d20c9191f
+01:03:07 <BlueMatt> pretty sure the shared locks dont work, they need upgrade instead
+01:03:10 <BlueMatt> havent tested it though
+01:03:36 <gmaxwell> (updated graphs to have lower thresholds and to show omitted functions)
+01:05:24 <gmaxwell> doublec: I assume thats the RB tree activity I'm seeing.
+01:08:00 <gmaxwell> not sure why I'm not seeing it in the 0.6.2 trace, but it might just be that it was so cheap compared to the ecdsa stuff that got eliminated its below the 1% threshold. Or the 0.6.2 trace may have had fewer txn in the memorypool.
+01:08:24 <gmaxwell> doublec: what code are you running? is it 0.7.0 based? (does it have the ecdsa cache?)
+01:40:12 <doublec> gmaxwell: 0.6.2.2
+01:42:37 <copumpkin> when's the next official release of bitcoin-qt?
+01:43:37 <gmaxwell> doublec: hm. interesting that you were noticing priority over ecdsa.
+01:52:03 <gmaxwell> doublec: anyways my profiles of 0.7.0 show it spending time time screwing around with CTxIndex objects. might be some interesting transactions triggering pessimal behavior which is why I missed that in 0.6.2.2. Hard to tell because it seems to have inlined a bunch of stuff there... getting a new trace without optimizations at all.
+02:06:52 <gmaxwell> hehe bun5vdg2agmaxwell.onion   vanity onions are a bit easier than vanity bitcoin addresses.
+02:21:24 <luke-jr> O.O
+02:21:33 <luke-jr> gmaxwell: you got half? how long to get 100%?
+02:22:37 <gmaxwell> Well, it's exponential of course. The onion addresses are 80 bits.
+02:23:38 <dk5> where in the official code are non-standard scripts parsed? also - I like your template matching algorithm, are there opcodes that would be safe to use to expand it?
+02:24:33 <dk5> i.e. any hex values you guys don't plan on using later on that would create a conflict
+02:25:20 <gmaxwell> You can't just 'extend' it simply— every node in the network must validate scripts. If you write a script that one node accepts and another doesn't then the world ends.
+02:25:45 <gmaxwell> There are opcodes set aside for additions, the NOPs.
+02:26:14 <gmaxwell> Because then you can construct it so that old nodes manage to ignore the new stuff.
+02:27:00 <gmaxwell> Of course, the scripts have to be written so they always evaluate to true under the NOP interpertation, and this must also be enforced by the new implementation or someone can split the network.
+02:28:53 <dk5> i'm more interested in just parsing the existing scripts, not sending strange ones out into the wild. i'd want to try to parse input scripts using templates as well.
+02:29:17 <jgarzik> BlueMatt: well if you wanna do all the lock auditing immediately... I'm all for it :)
+02:30:10 <jgarzik> BlueMatt: I was thinking even more incrementally
+02:30:48 <dk5> gmaxwell: so, for instance, a template for signatures, or one for scripts with messages followed by an OP_DROP
+02:33:00 <dk5> gmaxwell: you set aside some for OP_PUBKEY and OP_PUBKEYS and you do something special when those are hit in the script. i'd want to put one that can indicate to skip the next chunk of data (like a message) and go on to the next opcode. is there a safe one to use for that purpose?
+02:34:25 <gmaxwell> dk5: you would just push the data onto the stack and then pop it off again, you don't need to add an opcode for this, though you shouldn't be contemplating using the blockchain as a message transport/store. It's not good for that.
+02:35:34 <dk5> gmaxwell: lol, no that's not my plan. I'm just trying to parse the data. kind of like a toString() function for scripts but able to identify where the key portion is.
+02:35:56 <BlueMatt> jgarzik: I really didnt, I just did the really obvious ones
+02:36:59 <jgarzik> BlueMatt: it's mainly a matter of taste.  while auditing, does one (a) poop some boilerplate in each function, or (b) update vRPCCommands[] with a new 'unlocked' column?
+02:37:12 <gmaxwell> oh, well we have script pretty printing code in 0.7 (git master)
+02:37:19 <gmaxwell> 'pretty' at least.
+02:37:35 <BlueMatt> jgarzik: if it were binary, I would say (b), but its not
+02:38:19 <BlueMatt> and then you end up going back and switching to (a) after doing (b), which is just needless work (imho)
+02:38:20 <gmaxwell> (e.g. it looks like             "scriptPubKey" : "OP_DUP OP_HASH160 06f1b66ffe49df7fce684df16c62f59dc9adbd3f OP_EQUALVERIFY OP_CHECKSIG"
+02:38:23 <gmaxwell> )
+02:38:57 <jgarzik> BlueMatt: no, you update VRPCCommands[] each time you audit and properly lock a function
+02:39:02 <dk5> gmaxwell: it's in the 0.6.2 version too, no? i saw something like that
+02:39:31 <jgarzik> BlueMatt: not all of them need LOCK2(cs_main, pwalletMain->cs_wallet), as I'm sure you're discovering
+02:39:55 <BlueMatt> jgarzik: meh, seems like needless steps...
+02:39:55 <jgarzik> BlueMatt: (a) is not an intermediate step
+02:40:18 <dk5> gmaxwell: it's actually the toString() function for the CScript class
+02:40:31 <jgarzik> both (a) and (b) are easy and provable.  as I said, a matter of taste.
+02:40:40 <gmaxwell> dk5: I don't reacall where we exposed it in 0.6.2 except the debugging stuff.
+02:40:46 <BlueMatt> jgarzik: it took me like 20 minutes to do sanity auditing to get to a pretty decent a, if it took more effort, Id agree, but it doesnt
+02:41:00 <gmaxwell> dk5: in 0.7 you can just run gettransaction <hash>
+02:41:04 <dk5> gmaxwell: is the one in 0.7 different?
+02:41:07 <dk5> i see
+02:41:08 <jgarzik> BlueMatt: first step should be an equivalent transformation
+02:41:18 <jgarzik> BlueMatt: subsequent steps update the locking
+02:42:16 <dk5> gmaxwell: alright, thanks. i'll take a look
+02:42:21 <jgarzik> BlueMatt: first step for (a) would be to create a patch that does nothing but move the lock from CRPCTable::execute() to each function this code, "LOCK2(cs_main, pwalletMain->cs_wallet)"
+02:42:42 <jgarzik> then separate commits would change 'LOCK2(cs_main, pwalletMain->cs_wallet)' to the improved locking
+02:43:43 <BlueMatt> jgarzik: feel free to do it in a cleaner way, I wasnt planning on doing it for real until I had deleted cs_main, added a cs to CBlockStore and moved mapBlockIndex/etc to it.  and since I dont plan on doing that until I get some response, and its not like thats coming soon
+02:48:22 <jgarzik> BlueMatt: the main driver (or lack thereof) is user interest.  if gmaxwell or luke-jr or miners think it's worthwhile to unlock GW/GMP, it can be done
+02:49:46 <luke-jr> jgarzik: gmp_bip and gmp_longpoll have been waiting for a while
+02:54:33 <BlueMatt> jgarzik: never said it should or shouldnt be considered important, I was just saying I wasnt planning on doing it for real for a while, if at all
+02:56:43 <BlueMatt> (though shared lock support would mean getmemorypool would be trivially multithreaded...
+02:58:32 <gmaxwell> getmemorypool miners do internal work generation— more important is that other RPCs like getblock / getinfo don't obstruct it.
+02:58:42 <gmaxwell> (also that it be fast in general)
+02:58:52 <BlueMatt> (which shared lock support would provide ;) )
+04:10:58 <gmaxwell> hm, http://people.xiph.org/~greg/main.cpp.ann.txt  the profile on the O0 compile seems to say that it's spending all the time in getmemorypool at main.cpp:3388
+04:21:18 <luke-jr> gmaxwell: Mitre is having a hard time figuring out whether our block propagation mis-incentive should be considered a vuln or not >_<
+04:23:01 <luke-jr> I'm kindof leaning toward the interpretation that "The Bitcoin node p2p protocol suffers from a bitcoin-loss bug affecting miners", and not a vulnerability
+04:43:31 <jgarzik> GetTransaction() is an odd, odd function
+04:43:54 <jgarzik> one of those "sometimes we give you a tx, sometimes we give you a block" type of deals
+06:47:06 <amiller> etotheipi_, what if we compromise
+06:47:21 <amiller> suppose we balance a merkle tree the way i'd like to, with a red-black balancing bit
+06:47:42 <amiller> but actually store the data in an implementation of tires using libjudy
+06:48:43 <amiller> ah i don't know that this actually has the ideal io efficiency
+06:51:37 <amiller> as a server, what i would really like to do is store every possible 'path' (verification object) for the merkle tree, that the clients could ask me to fetch
+06:51:55 <amiller> the naive solution is N log N - it's trivially parallel! but it's a ridiculous solution because it duplicates so much data.
+06:53:36 <amiller> (the naive solution is literally to store each possible path, there are only N, each one is N log N. but for example you'd have N duplicates of the root node)
+06:53:59 <amiller> ah nvm i don't think this is going where i want it to, since every update would change _all_ the possible paths, it's not useful to think of it that way
+06:56:56 <amiller> the next best thing though, still using tries + red black merkle, is that you just store each logical merkle-tree node as an ordinary element in the trie
+06:57:19 <amiller> ick, but that discards any potential use of the locality
+06:58:24 <amiller> if you access a root node you definitely have to access one of your children, so that's the value of higher fanout
+07:00:04 <amiller> my goal will still be to have a logical binary tree as far as the normative protocol is concerned, so that parameters fanout can be left up to the different implementations
+07:06:57 <amiller> "Binary search trees (BSTs) and skip lists are good for main memory implementations, but for large data sets requiring secondary storage, they have poor I/O performance. A classic way to get good I/O performance is to use a B-tree." is from one of the papers i like http://truthsayer.cs.ucdavis.edu/algorithmica.pdf
+07:26:06 <amiller> THEOREM 5. For a one-dimensional range query with T answer points we get a VO of size (log N + T ) which can be constructed with (logB N + T/B) I/O operations using a multi-way tree of size (N).
+07:26:35 <amiller> range query there, especially means "give me all the spendable coins at this address"
+07:28:03 <amiller> B is the size of the block, the main parameter, accessing it costs a single operation in this expression
+07:33:24 <amiller> so i'll go away for a bit and come back when i've made a shitty b-tree simulation using python tuples i guess, it'll still be a 'look at my code' sort of thing
+07:33:52 <amiller> i suppose i could profile it too
+07:35:40 <amiller> since i have a 'reference' implementation of the logical tree, that is intended to be fairly simple to reason about, i shouldn't have to worry about any of the hashes or introduce any new security claims for this exercise
+10:07:13 <grondilu> I don't understand how IP are encoded on IRC.  For instance, on bitcoinTEST I see an address as u71xQ2UmhBG22nq, but this gives me at most 11 bytes.  Clearly not enough to encode an IPv6.  Apart from the C++ source code which is tough to grasp, is there a documentation about that somewhere?
+10:11:55 <wumpus> does irc bootstrapping support ipv6 at all?
+10:14:37 <grondilu> wumpus: it's kind of the default since v0.6, I think.
+10:17:19 <wumpus> looking at irc.cpp it seems not, it uses an "u"+a base58-encoded (ipv4 address + port) structure
+10:17:50 <wumpus> see EncodeAddress and the ircaddr structure right at the top
+10:19:47 <genjix> grondilu: irc isnt used anymore
+10:19:55 <genjix> it's off by default
+10:20:47 <wumpus> yeah only for testnet
+10:22:08 <grondilu> ok so what's the method for bootstapping now?
+10:24:56 <genjix> grondilu: bootstrap nodes + peerlist (which is far more sensible)
+10:26:26 <grondilu> is it about this pnSeed big array I see in net.cpp?
+10:26:41 <grondilu> Some IP are hard-coded?
+10:28:06 <wumpus> and the dns mechanism
+10:28:49 <grondilu> indeed, I see the strDNSSeed array.  Ok, why not.
+10:30:35 <grondilu> One thing I don't like with C++ is that it is tough to find out where something is defined.  I use etags and it can not find the source of "in_addr" in irc.cpp, for instance :(
+10:31:15 <[Tycho]> How is this related to C++ ?
+10:31:21 <[Tycho]> It's just a flaw in your IDE
+10:31:32 <grondilu> yeah, probably.
+10:31:45 * grondilu doesn't use any IDE
+10:32:44 <wumpus> no problem in qt creator, and many other ides which have a working go-to-definition
+10:33:13 <grondilu> Maybe I should try one.
+10:34:08 <[Tycho]> The best IDE ever is MSVC 6
+10:34:32 * wumpus puke
+10:34:56 <grondilu> [Tycho]: I can't use any MS software.
+10:35:15 <grondilu> The only one I know is Eclypse.  What do you think about it?
+10:35:25 <wumpus> you need a fast machine 
+10:35:29 <wumpus> for eclipse 
+10:35:44 <[Tycho]> I tried eclipse. Don't know what can be worse.
+10:36:01 <wumpus> I really like qt creator
+10:36:20 <grondilu> wumpus: is it ok with a small, netbook like, machine?
+10:36:22 <wumpus> (and yes, you can use it for non-qt projects)
+10:36:23 <wumpus> yes
+10:36:41 * grondilu is running apt-cache search qt creator
+10:37:33 * grondilu runs apt-get install qtcreator{,-doc}
+12:40:09 <gmaxwell> < luke-jr> gmaxwell: Mitre is having a hard time figuring out
+12:40:29 <gmaxwell> I think it's not, — if it were than almost every performance bug could be argued to be one.
+12:40:51 <gmaxwell> "this bad performance might cause people to use something other than bitcoin!"
+12:41:15 <sipa> mitre?
+12:43:21 <sipa> wumpus: lfnet nicknames are not long enough to encode 128 bits
+12:44:26 <sipa> maybe you could put them in realnames, and have nodes do a whois on eachother
+12:44:47 <sipa> but i don't think it was important enough to bother
+12:45:47 <kinlo> the best chain is determined by only looking at the sum of the difficulties of the chain of blocks right?
+12:46:12 <kinlo> there are no other reasons why bitcoin would choose a different chain - given that all blocks are valid?
+12:46:29 <gmaxwell> luke-jr_: It sort of goes along with this very famous linus post: http://kerneltrap.org/mailarchive/linux-kernel/2008/7/15/2506154  — sometimes we forget that other bugs can be very important too, and want to start calling every serious issue a security bug.
+12:46:56 <gmaxwell> kinlo: well, they can be tied, so you'll use whatever you had first in that case.
+12:47:09 <kinlo> except for ties
+12:47:25 <kinlo> would bitcoind download blocks from their peers if they are tied?
+12:47:53 <kinlo> ie, if I have a chain, and you're offering a chain with last block different, would I even attempt to download the block from you?
+12:48:01 <sipa> kinlo: yes
+12:48:08 <kinlo> so orphans propagate?
+12:48:13 <sipa> no
+12:48:28 <sipa> blocks are only announced when they extend the main chain
+12:48:34 <sipa> but you can always download them
+12:48:38 <kinlo> ic
+12:48:43 <gmaxwell> Your peer will only offer it if your peer has accepted it as best.
+12:48:50 <sipa> i don't think you can download an orphan even
+12:49:09 <gmaxwell> If you don't accept it as best you won't pass it on... so the propagation stops.
+12:49:22 <kinlo> and you will download everything that it presented?
+12:49:45 <kinlo> given that it is valid
+12:49:47 <sipa> unless you already have it
+12:49:55 <sipa> and you don't know it's valid before downloading it
+12:50:13 <kinlo> yeah, but you know that the header matches difficulty
+12:50:23 <gmaxwell> No you don't.
+12:50:26 <sipa> no, only hashes are announced, not headers
+12:50:44 <kinlo> oh, so I can just send fake hashes to my peer, and my peer will download the block from me?
+12:50:55 <sipa> no, only hashes are announced, not headersyes
+12:50:59 <sipa> yes
+12:51:01 <kinlo> ofcourse, it will then subsequently invalidate the block and block me
+12:51:06 <sipa> indeed
+12:51:19 <kinlo> but I could trigger a huge download very easily
+12:51:25 <kinlo> well huge, up to blocklenght
+12:51:32 <kinlo> maxblocklength*
+12:51:53 <gmaxwell> kinlo: of course you could also DOS your peer with unwanted pings. And?
+12:52:13 <kinlo> gmaxwell: I'm just trying to grasp the mechanism, not trying to point out flaws :)
+12:52:26 <sipa> upon announce: 1) check if we already have it, if not, request data 2) when data arrives, check superficial validity (PoW, difficulty) 3) check whether its parent is known 4a) if not, store as orphan in memory and request parents 4b) is parent is known, store on disk 5) try to connect it to make it part of the the new best chain
+12:55:02 <kinlo> mmmz, how does it know the difficulty if it doesn't know where the block comes from?
+12:55:27 <kinlo> in theory, the difficulty could drop back to 1 if everybody stopped mining, so the client should accept diff=1 blocks too, right?
+12:55:41 <sipa> you're right; difficulty is only checked after finding the parent, of course
+12:55:46 <sipa> but PoW is checked before that
+12:55:53 <kinlo> PoW could be of diff=1
+12:56:01 <sipa> yes
+12:56:14 <kinlo> mmz, can I then upload 1000 blocks of 1 meg if I just generate 1000 with valid diff=1?
+12:56:33 <kinlo> as you first need to download parent to do proper checking...
+12:57:14 <gmaxwell> kinlo: there is a check for plausable decline from the prior checkpoint.
+12:57:31 <sipa> oh, righty
+12:58:30 <kinlo> :)
+12:58:32 <kinlo> thanks
+12:58:32 <gmaxwell> e.g. it takes log4(difficulty)*2016 blocks to get to diff 1.
+12:59:04 <kinlo> and in that case the timestamp must be changed accordingly too
+12:59:19 <kinlo> and the client refuses blocks more then a few hours in the future right?
+12:59:43 <gmaxwell> Not more than two hours, right.
+12:59:59 <kinlo> makes sense
+13:00:24 <gmaxwell> There are ways to improve this process to make it better but they haven't been done yet.
+13:00:48 <kinlo> I dunno wether improving that part is important
+13:00:58 <gmaxwell> A little.
+13:01:02 <kinlo> the main problem still looks to be io
+13:01:10 <gmaxwell> Main problem of what?
+13:01:16 <kinlo> block propagation
+13:01:22 <kinlo> chain downloading
+13:02:09 <gmaxwell> I would normally take those to be two very different issues.
+13:02:50 <gmaxwell> It appears that absent undiscovered bugs the latency for a block to reach most of the network is due to just the time it takes to validate blocks right now. Though it doesn't have to be.
+13:03:20 <gmaxwell> Downloading the whole chain is just a question of raw data— but there isn't any particular reason that downloading the whole chain needs to get in the user's way.
+13:03:28 <kinlo> yeah, but chain downloading means block validating right?
+13:04:10 <kinlo> during initial download, one does verify the entire chain, or does it assume certain blocks are already verified and valid?
+13:04:13 <gmaxwell> kinlo: In one case, the propagation of a new block, the latency is important — in the other the throughput is important.
+13:04:29 <kinlo> true
+13:04:46 <sipa> never underestimate the bandwidth of a truck filled with DVD's
+13:04:54 <gmaxwell> kinlo: it verifies the whole chain. But as I mentioned, there isn't any reason that this should matter to the user. It should happen in the background.
+13:05:20 <kinlo> but in both cases validation is a big reason of it being slow
+13:05:34 <gmaxwell> kinlo: A node that started up and pulled headers first in reverse time order could pick the probably best chain and act as a SPV node until the chain sync caught up.
+13:05:56 <kinlo> sipa: ack on that, we often use the bandwith of the e19 to get our stuff uploaded, much faster then the average provider here :)
+13:06:07 <gribble> New news from bitcoinrss: zootreeves opened pull request 1487 on bitcoin/bitcoin <https://github.com/bitcoin/bitcoin/pull/1487>
+13:06:13 <gmaxwell> kinlo: depends on the hardware. We've fixed enough bugs that for fast machines network bandwidth and unfortunate peer selection limit the block download.
+13:21:12 <gribble> New news from bitcoinrss: sipa opened pull request 1488 on bitcoin/bitcoin <https://github.com/bitcoin/bitcoin/pull/1488>
+13:23:24 <genjix> sipa: might want to remove that subscribe stuff in net.cpp too
+13:23:34 <sipa> wasn't that removed already?
+13:23:44 <sipa> yup
+13:23:52 <genjix> ah ok then
+13:36:53 <gavinandresen> I just tagged v0.6.3rc1, and am gitian-building it now.  Any other gitian-capable people here and able to build?
+13:56:21 <Graet> any info on the proposed "backbone" available yet?
+13:56:23 <sipa> gavinandresen: building (assuming my gitian still works)
+13:56:30 <sipa> Graet: backbone?
+13:56:51 <gavinandresen> jgarzik says a miner backbone is in the works....
+13:57:00 <sipa> ah, jeff's project
+13:57:27 <jgarzik> suddenly accelerated.  ETA 7 days to a 3-node, network dispersed backbone of bitcoin-optimized machines.
+13:57:44 <jgarzik> people will be able to sponsor nodes too, if they wish to contribute with money
+13:57:55 <jgarzik> (or simply donate a dedicated server)
+13:57:56 <Eliel> the wonders of additional publicity :)
+13:58:25 <jgarzik> gavinandresen: not necessarily a miner backbone...  a backbone connecting "major" sites of all sorts
+13:58:41 <jgarzik> TX producers as well as miners
+13:58:43 <gavinandresen> right, sorry, I mean to say "major backbone"
+13:58:46 <Graet> dedicated server ? or a vps on a dedi server?
+13:59:00 <gavinandresen> (ooh, new nickname for Jeff,  "Major Backbone")
+13:59:06 <Graet> hehe
+13:59:31 <jgarzik> rofl
+13:59:38 <Eliel> Graet: I'd think a VPS works about as well as a dedicated.
+13:59:49 <jgarzik> Eliel: VPS is not so great for security
+13:59:53 <Eliel> well, depending on the specs though :)
+13:59:54 <Graet> what resources/bandwidth do you expect a node to need jgarzik ?
+14:00:04 <jgarzik> Eliel: latencies are too variable on a VPS, also
+14:00:30 <sipa> hmm, so i won't be able to connect my VPS that runs the DNS seed :(
+14:00:33 <Graet> wel i have dedi servewr is several countries, a vps on one of my servers is as secure as another dedi :) its not linode :P
+14:00:34 <jgarzik> Graet: standard bitcoin node, plus a little bit of extra bandwidth for statistics gathering
+14:01:02 <Graet> ok, i may be able to provide 1 or 2 nodes
+14:01:04 <jgarzik> sipa: you may connect to backbone, sure.  I'm saying I will not build backbone nodes using a VPS.
+14:01:34 <jgarzik> Graet: that would be helpful...
+14:01:46 <Graet> jgarzik, i have several powerful machinhes i split into vms, how is onhe less secure than a dedi p[lease ?
+14:02:14 <sipa> jgarzik: i see
+14:02:58 <jgarzik> Graet: it is more difficult to hack into, or clone, a dedicated server unobserved.
+14:03:19 <SomeoneWeird> err
+14:03:22 <jgarzik> Graet: VMs introduce a new level of security issues, as we've seen with LInode and RackSpace hacks
+14:03:37 <Graet> err dont they have to hack into my dedi b4 they can do those thiongs tho?
+14:03:47 <jgarzik> Graet: yes
+14:04:07 <Graet> so how is a vm on my dedi less secure
+14:04:14 <Graet> sorry, i'm confudsed :)
+14:04:16 <sipa> it is not
+14:04:25 <sipa> Graet: the question is just whether you operate the actual hardware it is running on
+14:04:46 <Graet> well i do , but <jgarzik> sipa: you may connect to backbone, sure.  I'm saying I will not build backbone nodes using a VPS.
+14:04:57 <jgarzik> Graet: from the perspective of the outside party, it requires trusting the machine operator's security, in addition to your own.  one additional level of trust.
+14:04:58 <Graet> so i was trying to get clarification :)
+14:05:40 <jgarzik> but for backbone, latency is also a big issue.  VPS's tend to "stutter" (have super-high latencies at unpredictable times)
+14:06:06 <Graet> i'm the machine operator? or do you require dedivated servers only you can access similar to freenodes way?
+14:06:11 <gmaxwell> 06:56 <@jgarzik> Eliel: VPS is not so great for security
+14:06:37 <gmaxwell> with our current on the wire protocol it hardly matters, anyone with access to the network from $here to $there can just intercept all the connections.
+14:07:05 <jgarzik> nod
+14:07:13 <gmaxwell> Though perhaps someday we'll add authenticated addnode or something.
+14:07:16 <jgarzik> if you are the machine op, you may of course trust your own VPS
+14:07:28 <jgarzik> I'll need to heavily audit this machines, if I'm building peering agreements with major sites
+14:07:40 <jgarzik> VPS adds an additional audit hurdle
+14:08:30 <gmaxwell> jgarzik: yea, I'm not arguing at all with the decision, just pointing out that without authenticated connections its not the biggest hurdle.
+14:08:39 <luke-jr> imo, if it's just another node without a wallet, it doesn't need to be secure
+14:08:51 <jgarzik> luke-jr: hah, that's your first mistake ;-)
+14:09:03 <sipa> peering with major sites = with their inner nodes?
+14:09:16 <luke-jr> in fact, the point of such a hub would be to NOT be secure - ie, not do validity checks on the blocks
+14:09:18 <jgarzik> gmaxwell: well the trusted backbone will only connect to known parties
+14:09:30 <luke-jr> …
+14:09:31 <jgarzik> that will, in turn, connect to a public backbone
+14:09:40 <luke-jr> sounds like needless centralization
+14:09:52 <gmaxwell> luke-jr: it's DOS resistance.
+14:10:09 <luke-jr> the point of a miner hub is to relay blocks faster and be available to any miner without a formal arrangement
+14:10:15 <jgarzik> luke-jr: I have plenty of interest from pools and exchanges.  It's no big deal if you aren't interested.
+14:10:19 <BlueMatt> and /very/ helpful for eg p2pool miners who want quicker connections to big pools
+14:10:30 <jgarzik> Eligius can lag behind other pools ;p
+14:11:13 <gmaxwell> jgarzik: right, but I'm mr. badguy and I operate or have just hacked any router on the path between the backbone and a known party. (or really any BGP speaking router in the default free zone, considering how promiscious internet backbone routing is). I can intercept these connections, and you won't be able to tell.
+14:11:52 <SomeoneWeird> oh noes
+14:12:07 <luke-jr> jgarzik: Eligius already peers directly with other big pools. as described, your node would just be an extra delay.
+14:12:42 <gmaxwell> luke-jr: where you've been able to track down what you guess is their IP addresses.
+14:13:15 <luke-jr> gmaxwell: as long as jgarzik's node requires special peering agreements, it's not much different
+14:14:14 <luke-jr> the only difference is, the pools participating outsource that job to him personally
+14:14:26 <BlueMatt> letting anyone connect to the main nodes would kinda ruin the whole point of being more dos-resistant.  but I do agree its important for there to be public nodes connected to the backbone
+14:14:29 <gmaxwell> luke-jr: but he'll perhaps have better luck in getting them, because he's not a competitor.
+14:15:23 <gmaxwell> (and because it's one hub to negotiate with instead of N)
+14:15:42 <luke-jr> BlueMatt: the problem isn't DoS, it's propagation time
+14:16:06 <BlueMatt> adding one layer of fast-nodes with tmpfs backing wont hurt propagation much
+14:16:35 <BlueMatt> and if you let anyone connect, it may
+14:16:49 <BlueMatt> (dos, generally more nodes to deal with, ...)
+14:17:27 * Eliel wonders if it'd optimize transaction processing to keep a separate file that contains only unspent txouts to use.
+14:18:31 <Eliel> definitely helpful for tmpfs use I think :)
+14:18:43 <BlueMatt> would be easier to just prune blkindex and would provide most of the optimization, but sipa's working on in-memory stuff that would be even better
+14:19:16 <Eliel> some will want to keep the whole history too... of course, you can run another node for that though.
+14:19:48 <BlueMatt> ofc
+14:21:03 * jgarzik definitely intends to work on fast-propagation.  Benefits the network, and increases the incentive to join the backbone.
+14:21:08 <Eliel> just, if there was a file that contains only unspent txouts, disk caches would get a bigger hit rate. I have no idea how big effect that would have though.
+14:21:39 <jgarzik> will of course be running latest code w/ signature caching, plus some ideas akin to luke-jr's delayed block validation
+14:30:28 <luke-jr> jgarzik: so, how much are you charging for peering with this "backbone" that seems to have no other peers yet?
+14:31:50 <jgarzik> luke-jr: just like in the internet world, big sites peer for free
+14:32:45 <kinlo> in the internet world, one can measure the traffic in megabits
+14:32:45 <luke-jr> jgarzik: that doesn't really answer the question on cost
+14:32:57 <kinlo> how are you going to measure the size of a peer?
+14:33:04 <kinlo> in found blocks per week?
+14:33:46 <jgarzik> with subjective judgements.  "big" includes exchanges that produce no blocks, for example.
+14:35:12 <kinlo> I don't really see why exchanges benefit that much from fast block propagation, depositing coins takes like 5 confirmations, so the minute the last block propagation takes...
+14:36:19 <gavinandresen> exchanges benefit from double-spend detection/prevention
+14:36:39 <gavinandresen> ... and if they're peered with a good percentage of hashing power then that's good for them
+14:38:50 <kinlo> true
+14:39:02 <jgarzik> it's not just fast block propagation, it's fast TX propagation too.  The hardware and software will be optimized for quick database accesses (using well known techniques like SSDs, increasing bdb cache, etc.)
+14:39:44 <BlueMatt> s/SSDs/tmpfs/ ?
+14:39:48 <gavinandresen> somebody should write a version of bitcoind that stores the blockchain and index in memcache.
+14:39:52 <jgarzik> Old news to most, I imagine, but I just found a SatoshiDice clone :/  http://www.bitcoin-dice.com/
+14:40:03 <BlueMatt> gavinandresen: sipa's working on it
+14:40:31 <gavinandresen> cool.  Then you could write "slave" bitcoind's that read-only memcache...
+14:40:46 <sipa> not directly, but a 100 MB database would trivially fit in memory anyway
+14:41:09 <gavinandresen> I want the entire N gigabyte blockchain in memcached memory, so it can be served up quickly
+14:41:12 <jgarzik> it's doable... but IMO RAM is so cheap I can just build a node that does not need to worry about hitting disk (SSD) except in rare cases of spending ancient coins
+14:41:52 <jgarzik> or serving old blocks (an unlikely event on a trusted backbone node)
+14:41:57 <sipa> if ultraprune works out, even ancient coins won't need to hit disk
+14:42:03 <jgarzik> sipa: indeed
+14:42:24 <jgarzik> though I would still prefer to store the entire block chain
+14:42:31 <jgarzik> at least for this backbone project
+14:42:48 <sipa> sure, i think it should
+14:42:58 <sipa> even if just as an example
+14:44:19 <gmaxwell> jgarzik: the author of dice has been selling his code to anyone who wants to pony up 1100 btc.
+14:44:30 <gmaxwell> jgarzik: I expect we'll see a few more.
+14:44:35 <jgarzik> lovely
+14:44:51 <gmaxwell> though I don't think more will increase the traffic.
+14:45:05 <gmaxwell> Pretty sure these things are bounded by the supply of suckers, not by the supply of sites.
+14:45:22 <kinlo> the url you just gave might exist, but it probably won't get much traffic
+14:45:34 <jgarzik> heh
+14:45:45 <Graet> gmaxwell, yes
+14:46:02 <kinlo> I think the power of satoshidice is that one can verify that they are not cheating
+14:46:13 <gmaxwell> I also expect that the dice traffic will mostly fall off once the people running bots against it lose all their money.
+14:46:21 <kinlo> I'd rather gamble there then somewhere else
+14:46:33 <gmaxwell> kinlo: you can validate that on many gambling sites.
+14:46:57 <kinlo> gmaxwell: true, but not on the bitcoin-dice.com site
+14:47:05 <gmaxwell> kinlo: for example there is the blackjack site that uses the cryptographic proof I suggested, or even joric's mtgox code slot machine.
+14:47:25 <sipa> gavinandresen: windows build matches; linux one doesn't
+14:47:31 <gmaxwell> kinlo: also, dice has failed the proof test and no one cares.
+14:47:48 <gavinandresen> sipa: that's... different....
+14:48:00 <sipa> gavinandresen: not even bitcoind
+14:48:03 <gmaxwell> kinlo: if someone double spends them then other customers get screwed... and this has happened, and its ~indistinguishable from the site ripping them off.
+14:48:21 <gavinandresen> sipa:  d'oh.   Is one of the inputs different?
+14:48:36 <sipa> just pushed my sigs
+14:49:02 <sipa> i'll upload my binaries
+14:52:54 <gavinandresen> Release notes and my gitian-built binaries up at:  https://sourceforge.net/projects/bitcoin/files/Bitcoin/bitcoin-0.6.3/test/
+14:53:43 <sipa> http://bitcoin.sipa.be/builds/0.6.3rc1
+14:54:33 <gavinandresen> sipa:  your sigs aren't in   /gitian.sigs/0.6.3rc1
+14:54:58 <gavinandresen> (they are in the rc1-win32/ directory)
+14:55:28 <sipa> gavinandresen: oh right; now they are
+14:59:55 <sipa> gavinandresen: the linux binaries seem to have things in a different order
+15:00:34 <luke-jr> my win32 matches
+15:00:54 <luke-jr> sigs pushed
+15:01:07 <luke-jr> we have 3 - who wants to update .org?
+15:01:38 <gavinandresen> hold your horses, "we" need to sanity test to make sure they actually run
+15:01:46 <luke-jr> oh right, this is rc1 :P
+15:02:43 <gavinandresen> sipa:  there wasn't a 'randomize segments in the binary' flag added to makefile.unix between 0.6.2 and 0.6.3, was there ?
+15:03:04 <sipa> not that i know of
+15:03:51 <gavinandresen> Looking at the build-asserts from 0.6.2 versus 0.6.3rc1, I don't see any reason they'd differ.  I'll reboot and rebuild and see if I get the same bits.
+15:04:29 <sipa> only changes to the makefile are BOOST_SPLITIT_THREADSAFE and sh before genbuild
+15:34:16 <luke-jr> sipa: gavinandresen
+15:34:22 <luke-jr> my linux build matches gavin's
+15:36:56 <sipa> fhmm
+15:37:42 <sipa> i'll rebuild
+15:39:17 <gavinandresen> out doing errands for a while, back later (I'm rebuilding too, will see if I match myself....)
+15:43:53 <gavinandresen> rebuild finished, identical binaries for me
+16:03:46 <gribble> New news from bitcoinrss: jgarzik opened pull request 1489 on bitcoin/bitcoin <https://github.com/bitcoin/bitcoin/pull/1489>
+16:07:11 <gmaxwell> jgarzik: did you see that callgrind annotated trace from createnewblock I posted? It /claims/ to be spending a signficant fraction of the total time twiddling with heap allocations for mapTestPoolTmp.
+16:07:15 <gmaxwell> But I don't quite see why.
+16:07:50 <luke-jr> gmaxwell: did you run it for txn_prio?
+16:08:03 <BlueMatt> sipa: your pgp key expired
+16:08:30 <gmaxwell> luke-jr: No. did it touch mapTestPoolTmp?
+16:10:13 <luke-jr> gmaxwell: it significantly changes CreateNewBlock
+16:10:54 <sipa> BlueMatt: what? again? :(
+16:11:08 <BlueMatt> sipa: it expired in 2011, or you need to update gitian-downloader/sipa.pgp
+16:11:32 <BlueMatt> (and push to key servers, because --update-keys isnt finding an unexpired one)
+16:11:59 <BlueMatt> eg --refresh-keys
+16:12:03 <BlueMatt> s/eg/eh/
+16:14:03 <BlueMatt> hm, no it finally found the key, still needs updated in contrib/gitian-downloader/sipa.pgp
+16:14:16 <sipa> sub  3072R/C87992E0  created: 2011-09-23  expires: 2014-09-22  usage: S
+16:14:17 <sipa> sub  3072R/8E3FE6F9  created: 2012-03-16  expires: 2017-03-15  usage: E
+16:15:30 <luke-jr> oh right, we store the actual keys in git
+16:15:51 <BlueMatt> sipa: please dont push sigs to gitian.sigs if they dont match, it freaks gverify out
+16:16:00 <sipa> BlueMatt: ok
+16:16:22 <BlueMatt> ;;later tell devrandom any chance we could get gverify to figure out the number of matching sigs and not freak out if it finds one sig that doesnt match?
+16:16:23 <gribble> The operation succeeded.
+16:17:35 <sipa> BlueMatt: i think that'd be nice; for example when you are the first two pushers, and you don't know yet which one seems to be the 'faulty' one
+16:18:12 <BlueMatt> agreed, and btw pushed my sigs for 0.6.3rc1, which matched gavin's
+16:18:27 <sipa> updated my GPG key
+16:18:57 <gmaxwell> I think it's good to push non-matching ones out because it lets people watching know that there is a problem. When the downloader is something people use it should absolutely hold off doing anything in that case.
+16:19:31 <sipa> same binaries here after rebuild
+16:19:43 <BlueMatt> gmaxwell: downloader doesnt read gitian.sigs, it expects sigs to be in the zip that you download with binaries
+16:20:20 <TD> good evening
+16:20:32 <BlueMatt> hello TD
+16:20:51 <luke-jr> BlueMatt: how does it work with the Windows installer then?
+16:21:04 <BlueMatt> luke-jr: ???
+16:22:57 <BlueMatt> installer doesnt do anything with gitian, it just installs bitcoin.  updater downloads a zip with pgp keys, sigs, and binaries, then checks the pgp keys against its list of signers, checks the sigs, and installs
+16:24:02 <luke-jr> BlueMatt: but updater should never bypass the system package management
+16:24:03 <gribble> New news from bitcoinrss: luke-jr opened pull request 1490 on bitcoin/bitcoin <https://github.com/bitcoin/bitcoin/pull/1490>
+16:24:24 <BlueMatt> luke-jr: windows doesnt have package management, thats why gitian-updater in bitcoin-qt isnt implemented for non-windows
+16:25:02 <luke-jr> BlueMatt: it does, it just sucks
+16:25:27 <BlueMatt> you mean the uninstall dialog crap? meh, it may have an incorrect version, but oh well
+16:25:33 <luke-jr> …
+16:25:55 <BlueMatt> would be nice to update the version in registry, but it doesnt currently
+16:26:40 <luke-jr> imo, it should download the installer, verify that, and use it :p
+16:26:58 <luke-jr> (when it was installed from installer only… sigh)
+16:27:37 <BlueMatt> does nsis have an unattended install option?
+16:27:55 <sipa> why does it need that?
+16:28:23 <BlueMatt> updating and forcing users through the install dialog again would be kinda...ugly
+16:28:36 <sipa> that's only reasonable way, imho
+16:28:49 <BlueMatt> sipa: I know no other app that does that
+16:28:52 <sipa> ?
+16:29:00 <sipa> when i used windows, they all did :)
+16:29:03 <luke-jr> ^
+16:29:09 <BlueMatt> sipa: afaik the standard on win32 is to show an upgrade dialog, if the user hits yes, show a progress bar and restart the app
+16:29:16 <BlueMatt> no next, next, accept, next crap
+16:29:37 <luke-jr> anyhow, I think NSIS does have an autoinstall mode of some form
+16:29:40 <sipa> well then make an installer that doesn't require a next next accept next
+16:29:52 <BlueMatt> sipa: thats my point (unattended install option)
+16:29:53 <sipa> maybe optionally
+16:30:16 <BlueMatt> sipa: would have to be
+16:31:14 <BlueMatt> anyway, Ill look at tweaking gitian-updater to have a post-install command, make the only required file in gitian-win32 the installer and look into it when I get around to redoing auto-update
+16:48:56 <luke-jr> wb gavinandresen
+16:56:43 <jgarzik> gmaxwell: interesting
+16:57:02 <gavinandresen> luke-jr : why is https://github.com/bitcoin/bitcoin/compare/0.6.2...0.6.3    such a mess?
+16:57:17 <jgarzik> gmaxwell: I wonder if it's this line: swap(mapTestPool, mapTestPoolTmp)
+16:57:53 <jgarzik> gmaxwell: it does that swap on each iteration (for each tx in priority map)
+16:59:06 <BlueMatt> gavinandresen: because 0.6.3 has all of the stable commits that luke did over the years, whereas 0.6.2 doesnt?
+16:59:38 <gavinandresen> is there a way to make it less messy in the future?  I want to give people an easy way to see the diffs between 0.6.2 and 0.6.3
+17:01:20 <luke-jr> gavinandresen: I think part of it is the splitoff branches for 0.6.2 and 0.6.3
+17:01:44 <BlueMatt> luke-jr: there are a ton of like "Bump version to 0.4.5" in there
+17:02:02 <luke-jr> BlueMatt: yes, but those can mostly be filtered out easily otherwise
+17:02:09 <gavinandresen> If anybody has better git-fu than me, suggestions welcome for improving the process.
+17:02:57 <BlueMatt> gavinandresen: there is a command, but I dont think you can get to it from github, and I dont remember the proper invocation...
+17:03:12 <BlueMatt> luke-jr: will they are part of the "diff" in any case
+17:03:13 <luke-jr> git log --no-merges 65077e1..origin/0.6.3 will do changes between 0.6.1 and 0.6.3
+17:03:28 <luke-jr> 0.6.2 had fairly few, so those can be removed easily
+17:03:46 <luke-jr> BlueMatt: not really
+17:04:03 <BlueMatt> they arent actually different but they are a part of the list of commits different
+17:05:14 <BlueMatt> gavinandresen: git diff-tree -u v0.6.2 v0.6.3rc1 does the actual diff, though not the commit list
+17:05:48 <gavinandresen> yes, git diff does the right thing, I'd just like to give people a github URL that clearly shows what changed
+17:07:07 <gavinandresen> I posted a "help sanity test" request to https://bitcointalk.org/index.php?topic=88734.0
+17:12:22 <gavinandresen> sipa: I want to pick your brain about the signrawtx API when you have a few minutes
+17:25:03 <luke-jr> sipa: What is this doing? 839c4e7 Fix initialization of inaddr_any
+17:44:14 <sipa> luke-jr: iirc that's a bugfix, but not at a computer right now
+17:44:37 <sipa> gavinandresen: i'll be back in 2-3 hours
+17:45:08 <gavinandresen> sipa: ack
+18:20:41 <gribble> New news from bitcoinrss: darsie opened issue 1491 on bitcoin/bitcoin <https://github.com/bitcoin/bitcoin/issues/1491>
+18:52:24 <luke-jr> gavinandresen: 0.6.3rc1 for Mac?
+18:52:37 <gavinandresen> luke-jr: right!  thanks for reminding me
+18:55:29 <gavinandresen> d'oh, macdeployqtplus is unhappy
+18:55:41 <luke-jr> >_<
+19:01:14 <gribble> New news from bitcoinrss: gavinandresen opened issue 1492 on bitcoin/bitcoin <https://github.com/bitcoin/bitcoin/issues/1492>
+19:42:49 <sipa> gavinandresen: back
+19:44:17 <gavinandresen> sipa: cool.  So, signrawtx has a third param in case you want to create chains of transactions that aren't yet in the blockchain/memorypool
+19:44:29 <sipa> gavinandresen: i noticed
+19:44:33 <gavinandresen> As currently implemented, that third param is just an array of serialized parent transactions
+19:44:49 <sipa> oh wait; no, i saw you adding a list of secret keys
+19:44:50 <gavinandresen> I'm wondering if it would be better to make it an array of [txid,nout,scriptPubKey]
+19:45:10 <gavinandresen> (I may be misremembering third param versus second)(
+19:45:45 <sipa> well, txid/nout/scriptPubKey is all you need, the full transaction is overkill
+19:46:29 <gavinandresen> yup.  If I make that change, it ripples through a couple of other RPC calls-- e.g. listunspent should return [txid, nout, scriptPubKey, nConfirmations]  (I think)
+19:47:23 <Eliel> no amounts?
+19:47:43 <sipa> technically, you don't need those
+19:47:47 <gavinandresen> inputs are always completely spent....
+19:48:04 <sipa> but the transaction may be invalid if you fail to provide enough worth of inputs
+19:49:38 <gavinandresen> I think I've convinced myself, [txid,n,hex_script_pubkey] is the right thing to do.
+19:50:22 <sipa> Yes, I like that better as well.
+19:50:38 <sipa> more transparent, at least
+19:50:46 <gavinandresen> To me that implies the default for reporting txOuts for gettransaction should be hex_script_pubkey.  Which brings up the whole 'decompositions' feature, which I don't like
+19:52:54 <gavinandresen> luke-jr : how upset will you be if I rip out the "decompositions" code ?   What is the use case for gettransaction with "please decompile the scripts into human-readable output" ?
+19:53:35 <gavinandresen> (the RPC interface is meant to be great for machines, not humans)
+19:58:55 <gmaxwell> gavinandresen: because humans use it to— and we do actually want power users learning the system better and becoming more powerful power users.
+19:59:40 <jgarzik> gavinandresen: historically speaking, people liked my getblock patch (dumped all fields and all tx's, including scripts) because it was readable -and- computer parseable back into useable form
+19:59:42 <gavinandresen> gmaxwell: meh.  blockchain.info/blockexplorer.com ....
+19:59:49 <gmaxwell> Its a feature that I now personally use while diagnosing transactions and such.
+19:59:59 <jgarzik> gavinandresen: but it was unconditionally decoded.  none of this "choose your own adventure" 12 types of decomposition
+20:00:02 <gmaxwell> Which are often unreliable/slow/unavailable.
+20:00:40 <gmaxwell> yea, I don't really care about the choose your own adventure crap, I only found it tolerable because both raw and human readable had usecases.
+20:00:46 <sipa> jgarzik: i have no idea what you're trying to say
+20:00:50 <gavinandresen> A decodetransaction / decodescript RPC call that takes hex-encoded crap and spits out human-readable JSON would be fine with me.
+20:01:45 <gavinandresen> Those would work better with the 'raw transaction' rpc calls, because they deal entirely with hex-encoded serialized strings.
+20:02:41 <sipa> and they would be a nice example of an RPC that doesn't need cs_main or cs_wallet :)
+20:02:51 <gmaxwell> That sounds okay to me. Being able to decode a hex encoded transaction is important before you sign the thing.
+20:03:45 <gmaxwell> It's a little less elegant from the CLI usage perspective than getting it directly through the decomp, but I think thats OKAY— as you say the primary target audience of the rpc is machines.
+20:04:18 <sipa> It does extend the usefulness of decomposition to all transactions, not just those that can be seen through getblock or gettransaction
+20:04:28 <jgarzik> true
+20:05:05 <gavinandresen> OK, my TODO is:  replace the 'decompositions' stuff with decode RPC call or calls.  And modify the rawtransaction API to deal with prior inputs as [txid, n, scriptPubKey]  (might mean some refactoring of the transaction creation code, too....)
+20:05:15 <sipa> i'm sure luke's response will be that a getblock that can decompose the transactions can save hundreds of rpc calls
+20:05:17 <jgarzik> gavinandresen: ACK
+20:05:40 <jgarzik> sipa: RPC is helpfully multi-threaded now... :)
+20:06:06 <gavinandresen> ... then we should teach the RPC code to speak JSON-RPC-2.0 and take an array of commands to execute.... (I actually wrote that code a while ago, it's not hard)
+20:06:21 <gmaxwell> sipa: no reason that a decodetransaction couldn't take 100 transactions as arugments, though there would be more (de)serialization overhead.
+20:06:43 <jgarzik> sipa: original getblock dumped -everything- in a single call, which was useful for debugging.  Mind you, I'm NOT arguing for that now...  just noting.
+20:06:49 <jgarzik> I think theymos still uses my getblock patch
+20:06:52 <sipa> i think that
+20:06:53 * helo tries to read that as dodecatransaction
+20:06:58 <gmaxwell> but realistically if you're asking for 100 things, you're able to do the darn decoding yourself.
+20:07:30 <gmaxwell> helo: 12 simultaneous outputs in one transaction confirmation!
+20:08:07 <gavinandresen> While I've got your attention:  "Reworking Bitcoin Transaction Fees"  :  https://gist.github.com/2961409
+20:13:21 <gmaxwell> gavinandresen: "meh". I full expect anyone to look at that and set the first option as high as they can. Because they'll mentally visualize missing out on a mysterious 100 BTC fee transaction otherwise.
+20:14:11 <gavinandresen> gmaxwell: hmm?   100 BTC fee would get sorted to the very top of the to-be-included list
+20:14:45 <gmaxwell> "But there might be 4000 100 BTC transactions!"  The key is that you don't know how big the excluded transaction will be.
+20:15:06 <gmaxwell> This is something that stresses senders out about fee rules. They worry that the fees might be enormous on some transaction and so they'd rather send none at all.
+20:15:47 <gmaxwell> Perhaps instead "BTC amount of lost fees which you're willing to tolerate in order to support free txn" ?
+20:16:17 <helo> 'receiver pays fees model' -- neat
+20:16:24 <gavinandresen> Huh?  Paid would always overrule free.  So if you set the "paid" space to 1MB and the free space to 100K and there WERE 1MB of paid transactions there wouldn't be room for any free ones.
+20:16:25 <gmaxwell> e.g. sum up the list of txn over the minimum fee from the _bottom_.
+20:16:57 <gmaxwell> gavinandresen: thats what I'm saying. I'm saying your proposal strongly encourages people to set that to 1MB because they can't reason about how much they'll be losing except retrospectively.
+20:17:16 <gavinandresen> I don't have a problem with that.
+20:17:54 <gavinandresen> I expect SOME people will decide that a little priority-based space is a good idea, so free transactions will eventually be confirmed
+20:18:06 <gmaxwell> I'm suggesting you can solve this by doing the test another way and have much more use of it.
+20:18:36 <gavinandresen> I still don't understand.  Either miners will want to be greedy and take as many fee-paying transactions as possible, or they won't.
+20:19:08 <gmaxwell> Instead, 'Minimum transaction fee-per-kilobyte to be considered "paid"'  'Maximum amount sum fee you're willing to miss out on to process free txn'
+20:19:24 <gavinandresen> why wouldn't the greedy miners just set that to zero?
+20:20:14 <gmaxwell> They will, the issue isn't greed its that your proposal says you can either be generous and take potentially unbounded losses, or you can be a scrooge.
+20:20:57 <helo> might as well make the default to include all transactions with fees that will fit (sorted increasing), with an option to include free transactions if there is room?
+20:20:59 <gavinandresen> minimum-fee-per-kb times kb-of-free-transactions gives that bound
+20:21:11 <helo> *decreasing
+20:22:00 <gmaxwell> gavinandresen: No it doesn't, Say the mempool has 1MB of 100 BTC fee transactions. .. every free txn you take costs you 100 BTC.
+20:23:08 <gmaxwell> I've seen this same reasoning play out with people on the sending side of fees. People running webservices being VERY anxious about paying any fees at all because they're worried they'll come back and find out they are in the red.  Even though its quite unlikely that the automatic fees will be large.
+20:23:10 <helo> default behavior of "make money please", so every wiki guide to setting up a miner doesn't start with "turn off free transactions"
+20:23:15 <gavinandresen> Ok, I propose that greedy self-interested miners set the params as:  1MB of paid transactions.  100K-max of free transactions.  "free" if paying less than 0.001 BTC/kb.
+20:23:47 <gavinandresen> They'll never lose more than 100K*0.001 BTC of potentially fee-paying transactions, but will include "free" transactions if there is room.
+20:24:23 <Diablo-D3> gavinandresen: what, enforced globally?
+20:24:24 <gmaxwell> hm. I must be misunderstanding you. Not sure where.
+20:24:30 <Diablo-D3> or can individual nodes still do whatever?
+20:24:44 <gmaxwell> oh yes, in that case they would.
+20:24:48 <gavinandresen> I'm talking default, out-of-the-box rules.  (and pulling numbers outta my ass)
+20:24:59 <Diablo-D3> gavinandresen: I'd do it this way
+20:25:17 <sipa> Diablo-D3: read https://gist.github.com/2961409 first
+20:25:18 <Diablo-D3> 4mb max, paid or unpaid, but DONT do it by fee per kb
+20:25:31 <Diablo-D3> do it fee per kb already used in the blocj
+20:25:33 <gmaxwell> Well the out of box rules should be reasonably altruistic ones.
+20:25:33 <sipa> we can't change the max block size without hardfork
+20:25:42 <Diablo-D3> oh, max is still 1?
+20:25:45 <sipa> yes
+20:25:52 <Diablo-D3> okay, then pretend I said one
+20:26:01 <gavinandresen> Increasing the block size (or not) is a separate issue
+20:26:10 <gavinandresen> (that I don't want to talk about right now)
+20:26:16 <Diablo-D3> sort all possible tx by fee per kb, and just start with the cheapest ones and ramp up the fee as you fill the block
+20:26:43 <Diablo-D3> so, if you have, like, room for 10 tx in our fictional micro-block example chain
+20:26:44 <gmaxwell> gavinandresen: I don't expect anyone to set that 1MB number to anything smaller.  Which then also means you'll get weird outcomes like processing 0.0001 transaction spam over high priority free txn.
+20:27:15 <gmaxwell> Which I don't think even fairly greedy miners want.
+20:27:15 <Diablo-D3> 0% fee, 10% fee, 20% fee, 30% fee, etc
+20:27:20 <gribble> New news from bitcoinrss: jgarzik opened pull request 1493 on bitcoin/bitcoin <https://github.com/bitcoin/bitcoin/pull/1493>
+20:27:35 <gavinandresen> gmaxwell: set the "free" threshold to something reasonable and The Right THing happens
+20:27:36 <Diablo-D3> so only large blocks require extra high fees
+20:27:41 <gmaxwell> or basically, the minimum-which-is-considered-a-fee doesn't actually encapsulate the priority vs fee tradeoff.
+20:28:13 <Diablo-D3> my idea would end up making priority queues
+20:28:32 <Diablo-D3> low priority transactions would get, say, 10% of a block (assuming we have 10 priority queues)
+20:28:42 <gavinandresen> gmaxwell: I'm not following.  If a miner set:  1MB paid.  100K free.  "free" threshold 0.001 BTC then it seems to me all the right things happen.
+20:28:57 <Diablo-D3> high priority transactions would pay ten times more fees per kb but almost always get into a block
+20:29:19 <Diablo-D3> yes/no?
+20:30:20 <gavinandresen> Diablo-D3: I don't see how a user or their software would figure out what fee to pay to know whether or not they have a good chance of getting into the next block or two.
+20:30:32 <Diablo-D3> gavinandresen: make a gui that lists priority
+20:30:47 <Diablo-D3> gavinandresen: low medium high guaranteed
+20:31:02 <Diablo-D3> you pay the fee no matter what even if you would have gotten into a free slot because of low contention
+20:31:05 <gmaxwell> gavinandresen: at 0.001/block the miner potentially walks on 4BTC in fees. So I think people would set it lower than that. With it set lower than that, its cheap to crowd all the free txn out of a block just for burn-the-world purposes.
+20:31:43 <Diablo-D3> default rules could split the blocks into 4, 250kb free, 250kb low, 250kb medium, 250kb high
+20:32:06 <gavinandresen> Huh?  0.001 BTC/k times 100K free-transaction-space would be losing out on 0.1 BTC
+20:32:22 <Diablo-D3> high can spill over into medium, medium into low, low into free, but not the reverse
+20:33:08 <gavinandresen> Diablo-D3: I think you're overcomplicating it.  All most users care about is "fast" or "free"
+20:33:46 <gmaxwell> gavinandresen: say there are 4000 very very low priority transactions in the queue with 0.001 fees. And enough high priority zero fee transactions above them to completely keep the fees out of the block. You'd lose out on 4BTC. (assuming a maximum 4k txn in a block, which is vaguely right)
+20:34:26 <Diablo-D3> gavinandresen: well
+20:34:35 <Diablo-D3> its currently wrong to have a value in the prefs like it does now
+20:34:57 <Diablo-D3> gmaxwell: thats vs my example? doesnt work
+20:34:58 <gavinandresen> gmaxwell: ah, right, I sit corrected.
+20:35:01 <Diablo-D3> because priority is fees.
+20:35:08 <Diablo-D3> the more fee you pay, the higher priority you are
+20:36:00 <sipa> sure, i'd rather include a 1 MB transaction that pays 0.1 BTC than 1000 1 kB transactions that pay 0.01 each
+20:36:24 <gavinandresen> gmaxwell: that scenario seems pretty far-fetched, though.
+20:36:28 <gmaxwell> gavinandresen: thats why I was suggesting an alternative of "how much are you willing to lose per block to support free txn"  even if you set that to zero you'd still process some because there still would be some fee floor under which you would consider feed transactions free.
+20:36:38 <Diablo-D3> sipa: its per kb though
+20:36:54 <gmaxwell> gavinandresen: it absolutely is, I'm not suggesting that its likely. I'm saying that the possibility will encourage irrational settings because people are anxious about 'losing money'.
+20:37:40 <Diablo-D3> so 1mb that pays 0.1 btc is a hundred times less than 1000kb of 0.01 each
+20:38:16 <Diablo-D3> so I dunno
+20:38:19 <Diablo-D3> maybe Im overcomplicating it
+20:38:26 <Diablo-D3> just sort all tx by fee/kb
+20:38:42 <Diablo-D3> and allow 100% free blocks by default
+20:38:45 <gavinandresen> I really like the simplicity of "this chunk of the block is reserved for fee-paying transactions.  I'll take them in order of fees paid."   And "if there's any space leftover, I'll take this many other transactions, sorted by priority."
+20:38:54 <Diablo-D3> gavinandresen: I dont
+20:39:03 <Diablo-D3> because it doesnt lead to people trying to outbid people for the space
+20:39:04 <gavinandresen> Adding fees-paid to the priority calculation might be a good idea.
+20:39:19 <Diablo-D3> so having a priority that is ONLY fee/kb seems to be the best bet
+20:39:20 <Diablo-D3> its what we want
+20:39:23 <gavinandresen> Diablo-D3: huh?  sure it does, the fee-paying space is up for bid
+20:39:34 <Diablo-D3> gavinandresen: yes, but why isnt ALL the space up for bid?
+20:39:40 <Diablo-D3> why is any of it avail for free only?
+20:39:48 <Diablo-D3> the market itself should set the price
+20:39:58 <Diablo-D3> if everyone doesnt want to pay, then we have zero fee blocks
+20:40:03 <gavinandresen> Diablo-D3: could be, set max kilobytes of fee-paying transactions to 1Meg
+20:40:03 <gmaxwell> gavinandresen: I'm not suggesting anything much more complicated: "The block is filled wiht fee paying transactions in order of fees, but I'll replace the X BTC lowest fee transactions with transactions ordered by priority instead"
+20:40:07 <Diablo-D3> if everyone wants to pay exorbant costs, then we have high fee blocks
+20:40:12 <gmaxwell> s/wiht/with/
+20:40:19 <Diablo-D3> gavinandresen: yeah but we're arguing defaults
+20:40:34 <gavinandresen> gmaxwell: ok, got it.  I like that.
+20:40:37 <Diablo-D3> I personally can do whatever I want
+20:40:46 <Diablo-D3> such as ripping out all the priority code and sort by fee/kb.
+20:40:50 <gmaxwell> (and that with same augmentation that fees under some value are taken to be zero for the calculation)
+20:41:06 <Diablo-D3> we shouldnt sort by things like age of inputs or total amount or anything
+20:41:10 <gavinandresen> Diablo-D3: the "knobs" i'm proposing would allow you to do exactly that
+20:41:18 <Diablo-D3> make everyone pay per kb since thats what our most expensive thing
+20:41:23 <Diablo-D3> nothing costs more than the kb.
+20:41:45 <Diablo-D3> even computation time means nothing now
+20:41:49 <gmaxwell> gavinandresen: WRT dust spam, we need fixes in the coin selection code if you want to remove that. Right now we have a dos vulnerability — litecoin has a crazy kludge to fix it.
+20:41:57 <gavinandresen> Diablo-D3: ... you still need a minimum fee to be considered 'paying' to avoid an asshat filling up blocks with spam
+20:41:58 <Diablo-D3> its growing a thousand times faster than our harddrive space is
+20:42:02 <Diablo-D3> gavinandresen: no
+20:42:17 <Diablo-D3> gavinandresen: because if I sort by fee/kb, most blocks will have NO free tx in them eventually
+20:42:42 <gavinandresen> sigh.  I attach a 1-satoshi fee to my spam and your sort now happily includes them....
+20:42:51 <Diablo-D3> thats not what I meant.
+20:42:58 <Diablo-D3> ifs not free vs not free
+20:43:04 <Diablo-D3> its a linear scale of how much you want to pay
+20:43:09 <Diablo-D3> with no minimum or maximum
+20:43:16 <gmaxwell> gavinandresen: is there a way we can express the "minimum fee to be considered non zero" which won't result in fair numbers of people ignorantly setting it to 0?
+20:43:35 <Diablo-D3> so if everyone pays 0.01btc per kb except the spammer, and we max the blocks out every single time with 0.01btc per kb tx, then the spammer cant spam
+20:44:01 <Diablo-D3> or at least, if he wants to spam, then he pays 0,01 btc per kb like everyone else
+20:44:07 <Diablo-D3> which then the market goes to 0.02btc per kb
+20:44:07 <gavinandresen> gmaxwell: good question-- that's the downside of letting people twiddle the knobs, they might be idiots
+20:44:22 <gmaxwell> gavinandresen: maybe express it as a fraction of the fees in the prior block and not let them set it under 1?
+20:44:34 <Diablo-D3> gmaxwell: fraction of fees over the past 100.
+20:44:38 <gmaxwell> Not just idiots. It's not obvious that "0" is really bad.
+20:45:09 <gmaxwell> gavinandresen: E.g. "I'm super generous, so I consider any fee to be a fee!"  or "I'm really poor, every cent counts!"  without really thinking through the implications.
+20:45:20 <Diablo-D3> "send with no fee" "send with low (half of average)" "send with medium (average)" "send with high (twice average)"
+20:45:46 <Diablo-D3> and then the reverse "allow % maximum of each"
+20:46:01 <Diablo-D3> so a guy really could allow 100% free
+20:46:09 <Diablo-D3> or set free, low, and medium to 0
+20:46:26 <Diablo-D3> or hell
+20:46:28 <Diablo-D3> set all four to 0
+20:46:30 <Diablo-D3> and mine with no tx
+20:49:52 <Diablo-D3> gavinandresen: seriously, if someone wants to do that, whats wrong with that
+20:51:48 <gavinandresen> it's anti-social behavior that I think should be discouraged.
+20:52:08 <gavinandresen> ... other miners should be encouraged to discourage those blocks.
+20:52:11 <Diablo-D3> gavinandresen: okay lets try this differently
+20:52:15 <gavinandresen> in my humble opinion.
+20:52:16 <Diablo-D3> 1mb is the max, right?
+20:52:19 <gavinandresen> yup
+20:52:26 <Diablo-D3> take the average usage over the past 100 blocks
+20:52:37 <gavinandresen> usage?
+20:52:41 <Diablo-D3> usage of the 1mb
+20:52:42 <gavinandresen> you mean block size?
+20:53:02 <gavinandresen> ok
+20:53:11 <Diablo-D3> then let 100% average usage be 1btc in fees per 1mb (or 0.001 per kb)
+20:53:26 <Diablo-D3> and then make that the fee that is both sent and required by default nodes
+20:53:30 <gavinandresen> why is 1btc in fees the right number?
+20:53:38 <Diablo-D3> its nice and even.
+20:53:41 <gavinandresen> nack
+20:54:05 <sipa> you just said you wanted block space price to be determined by the market
+20:54:07 <Diablo-D3> lets say the past 100 blocks were 10%, the average fee would be 0.1 BTC per 1mb
+20:54:16 <Diablo-D3> sipa: yes but gavin said it was wrong
+20:54:19 <Diablo-D3> so Im trying a new idea
+20:54:30 <sipa> you don't sound very consistent
+20:54:37 <Diablo-D3> sipa: Im trying out ideas here
+20:54:58 <Diablo-D3> gavinandresen: it gets rid of the knobs and it scales the fees with usage
+20:55:01 <sipa> yes, you're just coming up with things before thinking them through, while other people here are discussion some well-formed plan
+20:55:14 <Diablo-D3> sipa: shush, Ive had this on a backburner for awhile
+20:55:26 <sipa> i'm going to shut up
+20:55:38 <Diablo-D3> gavinandresen: spammers cant spam for very long before it starts dragging the average usage up
+20:56:05 <Diablo-D3> and people dont have to set fee because the network sets it dynamically
+20:56:30 <gavinandresen> Diablo-D3: I'm with sipa.  Write up a counter-proposal so I can see it all at once.
+20:58:15 <gavinandresen> gmaxwell: so if we go with "maximum BTC of transactions to replace with priority-sorted-free-transactions", the knobs would be....
+20:59:49 <gavinandresen> uh....    sort all transactions by fee, chop the list when you get to 1MB...  still need to avoid relaying/considering obvious spam (close-to-no-fee/low-priority)
+21:02:01 <gmaxwell> gavinandresen: I just commented on the gist.
+21:02:15 <gmaxwell> Instead I suggest "Maximum amount of BTC to give up in order to process transactions in order of priority: M". The algorithm would be:
+21:02:18 <gmaxwell> Set (for the purpose of selection) all fees below the amount/kb to be considered a fee to zero.
+21:02:21 <gmaxwell> Order transactions by fee per kb. Stop when you hit maximum size.
+21:02:24 <gmaxwell> Go backwards and remove M BTC in fees worth of transactions.
+21:02:26 <gmaxwell> Add transactions in order of priority, stopping when the block is full or when the maximum amount of 0 fee transaction data is hit.
+21:06:15 <gavinandresen> gmaxwell: I like it.
+21:09:44 <gmaxwell> Note that you might just add back the same txn you just removed.. if they happened to have high priority. So it's only a maximum lost. This means it's also reasonably safe to set the option high.
+21:10:50 <gavinandresen> I wonder if jgarzik has a comment, he was looking at benchmarking/optimizing the block creation code today, yes?
+21:13:36 <Diablo-D3> gavinandresen: well, whatever you guys go with, it has to be simple to use
+21:25:19 <BlueMatt> gmaxwell: I was under the impression that was always kinda the plan...anyway, Ive always thought it would work
+21:26:26 <gmaxwell> BlueMatt: hm?   I'm just clarifying that the 'remove' in my algorithim didn't mean don't mine them at all.
+21:30:33 <BlueMatt> gmaxwell: no, the idea that we will always keep around a free tx area and let miners chose how big (or in this case how much) it is
+21:30:48 <BlueMatt> and other than that just sort by fee
+21:31:18 <BlueMatt> aside from getting really complicated, I kinda always assumed that was the idea
+21:32:25 <gmaxwell> BlueMatt: The problem with 'free txn area' as a 'minimum' is that it makes it hard to reason about how much fees you're missing out on.  E.g. you could potentially lose a billonity bitcoins. That encourages people to set it to zero if you make it easy to set.
+21:33:00 <BlueMatt> gmaxwell: agreed, size in btc is much better
+21:38:21 <gmaxwell> If I think a bit harder perhaps I can figure out how to make the amount closer to the amount you will lose (instead of just a maximum) without making the algorithim terribly complicated.
+21:39:31 <gmaxwell> ah. I've got it.   "sort by fee/kb, then replace txn one at a time from he bottom using txn from the top of the priority sorted list until your lost fee =M or you've hit the maximum amount of free txn"
+21:42:17 <BlueMatt> as long as its not individual txn, but txn groups, yep
+21:42:18 <gavinandresen> Do we need the 'max amount of free txn' knob?
+21:42:43 <BlueMatt> I dont think so, just "max Im willing to lose" should cover it imho
+21:42:59 <gavinandresen> I think so, too.
+21:43:40 <gmaxwell> I only left it in my description because I thought some people who want to fight chain bloat might want to turn it down.
+21:43:51 <gmaxwell> I don't feel strongly that its needed however.
+21:45:51 <BlueMatt> ok...lets see, how do spv nodes with the new filter* stuff get average fee/kb over last n blocks?
+21:46:07 <sipa> they can't
+21:46:15 <gavinandresen> block fees are easy, they're in the coinbase txout
+21:46:18 <sipa> unless they want to trust some full node to tell them
+21:46:18 * BlueMatt is thinking putting it in coinbase
+21:46:40 <gavinandresen> e.g. if the last block was 100K and got a 50.01 BTC reward, you know there was 0.1 fees for 100KB
+21:46:44 <gavinandresen> 0.01
+21:47:01 <BlueMatt> gavinandresen: ignore free tx stuff then?
+21:47:03 <sipa> yes, but you cannot do any measurement of how long it takes for a tx to be include
+21:47:06 <sipa> d
+21:47:31 <BlueMatt> sipa: if you pay avg, its a pretty safe bet you will be in the next block?
+21:47:33 <gavinandresen> sipa: right.  SPV nodes need to rely on somebody else to tell them, I think
+21:47:57 <gmaxwell> Client behavior I feel pretty meh about. We need to get replacement working. Nothing automatic is going to work great.
+21:48:01 <sipa> BlueMatt: i think that may be serious overkill someday
+21:49:02 <BlueMatt> Id think avg would be serious overkill, yea.  But if you do the lowest, or low percentile, it just encourages a downward fee spiral
+21:49:17 <gmaxwell> If people start automatically paying the mean,  MinerEconomicus will start mining 100 BTC fee txn in his own blocks. (and hoping he doesn't get orphaned. ;) )
+21:49:18 <BlueMatt> plus then you'd need to trust a full node
+21:50:07 <yellowhat> does anyone know which protocol electrum currently uses for communication with the server?
+21:50:09 <yellowhat> is it the "stratum" protocol already?
+21:50:14 <gavinandresen> miners trying to influence the system is why I think watching the memory pool is the only reliable way to figure it out
+21:50:25 <BlueMatt> and for spv nodes?
+21:50:41 <gavinandresen> spv nodes will subscribe to a fee-reporting service that they trust, I think
+21:50:46 <gmaxwell> miners can influence the memory pool too..
+21:51:33 <gmaxwell> I suppose looking at txn which _aren't_ getting included which you consider valid is probably pretty good.
+21:51:38 <gavinandresen> but influencing the memory pool seems to me to be a lot costlier-- you'd have to submit large-fee transactions and then hope you mine them
+21:53:00 <gmaxwell> e.g. sort the memory pool by fee. When a block comes, whats the highest fee that didn't make it in?  ... now median that over the last N blocks.
+21:53:37 <gmaxwell> (or fit some logistic model to it— so you get a probability out)
+21:53:44 <gavinandresen> gmaxwell: experimentation/data is needed, and I think it might take a couple of iterations to get it close to right
+21:55:06 <gmaxwell> In general I'm cautious about using transactions which get _in_ to blocks right away because that gets influenced by invisible agreements. But I think stays out is better, because invisible agreements to keep txn out are not above board at all and hopefully won't exist in any quantity.
+21:55:17 <gmaxwell> (and they would be futile because to keep something out everyone must agree)
+21:55:54 <gavinandresen> gmaxwell: excellent insight
+21:56:07 <gavinandresen> ... that's why we pay you the big bucks
+21:56:16 <gmaxwell> I was just about to say that. HAHA
+21:57:21 <gmaxwell> How to convert stays out data into an amount is an open question. But I can crunch some numbers on that once I figure out how to mesaure it.
+22:07:15 <jgarzik> drat, just missed gavin
+22:08:59 <CluckCreek> I'm hoping to release a software project soon and I want some legal advice, I was wondering if anyone here had consulted an attorney they would recommend for bitcoin-related things?
+22:19:55 <gmaxwell> sipa: were you thinking of hardcoding some onionseeds in the tor support eventually?
+22:20:08 <sipa> gmaxwell: yes
+22:20:20 <sipa> though not before there are few decent ones
+22:24:41 * jgarzik wonders if there is a portable interface for querying TXT records
+22:26:09 * sipa doubts there is any portable interface to DNS at all
+22:26:25 <sipa> except getaddrinfo and predecessors
+22:26:30 <Eliel> CluckCreek: you'll have better luck on bitcointalk.org I think.
+22:31:19 <CluckCreek> Would I still be restricted to the newbie forum when I register?
+22:31:30 <sipa> i believe so
+22:32:33 <galambo> bitcoin lawyer :) heh
+22:33:13 <CluckCreek> I know, I thought I'd at least give it a shot. :)
+22:56:02 <jgarzik> gmaxwell: one wonders if the tx.ConnectInputs() call in the CreateNewBlock() callchain isn't redundant?  we are iterating through the mempool, whose members IIUC must have passed ConnectInputs checks
+23:00:06 <sipa> jgarzik: there are some cases where transactions can end up in the mempool that conflict with the blockchain or with eachother, iirc
+23:00:11 <sipa> TD discovered that some time ago
+23:00:52 <jgarzik> sipa: that sounds... odd
+23:01:09 <sipa> maybe the solution is to more strictly enforce that invariant on the mempool better
+23:01:19 <sipa> jgarzik: it's not very likely, it require some reorganisations
+23:02:06 <jgarzik> sipa: hrm.  reorg does not sort into mapOrphans vs. mempool, but just tosses everything into mempool?
+23:03:01 <sipa> i can't remember the details
+23:03:12 <jgarzik> I suppose it must toss them into mempool, otherwise mapOrphans code could throw away transactions
+23:04:03 <jgarzik> thus, mempool requires ConnectInputs upon entry from outside world, but reorg hack might pollute mempool with orphans
+23:04:18 <jgarzik> I guess ConnectInputs is not redundant in CreateNewBlock, then, alas
+23:04:52 <maaku> well, sounds more like the reorg code needs to be fixed
+23:05:28 <sipa> iirc it required two reorganisations and a double spend in between to cause the issue
+23:06:34 <jgarzik> "fixing" reorg to not toss orphans into mempool would require special orphan-from-reorg handling inside mapOrphans, because mapOrphans code randomly deletes orphans if it exceeds a certain size, for anti-DoS reasons.  The ugly hack is understandable... you don't want a big reorg to kick in anti-DoS code
+23:06:59 <jgarzik> thus, orphans in mempool
+23:07:05 <maaku> i see
+23:11:24 <cande> which URI scheme does bitcoin use?
+23:11:59 <sipa> ;;google BIP 0022
+23:12:00 <gribble> BIP 0022 - Bitcoin: <https://en.bitcoin.it/wiki/BIP_0022>; Talk:BIP 0022 - Bitcoin: <https://en.bitcoin.it/wiki/Talk:BIP_0022>; Category:BIP - Bitcoin: <https://en.bitcoin.it/wiki/Category:BIP>
+23:12:05 <sipa> cande: ^
+23:12:18 <sipa> ow
+23:12:21 <cande> cool, thnx
+23:12:21 <sipa> ;;google BIP 0021
+23:12:22 <gribble> BIP 0021 - Bitcoin: <https://en.bitcoin.it/wiki/BIP_0021>; Category:BIP - Bitcoin: <https://en.bitcoin.it/wiki/Category:BIP>; Category:Developer - Bitcoin: <https://en.bitcoin.it/wiki/Category:Developer>
+23:12:24 <sipa> that ^
+23:12:31 <cande> oh.,
+23:12:33 <cande> :)
+23:12:52 <cande> since when did bitcoin change to bip 0021 =
+23:12:52 <cande> ?
+23:15:19 <sipa> "change" ?
+23:15:51 <sipa> BIP's are just proposed improvements; people agree with them or they don't; some implementations choose to follow some if they like
+23:16:15 <cande> ah
+23:16:44 <cande> does bitcoin-qt apply to Bip 0021?
+23:17:17 <sipa> on linux it does
+23:17:30 <sipa> there were issus with the uri handling on osx and windows
+23:17:52 <sipa> though windows will most likely be supported by 0.7.0 when it is release
+23:18:13 <sipa> d
+23:19:02 <cande> :)
+23:19:15 <cande> mm so nice!
+23:19:29 <BlueMatt> q
+23:19:50 <BlueMatt> oops, sorry
+23:21:42 <gmaxwell> sipa: I have my new hidden service bitcoin node up: bun5vdg2agmaxwell.onion:8333 it should be working now.
+23:23:39 <cande> gnight
+23:23:46 <sipa> gmaxwell: there is a small chance my crawler will notice it
+23:24:59 <doublec> does onlynet=tor cause the node to only distribute the tor node informationvia addr and not pass on non-tor addresses to peers?
+23:25:39 <sipa> doublec: not related; -onlynet is about which networks it connects to
+23:26:20 <doublec> sipa: ok thanks
+23:26:55 <sipa> doublec: if you pass -externalip=, it will not attempt to detect other local addresses
+23:27:04 <sipa> doublec: so it certainly won't pass any on
+23:27:17 <gmaxwell> I thought it passed on foreign ones but not many?
+23:27:39 <sipa> gmaxwell: i mean *local* addresses
+23:27:49 <sipa> it does relay other addresses it hears about
+23:32:21 <doublec> how does the a node on tor bridge to the real network? Does some node on it not use onlynet=tor so it can receive connections to the non-tor world and other onlynet=tor nodes rely on these existing?
+23:33:53 <gmaxwell> doublec: if you're using -proxy  without onlynettor you'll connect to both hidden services and IPv4 nodes via exits, and thus bridge.
+23:34:21 <sipa> and you can be reachable on both networks too
+23:34:23 <gmaxwell> also, there are nodes connected to both directly. E.g. mine is like that.
+23:34:54 <doublec> ok thanks. I've been using onlynet=cjdns modelled after the tor/i2p stuff and wanted to make sure I understood things correctly
+23:39:39 <jrmithdobbs> gmaxwell: i should really setup my public node to bridge tor
+23:45:10 <gmaxwell> jrmithdobbs: it'll be somewhat easier when we pull the hidden services patch.
+23:49:23 <gmaxwell> sipa: er.. my onion address is bun5vdg2agmaxwell.onion it's configured correctly... but
+23:49:26 <gmaxwell> 06/20/12 23:11:50 AddLocal(bun5vdg2agmaxwel.onion:8333,6)
+23:49:30 <gmaxwell> (one l instead of two)
+23:50:12 <sipa> heh
+23:51:49 <jrmithdobbs> gmaxwell: ah, i thought you were saying that was pulled, that's what i've been waiting for
+23:52:06 <sipa> gmaxwell: sure? it's supposed to be 16 characters
+23:52:10 <sipa> gmaxwell: you claim yours is 17
+23:52:20 <gmaxwell> !
+23:52:22 <gmaxwell> lemme check
+23:53:14 <gmaxwell> hm. well shallot gave me bun5vdg2agmaxwell.onion
+23:53:23 <gmaxwell> lemme see if I can get tor to write it out.
+23:53:36 <sipa> gmaxwell: .../service_dir/hostname
+23:53:46 <sipa> same place the secret key is in
+23:54:44 <gmaxwell> right but I'd written that with the shallot output.
+23:54:53 <gmaxwell> well crap— some crazy shallot bug!
+23:54:59 <gavinandresen> sipa: running as a hidden service worked nicely once I set the obscure Vidalia option not to randomize the SOCKS port
+23:55:26 <sipa> gavinandresen: gotten any incoming connections?
+23:55:43 <gavinandresen> I'll fire it up again and check....
+23:55:56 <gmaxwell> sipa: well nevermind then!
+23:56:14 <gmaxwell> apparently my hidden service address is b4ymclq6qeh4um3q.onion ... /me goes to fix shallot
+23:56:41 <sipa> gavinandresen: my crawler didn't ever see any onion node except my own, so i doubt any onion addresses are circulating on the p2p net
+23:56:56 <jrmithdobbs> i've never seen one
+23:57:22 <jrmithdobbs> i've not been looking for them, though, either
+23:58:44 <sipa> i've been hunting a bug for hours now... a txindex entry is written to blkindex.dat, it is never deleted, but it can't be found afterwards :(
+23:59:14 <sipa> hmmm, maybe the db transaction where it gets written is aborted
+23:59:55 <gmaxwell> okay.. shallot consistently writes onion addresses that are too long.

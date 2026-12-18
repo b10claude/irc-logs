@@ -1,0 +1,258 @@
+00:17:32 <cfields> NicolasDorier: hmm, I hadn't seen your hash cache stuff yet
+00:18:01 <cfields> I had been working on something very similar for the purpose of making the sigcache lock free
+00:18:09 <cfields> (after seeing morcos's numbers and discussing with jeremyrubin)
+00:19:07 <NicolasDorier> cfields: why is it so important to be lock free ?
+00:19:10 <cfields> I was going to wait to discuss with Jeremy since it was his idea, but I suppose I should push it up now for discussion. It'd be a shame if we collided with eachother and missed out on the possible speedup
+00:19:44 <cfields> NicolasDorier: it's not, but morcos reported very significant lock contention with 16 cores. and it's not actually necessary to lock it
+00:20:34 <NicolasDorier> for the cached hash make, the lock is tacken very briefly for a lookup in a map
+00:20:40 <cfields> NicolasDorier: sec, I'll push up my (not-fully-vetted) work
+00:20:41 <NicolasDorier> cached hash map
+00:20:47 <NicolasDorier> ok
+00:25:49 <cfields> NicolasDorier: https://github.com/theuni/bitcoin/tree/sigcache-speedup
+00:26:13 <cfields> NicolasDorier: much of it is quite similar to your work :)
+00:27:38 <cfields> NicolasDorier: if i can convince morcos to bench that and there's no real improvement, I'll drop it. Otherwise, we might want to merge approaches a bit
+00:28:16 <sipa> alternatively, for just this, we can just comoute the 3 cached hashes before doing any validation
+00:28:21 <NicolasDorier> oh cool I'll take a look, in my PR I have a benchmark code if you need
+00:28:24 <sipa> and then not have any locking at all
+00:28:26 <NicolasDorier> we can compare easily
+00:30:55 <cfields> that also has the advantage of making the sigcache usable by libbitcoinconsensus in a way that's thread-friendly, but I'm not sure how necessary/desirable that is
+00:31:41 <NicolasDorier> cfields: are we talkign about the same thing ? I was talking about midhash caches of segwit, not sig cache in fact 
+00:31:48 <cfields> NicolasDorier: that's great. Sorry for not poking at it further before chiming in, making dinner atm. I'll review yours more carefully tomorrow
+00:31:50 <NicolasDorier> looking at your PR you are on the sig cache
+00:32:35 <cfields> NicolasDorier: yes, we're talking about different things. But I think we may want to approach them the same way.
+00:33:02 <NicolasDorier> ah yes indeed I'll check that. 
+00:34:26 <cfields> like I said, I just took a quick glimpse and wanted to push it up for discussion before it was too late. I'll have a good look at the hash cache tomorrow :)
+00:35:10 <cfields> bbl
+00:36:25 <NicolasDorier> cool thanks !
+00:47:06 <morcos> NicolasDorier: cfields: jeremyrubin: I'm happy to bench anything. 
+00:47:59 <morcos> What I've been working with so far is just a very small change to sigcache that does the erases at the end of block validation (since thats the only thing we need the lock for) and i'm using a boost lock free queue for that
+00:48:15 <morcos> of course it would be easy'ish to make a custom version
+00:49:09 <morcos> jeremy has been hard at work at removing the locking from checkqueue.  i know at least that the time to finish connecting all the transactions (and populating the checkqueue) is much slower due to lock contention..  so its a guess that possibly there is a lot of improvement in the actual validation too
+00:49:24 <morcos> cfields, if your code is ready i'm happy to try that out tomorrow
+00:50:51 <morcos> i've combined this with an approach to keep an always hot CCoinsViewCache on top of pcoinstip instead of creating a new view in ConnectBlock.  This both saves a lot of copying if things are already in pcoinstip and serves to keep things loaded from disk.
+00:51:39 <morcos> I do this by running CreateNewBlock once every 30 seconds.  and then pulling into that hot cache the inputs that would be needed to validate that block
+00:53:34 <morcos> I think this makes it unnecessary to ever have a dbcache bigger than about 300M (although you need up to about 150M additional for the hot cache, but some of that memory you would have been using anyway in block validation)
+00:55:10 <CodeShark> there seems to be a phishing attack going on where you get an email that seems to come from xapo and you can get 10 bitcoins immediately if you download and install a wallet
+00:55:21 <CodeShark> where by wallet, I mean malware
+00:55:40 <morcos> cfields: here is what i have been using: https://github.com/morcos/bitcoin/commit/3e8a10aa78a8a84a44eca9350178ecf7c308c21c
+00:57:56 <NicolasDorier> morcos: is there some kind of free lock map so I can get rid of lock in my hash cache map ?
+00:58:22 <NicolasDorier> ah also, those cache objects might find their way in libconsensus, we'll be able to reference boost ?
+00:58:48 <morcos> NicolasDorier: i don't think boost is the right end decision, and i think lock free coding is beyond the level i feel very comfortable doing myself
+00:58:59 <morcos> so thats why i'm offering to test other peoples implementations
+00:59:11 <morcos> but my goal here is to optimize current bitcoin core performance
+00:59:20 <morcos> how we make that work with libconsensus is a bit of a separate issue
+01:00:12 <morcos> without seeing a design document or us all agreeing on a roadmap for libconsensus, i don't feel able to help with that.  i've been saying that for a long time now.  i think its a worthy goal, but approaching piecemeal like this is frustrating.
+01:04:19 <cfields> morcos: mine's a little different....
+01:05:05 <cfields> morcos: jeremy made the observation that we only ever work with the sigcache from one thread at a time. ignoring the fact that _that_ thread spawns threads that trample on eachother
+01:05:48 <cfields> so the idea is for each of the workers to return what they would have cached, then batch cache/uncache after each block
+01:06:35 <morcos> cfields: thats what that commit i showed you does
+01:06:37 <cfields> rather, the workers return a list of cache hits/misses. the caller can then add the misses and optionally purge the hits (as in the case of connecting a real block)
+01:06:45 <morcos> you dont' actually cache anything in validation
+01:06:48 <morcos> its only uncaching
+01:07:00 <morcos> you dont' add misses in validation
+01:07:08 <morcos> only in ATMP, which isn't multithreaded
+01:07:19 <morcos> although good to make that work so we can make ATMP multi threaded
+01:07:30 <morcos> anyway, is that branch you have something thats ready to be tested
+01:07:34 <morcos> thats easy enough for me to do
+01:08:47 <morcos> got to go, will be online tomorrow
+01:09:09 <cfields> morcos: hmm, ok, I'll reread when I'm not preoccupied. I just saw it setting from get()
+01:09:37 <cfields> morcos: that'd be great, thanks. I'll read yours more carefully along with NicolasDorier's
+01:10:30 <NicolasDorier> cfields: wait tomorrow for reviewing my PR, I'm changing some stuff I got from sipa's feedback
+01:15:30 <cfields> NicolasDorier: roger
+01:16:08 <cfields> morcos: ah, heh, the diff threw me off
+01:57:41 <GitHub165> [bitcoin] NicolasDorier opened pull request #8422: Cache hashes (master...cachedhashes2) https://github.com/bitcoin/bitcoin/pull/8422
+01:58:36 <GitHub146> [bitcoin] NicolasDorier closed pull request #8259: Hash Cache (master...cachedhashes) https://github.com/bitcoin/bitcoin/pull/8259
+01:58:47 <NicolasDorier> cfields: when you feel like reviewing cached hashes : https://github.com/bitcoin/bitcoin/pull/8422 
+03:00:38 <GitHub111> [bitcoin] fanquake opened pull request #8423: [depends] expat 2.2.0, ccache 3.2.7 (master...expat-ccache-jul) https://github.com/bitcoin/bitcoin/pull/8423
+03:01:40 <fanquake> morning
+05:13:07 <luke-jr> jtimon: the issue is entirely giving bad advice to miners. regardless of what they might or might not configure in the end, we should not give bad advice
+05:13:37 <luke-jr> (btw, I see no reason the performance "hit" of using maxsize would be greater than the performance hit of using 0.13 over 0.12..)
+06:06:27 <GitHub151> [bitcoin] PrinceofOrange opened pull request #8424: merge (0.8...master) https://github.com/bitcoin/bitcoin/pull/8424
+06:08:33 <GitHub87> [bitcoin] laanwj closed pull request #8424: merge (0.8...master) https://github.com/bitcoin/bitcoin/pull/8424
+06:09:59 <luke-jr> O.o
+06:12:53 <wumpus> yes that's the only possible response - this seems deliberate spammyness, not merely an accident
+06:21:37 <GitHub182> [bitcoin] laanwj pushed 3 new commits to master: https://github.com/bitcoin/bitcoin/compare/ad087638ee48...842bf8d2c5af
+06:21:38 <GitHub182> bitcoin/master 1de2a46 Suhas Daftuar: Ignore GETBLOCKTXN requests for unknown blocks...
+06:21:38 <GitHub182> bitcoin/master 1d06e49 Suhas Daftuar: Ignore CMPCTBLOCK messages for pruned blocks...
+06:21:39 <GitHub182> bitcoin/master 842bf8d Wladimir J. van der Laan: Merge #8408: Prevent fingerprinting, disk-DoS with compact blocks...
+06:21:47 <GitHub16> [bitcoin] laanwj closed pull request #8408: Prevent fingerprinting, disk-DoS with compact blocks (master...cb-misbehaving) https://github.com/bitcoin/bitcoin/pull/8408
+06:28:39 <GitHub2> [bitcoin] laanwj pushed 1 new commit to 0.13: https://github.com/bitcoin/bitcoin/commit/b7e201181bcc0f6328e0a499803f1dbb2c2dbd28
+06:28:39 <GitHub2> bitcoin/0.13 b7e2011 Suhas Daftuar: Prevent fingerprinting, disk-DoS with compact blocks...
+07:50:47 <GitHub65> [bitcoin] laanwj pushed 1 new commit to 0.13: https://github.com/bitcoin/bitcoin/commit/b06808c58eb7a997c42b55cba63688aec448a0ea
+07:50:47 <GitHub65> bitcoin/0.13 b06808c Wladimir J. van der Laan: doc: Release notes update for rc2
+07:56:48 <GitHub72> [bitcoin] laanwj pushed 1 new commit to 0.13: https://github.com/bitcoin/bitcoin/commit/ced6c940da35fcf33160d1c7f2f54a99dc7eedb1
+07:56:48 <GitHub72> bitcoin/0.13 ced6c94 Wladimir J. van der Laan: qt: Translations update pre-rc2
+08:35:36 <wumpus>  * [new tag]         v0.13.0rc2 -> v0.13.0rc2
+09:29:25 <GitHub55> [bitcoin] laanwj pushed 4 new commits to master: https://github.com/bitcoin/bitcoin/compare/842bf8d2c5af...b77bb95b3cb4
+09:29:26 <GitHub55> bitcoin/master 755aa05 Cory Fields: httpserver: use a future rather than relying on boost's try_join_for
+09:29:26 <GitHub55> bitcoin/master d3773ca Cory Fields: httpserver: explicitly detach worker threads...
+09:29:27 <GitHub55> bitcoin/master 7e87033 Cory Fields: httpserver: replace boost threads with std...
+09:29:37 <GitHub56> [bitcoin] laanwj closed pull request #8421: httpserver: drop boost (#8023 dependency) (master...http-thread) https://github.com/bitcoin/bitcoin/pull/8421
+10:33:10 <GitHub12> [bitcoin] laanwj pushed 3 new commits to master: https://github.com/bitcoin/bitcoin/compare/b77bb95b3cb4...7a2d40272717
+10:33:11 <GitHub12> bitcoin/master 695041e Wladimir J. van der Laan: util: Update tinyformat...
+10:33:12 <GitHub12> bitcoin/master a5072a7 Wladimir J. van der Laan: util: Remove zero-argument versions of LogPrint and error...
+10:33:12 <GitHub12> bitcoin/master 7a2d402 Wladimir J. van der Laan: Merge #8274: util: Update tinyformat...
+10:33:16 <GitHub181> [bitcoin] laanwj closed pull request #8274: util: Update tinyformat (master...2016_06_update_tinyformat) https://github.com/bitcoin/bitcoin/pull/8274
+10:52:46 <fanquake> Looks like sigs match @wumpus
+10:53:38 <fanquake> Have you noticed quite a lot of output during the Windows build now?
+10:53:46 <fanquake> Along the lines of warning: conflicts with previous declaration ‘void boost::signals2
+11:03:50 <wumpus> good that sigs match!
+11:04:07 <wumpus> no, haven't noticed
+11:04:35 <fanquake> I'll get the logs and open an issue.
+11:04:40 <wumpus> thanks
+12:41:04 <morcos> luke-jr: i was just discussing with sdaftuar yesterday, i'm not sure there is much of a perf hit, it just hasn't been benched yet.  i may try to do that today.  why does 0.13 have worse performance than 0.12, i don't think thats true.
+12:50:56 <michagogo> The "native_biplist" has a confusing name
+12:51:14 <morcos> luke-jr: ugh, sorry. i keep getting confused.  i guess there are two ways it could get slower, and my anecdotal evidence was only that the extra serialization wasn't that bad.  but the repeated failing to find a final tx is blockmaxsize is your constraining factor seems like it could be slow, especially on a big mempool
+12:51:26 <michagogo> My first thought was, wtf? Why is a list of BIPs its own package?
+12:51:52 <michagogo> Then I clicked it and saw it was downloading from PyPI, and that was even more confusing... until I looked up the package description
+12:52:48 <morcos> anyway, too much annoyance to go test all these posibilities..  i think its a clearly correct recommendation that until segwit activates using only blockmaxweight is the desired configuration.  miners will be upgrading anyway for segwit, so there is a chance to argue something different for that
+12:52:56 <morcos> lets concentrate on getting 0.13 right.
+13:04:49 <sdaftuar> cfields: i'm looking at your crash from yesterday. seems odd! can you give some more color on what the environment was: mainnet/testnet/regtest? fresh node or already synced?  what commit were you running?
+13:44:23 <instagibbs> is it expected behavior for a reindex to not show blocks being processed for while a while?
+13:44:38 <instagibbs> in getinfo at least
+13:44:54 <instagibbs> I seem to recall different behavior
+14:14:05 <cfields> sdaftuar: uhmm, from my http-thread branch, which was merged today
+14:14:19 <cfields> sdaftuar: so current master should be basically the same thing
+14:15:26 <cfields> checking my backlog to see how i was running
+14:17:08 <cfields> sdaftuar: ah, a funky config, forgot I was running that way. probably significant...
+14:17:15 <cfields> gdb --args ./bitcoind -testnet -printtoconsole -reindex-chainstate -debug=http
+14:17:51 <cfields> the -reindex-chainstate was accidental, left in there from testing something before.
+14:24:21 <morcos> cfields: i have some results.  here are the average times per block for  Connect transactions/Verify txins/Connect block   (meausres are total time so far as reported in bench)
+14:24:31 <morcos> in ms
+14:24:46 <morcos> master: 26 / 80 / 111
+14:25:11 <morcos> your sigcache: 39 / 46 / 82
+14:25:45 <morcos> batched deletes using boost lock free (commit i showed you): 22 / 32 / 63
+14:26:53 <cfields> morcos: hmm. that's surprising. that's 16 cores?
+14:27:11 <morcos> yeah, 16 cores with 8GB dbcache
+14:27:40 <morcos> for yours and the batched deletes test i also included your copy-move improvements and my hot tipcache, but those don't make much difference on master
+14:28:04 <cfields> ok
+14:28:30 <TomMc> In regards to signature hashtypes, if the hashtype is SIGHASH_ALL, is the last byte given a value of 0x01?
+14:28:31 <cfields> i'm still working on the prevector btw, i've almost got that rewritten and specialized for the unsigned char case
+14:29:00 <morcos> i'll dig into it more, so see if i can understand why your code slowed down Connect transactions
+14:29:00 <cfields> i wonder what throws the connect time off...
+14:30:01 <cfields> morcos: thanks a bunch for testing. that's very interesting. I'll look into the connect as well.
+14:31:37 <cfields> morcos: one more interesting test, if you don't mind
+14:31:59 <morcos> cfields: the connect time can be reduced to as low as 10ms if you eliminate the locking contention in checkqueue
+14:32:14 <cfields> morcos: run with -par=1 as a baseline. I was surprised to see that it's actually faster on some of my machines that way
+14:33:06 <morcos> :) i know!  how i found this stuff in the first place was running with blocks only mode was actually faster than running with tx, implying using the sigcache was slower than verifying the sigs!
+14:33:16 <cfields> morcos: right. I'm looking forward to pairing those two, I should think they would improve eachother
+14:33:33 <cfields> heh, right
+14:33:52 <morcos> will try par=1 as well
+14:34:29 <cfields> morcos: wait. current master actually _is_ faster with -par=1 on 16 cores?!
+14:34:56 <morcos> oh, no i haven't tried that, i was just saying i know in that its not surprising to me that it could be in some configs
+14:35:22 <cfields> oh, whew :)
+14:35:38 <cfields> looks to me like it breaks even around ~3 as-is
+14:36:31 <cfields> but I've tested so many configs now that I can't keep the numbers straight, so that could be wrong
+14:41:16 <cfields> morcos: ah, looks like it's the overhead of creating a copy of the to-test CScriptCheck that slows down the connect. that could be much improved
+14:41:44 <morcos> oh, that was my guess at first but then i didn't see where that happened b/c i thought it was just shared pointers
+14:42:15 <sipa> cfields: before libsecp256k1-based verification, i benchmarked where the break even point was on a large-number-of-cores machine, and set the max value for -par based on that
+14:42:25 <morcos> the method of batching deletes is extremely effective
+14:42:45 <cfields> morcos: yea, those should be cheap, but I'm assuming it's the constant inserts() that suck
+14:42:46 <sipa> when we switched to libsecp validation, the break even point probably dropped a lot
+14:43:02 <sipa> cfields: copy? it should be using swap
+14:43:03 <cfields> sipa: ah yes, that makes sense then.
+14:43:13 <morcos> sipa: depends on whether you are taking advantage of the sigcache a lot or not though
+14:43:14 <cfields> sipa: they're shared_ptrs
+14:43:51 <sipa> cfields: really? when was that changed?
+14:44:01 <morcos> :) 
+14:44:03 <morcos> its not in master
+14:44:06 <cfields> sipa: in the branch we're discussing
+14:44:40 <cfields> sipa: https://github.com/bitcoin/bitcoin/compare/master...theuni:sigcache-speedup
+14:44:52 <morcos> back in a few
+14:45:36 <sipa> ah, ok
+14:45:45 <cfields> morcos: that whole vector business (including checkqueue) could be much improved with a list i think. Then we could splice all over the place instead.
+14:45:47 <sipa> i thought you were comparing with master
+14:46:19 <cfields> sipa: no. discussing different ways to reduce the sigcache lock contention
+14:46:26 <sipa> ok ok
+14:46:34 <sipa> looking forward to the results
+14:48:33 <michagogo> cfields: are you by any chance in the process of building rc2?
+14:48:36 <morcos> i can't remember if i mentioned this on channel before, but i think we made a mistake in the design of BIP 68
+14:48:39 <michagogo> Looks like we have 4 sets of sigs already
+14:48:47 <morcos> we should have designed that as a per input check
+14:49:17 <cfields> morcos: another route would be to maintain a single list rather than a vector of per-txin hits/misses. But I was afraid that would slow down one of the checks. I'll whip that up for another data point
+14:49:22 <morcos> that would have done away with that whole issue of calculating prevheights
+14:49:32 <cfields> michagogo: yes, builds in progress
+14:49:47 <morcos> cfields: keep in mind you never need both hits and misses
+14:49:49 <michagogo> (i.e. are detached sigs imminent? If not, I'll just wait until Saturday night, but if they are I can leave the VM running)
+14:49:57 <michagogo> Cool, thanks
+14:49:57 <morcos> i made a couple comments on your commit
+14:51:22 <morcos> and i actually haven't looked at how this interacts with the segwit style cachehashes that NicolasDorier is working on
+14:51:28 <cfields> morcos: well you at least need each txin's misses shared with eachother. for the 2dup..checksig..2drop..checksig case, no?
+14:53:01 <morcos> cfields: hmm..  explain a bit more.  you mean if you are checking the same sig multiple times you dont' want to have to redo the actual verfication?
+14:53:22 <morcos> we don't solve that problem now do we?
+14:53:29 <cfields> morcos: right
+14:53:40 <cfields> morcos: i believe so, as they're all cached on-the-fly
+14:53:51 <morcos> they aren't cached in ConnectBlock
+14:53:59 <morcos> they are only cached in ATMP
+14:54:16 <sipa> morcos: sorry, what is 'they' ?
+14:54:30 <morcos> signature verification results
+14:54:40 <morcos> whats in the existing sigcache
+14:54:52 <sipa> ah, yes
+14:56:50 <cfields> morcos: hmm, yes, you're right
+14:58:00 <sipa> we store results in atmp, delete results in connectblock
+14:58:33 <sipa> if you duplicate sigs i guess that indeed will hurt
+15:02:28 <morcos> cfields: but you were talking about sharing a txin's misses with other txin checks()'s ?  thats not necessary right?  it's only within a given txin that you'll have a duplicated signature?
+15:03:17 <morcos> seems like if thats a worthwhile performance improvement thats easy enough to add separately from the sigcache..  kind of a separate question
+15:04:01 <sipa> cfields, morcos: with nicolasdorier's cache, we could add some sort of accumulator to the cache, which lists all the signatures that were valudated (or even sigcache iterators to them), and then delete them all at once after the whole block is validated
+15:04:25 <cfields> morcos: right. atm, they're per-txin. But since there's the overhead of creating a vector/list/whatever for each, I was (thinking outloud) that it may end up quicker to do per-block instead
+15:04:44 <cfields> sipa: that's exactly what this branch is doing :)
+15:04:55 <cfields> sipa: and morcos's as well
+15:04:55 <sipa> great
+15:05:01 * sipa shuts up
+15:05:31 <morcos> sipa: but right that it should probably be combined with NicolasDorier's cache too, b/c you'll want to batch the deleting of the hashes as well
+15:05:36 <cfields> sipa: no, it's helpful. The issue is that that means returning a list of hits/misses for each txin, which has a considerable overhead
+15:06:12 <morcos> cfields: yes, but a lock free list is relatively straight forward right... we don't have to use the boost version
+15:06:58 <morcos> but can accomplish the same thing ourselves..   so instead of returning the list, we just append to the shared lists of hits and misses
+15:08:16 <cfields> morcos: sure, but i _really_ like the idea of moving the cache out so that it can be passed in without worry of threading semantics. that lets others (libbitcoinconsensus) use it as well
+15:08:41 <cfields> but that's not the strongest argument, so I'd be fine with yours as well
+15:10:36 <cfields> morcos: passing it in also means that ATMP can be threaded as well (as you mentioned yesterday). I suppose you could do the same with your approach by adding a similar batch-to-add structure
+15:10:46 <morcos> right
+15:12:09 <sipa> cfields: one way would be to have a simple preallocated vector in each validation thread
+15:12:20 <sipa> and afterwards, all results are combined
+15:13:44 <cfields> sipa: i started that way, but was hesitant to re-intruduce contention in the re-combining. Did you have something in mind to avoid that?
+15:14:25 <sipa> cfields: i meant recombining only after all txn are validated
+15:15:41 <morcos> sipa: yep, that was another approach jeremy and i discussed
+15:15:52 <cfields> sipa: ah, so the threads would set a pointer to their thread_local vector at creation, then master could iterate when finished
+15:16:07 <morcos> cfields: i'm not sure i understand why your branch is safe to remove all the locks...  
+15:16:14 <cfields> yes, that would be much better
+15:16:54 <cfields> morcos: a const cache is passed in, it's not changing during validation
+15:16:59 <morcos> ah, i guess its protected by cs_main?
+15:17:16 <morcos> yes, but how did you know another thread isn't modifying it while you are reading from it
+15:17:36 <cfields> morcos: right, it needs to be globally protected. atm nothing else touches it. so i suppose it's cs_main :)
+15:17:56 <morcos> right a rpc call to submit a tx or something 
+15:19:22 <cfields> yes
+15:19:54 <cfields> ok, I'll try the per-thread suggestion. should be easy to whip up i think
+15:39:58 <GitHub38> [bitcoin] laanwj pushed 2 new commits to master: https://github.com/bitcoin/bitcoin/compare/7a2d40272717...bbcb8fd88433
+15:39:58 <GitHub38> bitcoin/master 54af51d Jonas Schnelli: [QA] Add walletdump RPC test (including HD- & encryption-tests)
+15:39:59 <GitHub38> bitcoin/master bbcb8fd Wladimir J. van der Laan: Merge #8417: [QA] Add walletdump RPC test (including HD- & encryption-tests)...
+15:40:10 <GitHub139> [bitcoin] laanwj closed pull request #8417: [QA] Add walletdump RPC test (including HD- & encryption-tests) (master...2016/07/dump_test) https://github.com/bitcoin/bitcoin/pull/8417
+15:42:05 <luke-jr> morcos: CPFP requires updating stuff as parents get included in the block, which probably isnt *that* expensive, but a heck of a lot more than merely adding numbers (the overhead of maxsize); AFAIK it doesn't do any extra serialization, just adding sizes up
+15:42:53 <morcos> luke-jr: i believe suhas's bench marks for CPFP actually showed it neglibly faster than the pre CPFP code.  this is b/c you can add a whole package of txs at a time i think.
+15:43:52 <GitHub141> [bitcoin] laanwj opened pull request #8427: net: Ignore `notfound` P2P messages (master...2016_07_notfound) https://github.com/bitcoin/bitcoin/pull/8427
+15:44:42 <GitHub72> [bitcoin] laanwj closed pull request #8403: Process "notfound" messages, and safeguard against unreasonably long … (master...ProcessNotfound) https://github.com/bitcoin/bitcoin/pull/8403
+15:47:21 <luke-jr> morcos: benchmarks with what tx sets? I suspect it would vary significantly depending on the input
+15:47:50 <morcos> historical simulation over a default mempool with default policy i think
+15:52:38 <luke-jr> what is a default mempool? anyhow, I guess the slower path is unlikely to be used historically
+15:52:51 <morcos> 300M
+15:53:07 <luke-jr> probably not too likely to be used more with CPFP either
+15:53:29 <luke-jr> morcos: oh, but we don't have historical mempool contents
+15:57:28 <morcos> luke-jr: i'm not sure what you mean.  sdaftuar wrote code to save p2p messages to disk and be able to replay them back off disk to a node.  we've been using that for years to test and bench different changes.
+15:58:25 <luke-jr> morcos: oh, I was not aware; so you have years of data like that? :o
+15:58:40 <morcos> yep
+16:03:10 <morcos> its not a perfect system by any means, but its good for benching and it was very useful for evaluating different fee estimation algorithms
+16:08:58 <Chris_Stewart_5> Where do I add a new unit test file to have it included in test_bitcoin? I looked in test_bitcoin.cpp and didn't find an obvious spot, unless i'm blind
+16:09:46 <sipa> Chris_Stewart_5: just add it to the makefile
+16:10:00 <sipa> there is no explicit list of all tests
+16:11:08 <Chris_Stewart_5> Hmm, the README seems a litle misleading then
+16:14:49 <luke-jr> then clarify it too while you're at it :p
+16:18:35 <Chris_Stewart_5> but it is so much more fun to complain! :-)
+16:43:05 <cfields> gitian signers: v0.13.0rc2 sigs are pushed
+16:43:07 <cfields> michagogo: ping ^^
+16:47:53 <sdaftuar> cfields: i can reproduce your segfault.  kind of an interesting case really, though i believe unrelated to #8096.
+16:48:29 <sdaftuar> cfields: looks like the issue is that if you ctrl-c on startup, while running with -reindex-chainstate, chainActive will not be initialized
+16:48:43 <sdaftuar> because ActivateBestChain returns immediately on ShutdownRequested()
+16:48:52 <sdaftuar> that violates an assumption in RewindBlockIndex
+16:53:37 <GitHub108> [bitcoin] Christewart opened pull request #8428: Update README.md (master...imporve_test_readme) https://github.com/bitcoin/bitcoin/pull/8428
+16:53:47 <Chris_Stewart_5> luke-jr: ^ :-) 
+17:14:17 <cfields> sdaftuar: damn. Yea, completely forgot I was running with reindex-chainstate.
+17:14:27 <cfields> sdaftuar: thanks for reproducing

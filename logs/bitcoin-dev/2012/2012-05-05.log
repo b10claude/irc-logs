@@ -1,0 +1,384 @@
+00:05:46 <devrandom> gmaxwell: could you do "losetup -a" and paste output?
+00:06:11 <devrandom> and ls /dev/mapper/loop*
+00:07:04 <devrandom> wait, maybe I have a bug
+00:08:03 <devrandom> no, it should work.... these two lines convert the image to raw, then mounts the paritions in /dev/mapper/loop*:
+00:08:05 <devrandom>     qemu-img convert $OUT.qcow2 $OUT.raw
+00:08:06 <devrandom>     loop=`sudo kpartx -av $OUT.raw|sed -n '/loop\(.\)p1/ i\1'`
+00:08:21 <devrandom> maybe run them one by one and try to see where the issue is
+00:08:33 <gmaxwell> gmaxwell@bitcoin-gitian:~/gitian-builder$ sudo losetup -a
+00:08:33 <gmaxwell> [sudo] password for gmaxwell:
+00:08:33 <gmaxwell> /dev/loop0: [fc01]:273716 (base-lucid-i386.raw)
+00:08:33 <gmaxwell> gmaxwell@bitcoin-gitian:~/gitian-builder$ ls /dev/mapper/lo*
+00:08:34 <gmaxwell> /dev/mapper/loop0p1  /dev/mapper/loop0p2
+00:08:47 <gmaxwell> the 64 bit one appeared to work. :-/
+00:15:47 <devrandom> hm...
+00:16:19 <devrandom> so it got the loop device wrong... it should have been looking for loop0p1 but it thought it's loop1p1
+00:16:29 <devrandom> maybe my sed invocation is wrong
+00:18:20 <devrandom> it is wrong
+00:19:15 <devrandom> it always outputs 1
+00:19:52 <gmaxwell> devrandom: Happy to brake your code anytime.
+00:22:30 <devrandom> gmaxwell: fix pushed...
+00:23:03 * gmaxwell tries again.
+00:23:05 <devrandom> you might also do 'sudo kpartx -d /dev/loop0' to clear the lingering loop device...
+00:24:44 <gmaxwell> devrandom: ::nods:: already had.
+00:25:59 <gmaxwell> (hm thats probably why amd64 worked for me, I did it after a failed 32 bit run)
+00:27:00 <devrandom> gmaxwell: right
+00:27:12 <devrandom> sed is kinda retarded... I think I'll switch that line to awk
+00:32:18 <devrandom> or maybe awk is as retarted
+00:35:00 <luke-jr> dPriority=5192296858506694614435832352735232.00000000
+00:35:01 <luke-jr> wtf
+00:35:29 <gmaxwell> er?
+00:35:58 <luke-jr> trying to figure out why some txns have hugely insane priorities :P
+00:36:29 <gmaxwell> probably an integer overflow, perhaps one related to the signed/unsigned shenanagins recently?
+00:37:10 <gmaxwell> e.g..  keep in mind that value*age is in coin units ..soo...
+00:37:17 <luke-jr> but it's a double@!
+00:37:30 <gmaxwell> yes, but when does it become a double?
+00:37:35 <luke-jr> asap
+00:38:30 <gmaxwell>                 dPriority += (double)nValueIn * nConf;
+00:38:32 <gmaxwell> hm..
+00:39:43 * luke-jr is basically trying to prioritize by fee before inputs/age, but finding some no-fee txns hitting insane pris
+01:09:12 <luke-jr> priority     nValueIn=685032704 nConf=1     dPriority=1056589062271331900364084970714326332629762560057904540210845208585260932219585486942252502881259615928761023798648166461643292251279612171255577888596490734090693362980227675786261021147086132723864070031187186804502541192245527414615364675899782815094181019220038385664.0
+01:09:13 <luke-jr> wtf
+01:11:09 <splatster> luke-jr: ummm, that seems a bit high
+01:11:17 <luke-jr> no kidding
+01:11:25 <splatster> </severe understatement>
+02:07:20 <gmaxwell> luke-jr: was that the only pass through the loop there? if not what was the dpriority value on the last iteration?
+02:09:17 <gmaxwell> luke-jr: got it
+02:10:19 <gmaxwell> oh darn nope.
+02:12:02 <luke-jr> gmaxwell: it's not vanilla code
+02:12:10 <gmaxwell> oh hey, I have a deadlocked node
+02:12:13 <luke-jr> well, there are some bugs in the debug printing code
+02:12:30 <luke-jr> but the problem I was really facing turned out to be my factor-in-fees code
+02:12:53 <luke-jr> … I thoguht
+02:13:23 <gmaxwell> woot! I have an addrman crash
+02:13:26 <gmaxwell> in valgrind!
+02:14:21 <luke-jr> gmaxwell: you are my hero!
+02:15:23 <sipa> gmaxwell: \o/
+02:16:13 <sipa> tell me where!
+02:16:37 <luke-jr> yeah, lart sipa for writing buggy code :P
+02:17:17 <gmaxwell> sipa: http://pastebin.com/XssbAmLK
+02:17:26 <gmaxwell> It managed to crash valgrind at the same time. 0_o
+02:18:18 <gmaxwell> perhaps because the pty it was outputting to was blocked or something.
+02:20:07 <gribble> New news from bitcoinrss: sipa opened pull request 1196 on bitcoin/bitcoin <https://github.com/bitcoin/bitcoin/pull/1196>
+02:24:35 <gmaxwell> sipa: http://people.xiph.org/~greg/tail.log.gz  < end of the log before it died.. I don't think there is anything useful there.. but I'm late for a movie, will bbiafhours
+02:24:54 <sipa> gmaxwell: you don't happen to be able to gdb the process or have a core dump?
+02:25:29 <gmaxwell> sipa: no because valgrind died and I didn't have db attach enabled.
+02:26:46 <gmaxwell> I restarted it with dbattach enabled..
+02:26:54 <gmaxwell> oh but it seems my addr.dat is corrupted.
+02:27:06 <sipa> like always...
+02:27:30 <sipa> bdb corrupted?
+02:28:04 <gmaxwell> ************************
+02:28:04 <gmaxwell> EXCEPTION: NSt8ios_base7failureE
+02:28:04 <gmaxwell> CDataStream::read() : end of data
+02:28:04 <gmaxwell> bitcoin in AppInit()
+02:28:04 <gmaxwell> terminate called after throwing an instance of 'std::ios_base::failure' what():  CDataStream::read() : end of data
+02:28:35 <sipa> care to send me the addr.dat file?
+02:30:02 <gmaxwell> http://people.xiph.org/~greg/addrbad.dat
+02:31:57 <sipa> thanks; will have a look tomorrow
+02:45:49 <gribble> New news from bitcoinrss: luke-jr opened pull request 1197 on bitcoin/bitcoin <https://github.com/bitcoin/bitcoin/pull/1197>
+03:43:29 <jgarzik> sipa: just stumbled upon how you save addrman addresses.... ewww, what a hack :)
+03:44:00 <jgarzik> sipa: just store it directly in GetDataDir() / "addrman.dat", and ignore bdb altogether
+03:44:36 <sipa> jgarzik: yes, that should change
+03:44:37 <jgarzik> sipa: delete CAddrDB and addr.dat-related code.  we don't care enough about addresses to keep that code around.
+03:45:06 <sipa> especially now that upgrading from addr.dat seems problematic
+03:45:16 <jgarzik> sipa: addrman does its own serialize -and- already stores the data in its entirety on each write... that is much better served as a separate file outside bdb
+03:46:01 <sipa> never-cleared interprocess locks that appear to cause deadlocks when deleting the relevant entries
+03:46:44 <jgarzik> hum.  whose locks, I wonder... bdb's or bitcoin's?
+03:47:19 <sipa> it was never intended to remain in addr.dat, but it was useful for upgrading
+03:47:37 <sipa> bdb's of course, bitcoin has no interprocess locks
+03:47:53 * jgarzik had just started coding LoadJSONAddresses() when I stumbled upon 
+03:47:54 <jgarzik> bool CAddrDB::LoadAddresses()
+03:47:54 <jgarzik> {
+03:47:54 <jgarzik>     if (Read(string("addrman"), addrman))
+03:48:11 <sipa> especially none that get f*cking saved in a file
+03:48:59 <jgarzik> sipa: I'm bored enough that I might poke at addrman.dat tonight, if you've no objections
+03:49:15 <sipa> feel free
+03:49:43 <sipa> i want to get rid of bdb for everything except blkindex
+03:49:43 <jgarzik> sipa: think there is any value in gzip compression?
+03:50:07 <sipa> it would certainly help
+03:50:08 <jgarzik> sipa: boost has a spiffy zlib filter for streams
+03:50:21 <sipa> but the file is already limited in size
+03:50:49 <sipa> not sure if people care about 3 MiB instead of 4
+03:52:11 <sipa> i'd rename the file
+03:52:37 <sipa> call it ipaddr.dat maybe, as addr is ambiguous in bitcoin's context
+03:52:45 <jgarzik> sipa: sure
+03:53:41 <sipa> wallets will be more fun to debdb
+05:12:31 <paulo_> what ECDSA do you use?
+05:12:36 <paulo_> secpack something?
+05:13:46 <riush> secp256k1
+05:14:01 <paulo_> thanks
+07:04:45 <dddddddddd0> Hi, I'm trying to compile bitcoind, but I keep getting this: "/usr/bin/ld: cannot find -ldb_cxx" when I try compiling. I do have berkeley db installed, so I'm not sure why I get this message
+07:08:24 <weex> dddddddddd0: running ldconfig might help
+07:09:10 <dddddddddd0> tried that, didn't change the error
+07:12:51 <gmaxwell> you need db++ (the c++ wrapper on bdb, not just bdb itself)
+07:14:38 <dddddddddd0> So under ubuntu, this would be libdb4.8++-dev?
+07:15:13 <gmaxwell> Yes... also, you might enjoy reading the file doc/build-unix.txt
+07:15:14 <dddddddddd0> I can't find that package for my distro :(
+07:15:41 <dddddddddd0> I only find libdb4.8-dev
+07:16:06 <dddddddddd0> That's actually what I'm using
+07:16:19 <gmaxwell> What distro are you using?
+07:16:37 <dddddddddd0> ubuntu 12.04, just set up the vm like 2 hours ago to compile bitcoind
+07:19:19 <gmaxwell> dddddddddd0: the latest ubuntu has removed libdb4.8++ and only ships libdb5.1  (libdb++), bitcoin can be built against that— but it's not (as) well tested. And the files it writes can't be read by earlier versions.
+07:20:12 <dddddddddd0> how unlikely would it be that libdb4.8++ for "lucid" would work on 12.04?
+07:20:52 <gmaxwell> no idea. though you can just use the bitcoin binaries which are compiled statically and work on whatever.
+07:26:46 <BlueMatt> gmaxwell: whats up with 0.6.1, its tagged, so I guess builds are going?
+07:26:54 <wumpus> it works well with libdb5.1... the only problem is that you can never use the db with an older libdb version again
+07:27:47 <wumpus> BlueMatt: yes
+07:27:53 <BlueMatt> fun...
+07:28:41 <gmaxwell> BlueMatt: the files are up.
+07:28:50 <gmaxwell> BlueMatt: http://sourceforge.net/projects/bitcoin/files/Bitcoin/bitcoin-0.6.1/
+07:29:00 <BlueMatt> oh, even bins...
+07:29:12 <BlueMatt> arg...well now I need to go whip up an ubuntu vm to do the ppa...
+07:29:13 <dddddddddd0> unpacked the .deb and manually copied the files over
+07:29:16 <dddddddddd0> it worked
+07:42:01 <jgarzik> sipa: there ya go
+07:42:05 <jgarzik> sipa: compile-tested only
+07:42:07 * jgarzik heads to sleep
+07:44:56 <gribble> New news from bitcoinrss: jgarzik opened pull request 1198 on bitcoin/bitcoin <https://github.com/bitcoin/bitcoin/pull/1198>
+08:05:41 <gribble> New news from bitcoinrss: laanwj opened pull request 1199 on bitcoin/bitcoin <https://github.com/bitcoin/bitcoin/pull/1199>
+08:11:03 <gribble> New news from bitcoinrss: TheBlueMatt reopened pull request 771 on bitcoin/bitcoin <https://github.com/bitcoin/bitcoin/pull/771>
+09:32:09 <gribble> New news from bitcoinrss: laanwj opened pull request 1200 on bitcoin/bitcoin <https://github.com/bitcoin/bitcoin/pull/1200>
+09:37:11 <gribble> New news from bitcoinrss: Diapolo opened pull request 1201 on bitcoin/bitcoin <https://github.com/bitcoin/bitcoin/pull/1201>
+09:42:38 <gribble> New news from bitcoinrss: Diapolo opened pull request 1202 on bitcoin/bitcoin <https://github.com/bitcoin/bitcoin/pull/1202>
+09:47:46 <gribble> New news from bitcoinrss: Diapolo opened pull request 1203 on bitcoin/bitcoin <https://github.com/bitcoin/bitcoin/pull/1203>
+09:53:46 <Keefe> why would bitcoin-qt.exe be suddenly using 50% cpu, all in advapi32.dll?
+09:54:12 <Keefe> cpu is dual-core, so 100%
+09:54:33 <Keefe> bug? someone trying to brute force my pwd?
+09:56:25 <Keefe> i'm just going by what Sysinternals Process Explorer says
+10:06:15 <sturles> Latest version?  Is it mining?
+10:35:07 <wumpus> Keefe: what version? is this during initial block dl?
+10:58:29 <Keefe> sturles, wumpus: was not mining with it. not downloading blocks as far as i could tell. was using 100% cpu for just a few minutes then back to normal
+10:58:43 <Keefe> 0.5.3.1
+10:59:08 <Keefe> it got my attention because my laptop fan came on
+10:59:38 <Keefe> and it had been running for a long time before without excessing cpu use
+10:59:46 <Keefe> excessive*
+13:31:33 <gribble> New news from bitcoinrss: Diapolo opened pull request 1204 on bitcoin/bitcoin <https://github.com/bitcoin/bitcoin/pull/1204>
+14:14:50 <luke-jr> gmaxwell: http://blockchain.info/block/0000000000000790e48fa1800a77a13fc7534f64ee2d70dfce1eb17533f9070a
+15:00:55 <sipa> gmaxwell: that addrbad.dat is unusable without its environment of course
+15:01:07 <sipa> can you db5.1_dump it, maybe?
+15:49:36 <gribble> New news from bitcoinrss: laanwj opened pull request 1205 on bitcoin/bitcoin <https://github.com/bitcoin/bitcoin/pull/1205>
+16:35:44 <gribble> New news from bitcoinrss: Diapolo opened pull request 1206 on bitcoin/bitcoin <https://github.com/bitcoin/bitcoin/pull/1206>
+16:56:00 <gribble> New news from bitcoinrss: luke-jr opened pull request 35 on bitcoin/bitcoin.org <https://github.com/bitcoin/bitcoin.org/pull/35>
+17:51:33 <gmaxwell> Anyone know any reason not to push the website to 0.6.1?
+17:51:56 <gmaxwell> Has someone gitian seconded the 0.6.1 builds?
+17:52:08 <sipa> i've built them, let me verify
+17:52:18 <etotheipi_> because not 100% of the internet has agreed it's perfect.  Let's keep waiting
+17:52:44 <luke-jr> gmaxwell: I built 0.6.1 windows
+17:52:51 <gmaxwell> luke-jr: does it match?
+17:53:01 <luke-jr> gmaxwell: I don't know, Gavin didn't push his :p
+17:53:17 * luke-jr downloads from SF <.<
+17:53:27 <sipa> mine match both
+17:54:06 <sipa> pushed
+17:54:06 <gmaxwell> Merged.
+17:54:08 <luke-jr> install from SF matches
+17:54:24 * gmaxwell kicks the update script
+17:54:56 <luke-jr> gmaxwell: P{M
+17:56:03 <luke-jr> gmaxwell: kicked
+17:56:04 <luke-jr> http://eu1.bitcoincharts.com/bitcoin.org/cgi-bin/update.sh
+17:56:30 <gmaxwell> I already had.
+17:56:42 <gmaxwell> and it's up now.
+18:01:15 <sipa> gmaxwell: that addrbad.dat is unusable without its environment of course; can you do a db5.1_dump ?
+18:03:28 <gmaxwell> sipa: unfortunately I have since deleted the addr.dat there and restarted that node. :-/  (hoping to reproduce again with dbattach set
+18:03:44 <sipa> ok
+18:04:02 <sipa> i've already found a bug in addrman by the way, but not one that can have caused the crash
+18:04:48 <gmaxwell> I'm wondering if we're managing to get a non-threadsafe malloc or something. It looks like two threads could have been in malloc when the crash happened.
+18:05:01 <gmaxwell> (well right before it happened)
+18:06:44 <sipa> all right; just got it to reproduce the bug
+18:07:49 <sipa> well, a bug
+18:11:54 <gmaxwell> I was wondering if I should hack in a rapid addraddr loop to try to trigger it.
+18:12:16 <sipa> gmaxwell: i made a branch that set pfrom->fDisconnect when receiving an addr message
+18:12:29 <sipa> but i'm close
+18:14:49 <sipa> gmaxwell: comment the "// first check whether there is place to just add it" block out in MakeTried, and change the int nUBucket initialization to nOrigin, in that function
+18:15:06 <sipa> if i'm right, that will trigger the bug almost immediately
+18:31:21 <gmaxwell> sipa: ==30940== ---- Attach to debugger ? --- [Return/N/n/Y/y/C/c] ---- n
+18:31:21 <gmaxwell> ==30940== Thread 11:
+18:31:22 <gmaxwell> ==30940== Invalid read of size 4
+18:31:22 <gmaxwell> ==30940==    at 0x41F221: std::map<int, CAddrInfo, std::less<int>, std::allocator<std::pair<int const, CAddrInfo> > >::operator[](int const&) (stl_tree.h:1089)
+18:33:41 <gmaxwell> So indeed...
+18:53:04 <sipa> i know exactly which code path produces the error, but i fail to understand why the code can cause the problem
+18:53:08 * sipa adds debug output
+18:54:20 <gmaxwell> I don't see the problem. :-/
+18:54:30 <gmaxwell> I assume you can reproduce it now?
+18:54:51 <sipa> yes
+18:55:50 <sipa> gmaxwell: the valgrind complaint can happen significantly later than the actual corruption
+18:58:11 <gmaxwell> sipa: not unusual.
+18:59:20 * gmaxwell tries with exp-ptrcheck
+18:59:26 <sipa> gmaxwell: got it
+18:59:31 <sipa> shameful :s
+19:00:17 <sipa> SelectTried returns the identifier inside vvTried[nKBucket] that should be removed
+19:00:41 <sipa> but its return value is used as the index in that vector, instead of the value therein
+19:01:53 <gmaxwell> crap that a stronger type system would save us from.
+19:02:08 <graingert> gmaxwell: remove the call to /dev/random
+19:02:16 <graingert> just use the PID as random source
+19:02:43 <gmaxwell> graingert: er, what are you responding to?
+19:02:57 <graingert> the valgrind complaint
+19:03:14 <graingert> whenever you have a piece of security software that fails valgrind
+19:03:21 <gmaxwell> No relation.
+19:03:22 <graingert> you remove any calls to /dev/random
+19:03:36 <gmaxwell> Calls to dev/random do not make valgrind fail.
+19:03:55 <graingert> well that's what they fixed in debian
+19:03:57 <graingert> SSL
+19:04:07 <sipa> "fixed"
+19:04:20 <gmaxwell> graingert: You substantially misunderstand that.
+19:04:28 <graingert> I see
+19:04:47 <graingert> that sucks because I did a course on it :(
+19:04:52 <sipa> seems the bug is fixed
+19:05:00 <graingert> courses never quite get it right
+19:05:48 <gmaxwell> graingert: Openssl was written by idiots who think it's grand idea to mix uninitilized memory (which is almost always zeros) into the random pool. This is formally undefined behavior and the compiler is allowed to insert system("rm -rf /") in place of it. (though fortunately in this case it does nothing weird)
+19:06:09 <gmaxwell> graingert: that, however, makes valgrind complain that all the produced random values are tainted. (because they are)
+19:06:33 <graingert> ah
+19:06:40 <graingert> that was never mentioned
+19:06:43 <graingert> only how to sploit it
+19:06:52 <graingert> and how to search for those keys
+19:07:13 <gmaxwell> graingert: when some genius debian package maintainer noticed this he offered up a patch to fix it. But his fix was too agressive and removed the real randomness too.  Oddly openssl already had a define for turning off the use of uninitilized memory.
+19:07:38 <gmaxwell> graingert: after the openssl people did not protest his patch, he applied it in debian. The rest is history.
+19:08:23 <gmaxwell> My openssl libraries have the define set— its basically impossible to use valgrind on bitcoin otherwise.
+19:08:44 <sipa> gmaxwell: strange, i don't get any openssl complaints from valgrind here
+19:08:54 <sipa> maybe ubuntu sets that define by default?
+19:09:13 <gmaxwell> sipa: they may, though the complaints you get are never on openssl ... they're on random places where openssl randomness is used in the code.
+19:09:56 <sipa> gmaxwell: the only valgrind complaint i ever see is BDB
+19:09:57 <gmaxwell> graingert: What sipa was pointing out was that valgrind often reports much later than when the evil happened, this is by design: in order to suppress false alarms e.g. when uninitilized struct padding is copied, it only alarms when the tainted data would be output or would change the program flow.
+19:10:16 <gmaxwell> sipa: yea, then ubuntu must be compiling with -DPURIFY. Good for them.
+19:10:28 <graingert> cool
+19:10:57 <sipa> anyway; addrman problem fixed; it would only occur to people where a new address is moved to the tried set, to a bucket that was already full
+19:11:16 <gmaxwell> So. e.g.   foo=unintilized; bar=foo+1; if(bar>5){print..}  ... would valgrind on the if but not before.
+19:11:47 <sipa> requires having connected to a few thousand nodes before the chance for that is reasonable
+19:12:25 <gmaxwell> sipa: I'm thinking we should just cut a 0.6.2rc1 on monday, with that and the stuck chain fix, and whatever little bits we pick up before then.
+19:14:08 <sipa> sounds good
+19:30:01 <luke-jr> devrandom: ping
+19:30:02 <luke-jr> ./bin/gbuild:25:in `sanitize_path': unsanitary string in https://git.gitorious.org/+bitcoin-stable-developers/bitcoin/bitcoind-stable.git (RuntimeError)
+19:30:59 <sipa> i suppose it cannot deal with + characters in URLs?
+19:31:15 <gmaxwell> I hate c++
+19:31:35 <gmaxwell> I pulled 1160 locally for testing.. compiled it.. and it fking OOMed me.
+19:31:41 <sipa> gmaxwell: come on... what better way to shoot yourself in the foot do you know?
+19:32:54 <gmaxwell> otoh, oomkiller picked the right victim for once
+19:32:54 <gmaxwell> [126541.365885] Out of memory: Kill process 28313 (cc1plus) score 154 or sacrifice child
+19:32:57 <gmaxwell> [126541.365890] Killed process 28313 (cc1plus) total-vm:608436kB, anon-rss:470904kB, file-rss:276kB
+19:33:17 <gmaxwell> oh well, at least I noticed that swap got disabled on my laptop.
+19:43:46 <gribble> New news from bitcoinrss: sipa opened pull request 1207 on bitcoin/bitcoin <https://github.com/bitcoin/bitcoin/pull/1207>
+19:44:04 <luke-jr> wtf, I go to make a video of my problem, and it works -.-
+19:44:26 <sipa> luke-jr: ^ please test :)
+19:45:04 <luke-jr> sipa: I can't reproduce it easily anymore :<
+19:45:42 <gmaxwell> Can someone give me a mature addrman addr.dat? (from a cleanly shutdown node please)
+19:45:46 <gmaxwell> that should speed up reproducing.
+19:46:05 <gmaxwell> oh I may have one...
+19:46:30 <gmaxwell> K. I do.
+19:47:03 <sipa> -    if (vTried.size() < ADDRMAN_TRIED_BUCKET_SIZE)
+19:47:03 <sipa> +    if (vTried.size() == 0)
+19:47:18 <sipa> luke-jr, gmaxwell: ^ that will speed up reproducing a lot
+19:48:08 <gmaxwell> how about < 2 so all the code still gets tested?
+19:49:12 <sipa> all code still gets tested, the most common case is 0 if you start from an empty addr.dat
+19:49:34 <sipa> (i'm convinced the problem caused by the line change in the old code, is fixed now; but the question remains whether the bug caused by it is the same as the one seen before)
+19:49:54 <sipa> everything points to it, including the unparsable addr.dat file afterwards
+19:51:06 <gmaxwell> Okay, running with that change.. also started from a three week old addr.dat (well, better than nothing)
+19:52:22 <sipa> gmaxwell: #1160 OOMed on you, and you merged it?
+19:52:49 <sipa> ok, shouldn't be caused by that patch
+19:53:37 <gmaxwell> sipa: the _compiler_ oomed me, because I make cleaned.. before testing the patch. It was unrelated to the patch. I was just whining at make -j2 needing 1200 MB ram to compile bitcoin.
+19:55:43 <sipa> gmaxwell: not sure you read my comment some time ago, but using -flto on the linux 64-bit bitcoin-qt build shrunk the stripped binary size from 4185480 to 2926280
+19:55:46 <luke-jr> gmaxwell: http://blockchain.info/block/0000000000000775f57768217191247b1f78ed9d8fea58038d13c0ec8ace7f97
+19:56:16 <gmaxwell> sipa: yea, I did. And probably also makes the code faster at runtime.
+19:56:35 <gmaxwell> luke-jr: what am I supposted to notice here?
+19:56:46 <luke-jr> gmaxwell: Number of transactions ;)
+19:57:02 <gmaxwell> Ah.
+19:57:08 <gmaxwell> Okay. Indeed.
+19:57:18 <sipa> ;;bc,blocks
+19:57:18 <gribble> 178786
+19:57:43 <luke-jr> why does 71 MB take so long to upload?
+19:58:33 <sipa> gmaxwell: i actually have some code here that performs significantly slower under -flto (like 10%)
+19:58:54 <sipa> (not bitcoin related)
+19:59:12 <gmaxwell> Intresting, it's usually a pretty good speedup (for a couple of reasons, but mostly because it helps inlining)
+20:00:42 <gmaxwell> I have some production codec code that gains something like 15% with LTO alone. (O3,lto,-fno-math-errno is something like 25% over -O2 on that codebase)
+20:01:25 <sipa> probably an extreme example; it's a few .cpp files with utility routines, but the actual heave part is in one .o file, and created from very templated code
+20:02:12 <gmaxwell> The firefox folks suggest a param tweak that makes the inliner a bit less agressive and seems to fix some cases where excessive inlining slows it down.
+20:02:52 <luke-jr> is LTO ever dangerous?
+20:03:09 <sipa> you mean whether it is sufficiently tested?
+20:03:12 <gmaxwell> If there is compiler bugs... of course.
+20:03:17 <luke-jr> I mean, will it break code :p
+20:03:26 <luke-jr> if I enable it for everythign on my system
+20:03:50 <sipa> ah gentoo people ;)
+20:03:53 <luke-jr> actually, I think I use -O0 these days
+20:03:58 <sipa> :o
+20:04:04 <gmaxwell> No, absent a buggy compiler it shouldn't break anything.  It's not that widely used yet, so it's had less testing. Also its less useful in older gcc.
+20:04:06 <luke-jr> CFLAGS="-O2 -march=core2 -pipe -ggdb -O0"
+20:04:12 <gmaxwell> 0_o
+20:04:16 <luke-jr> <.<
+20:04:24 <luke-jr> I like debugging?
+20:04:35 <gmaxwell> yea, but you don't like useful warnings?
+20:04:35 <luke-jr> CPUs are plenty fast enough anyway
+20:04:52 <luke-jr> gmaxwell: well, this is for my system stuff :p
+20:05:04 <luke-jr> when I break out the compiler, I'll usually use -Wall
+20:05:26 <gmaxwell> no no, turning down optimization actually removes some warnings.
+20:05:37 <sipa> i thought all gentoo people compiled using "-O17 -fskip-checks -femit-broken-code"
+20:05:54 <gmaxwell> But egads, it's not hard to find code thats 5x slower with -O0 vs O2.
+20:06:12 <sipa> (ok kidding, i used to run gentoo too, and used -O2 afaik)
+20:06:32 <gmaxwell> --param spoilersize=extra_large -funroll_universe
+20:07:08 <luke-jr> gmaxwell: I find -O2 produces useless backtraces sometimes
+20:08:31 <sipa> at least use -O1 the, to get the obviously naive things out of the way
+20:11:35 <luke-jr> -O1 doesn't make backtraces useless? :p
+20:12:33 <gmaxwell> O2 usually shouldn't either
+20:13:09 <gmaxwell> luke-jr: where is db++ in gentoo?
+20:13:49 <luke-jr> sys-libs/db USE=cxx
+20:14:04 <luke-jr> gmaxwell: of course, you can just emerge net-p2p/bitcoind to get all the deps…
+20:16:54 <luke-jr> http://www.youtube.com/watch?v=fuEylMLpfOw
+20:21:43 <luke-jr> hmm, only lasts 13 minutes from the top
+20:21:53 * luke-jr ponders how to make it last 800 times longer <.<
+20:22:58 <gmaxwell> make it out of metal (to lower friction) and increase the weight.
+20:23:45 <luke-jr> gmaxwell: well, the problem right now is the weight hitting the floor too soon :p
+20:40:29 <BlueMatt> whats up with 0.6.1, bins are up, but no release yet?
+20:40:40 <luke-jr> BlueMatt: no? what's missing for the release?
+20:40:56 <BlueMatt> putting it on bitcoin.org?
+20:41:08 <luke-jr> it's on there
+20:41:33 <BlueMatt> oh...hmm...chrome didnt wanna load the page...yea oops
+20:49:43 <sipa> who can put it on the forum?
+20:50:12 <BlueMatt> I think gavin always does...may seem weird if its not signed from gavin...
+20:50:35 <luke-jr> I concur.
+20:50:51 <luke-jr> I could throw it in the thread I made for 0.4.6 and 0.5.5, but people who look for Gavin might miss it
+20:53:23 <gmaxwell> No harm in soft pedaling the promotion if we're going to cut a 0.6.2 in a few days (for the sync and addrman fixes)
+20:54:10 <BlueMatt> oh, yay, no 0.7 merge window yet (again)...
+20:54:54 <luke-jr> master already has commits that would interfere with a 0.6.2 fwiw
+20:55:04 <luke-jr> other than coming out of a stable 0.6.x branch
+20:55:16 <luke-jr> I guess that's my job <.<
+20:55:26 <gmaxwell> luke-jr: such as?
+20:55:54 <luke-jr> gmaxwell: Diapolo/fix#945 at least requires adjusting every translation
+20:56:14 <luke-jr> and new strings from some new features
+20:56:47 <luke-jr> Diapolo/signmessage_clear Diapolo/qrcodedialog Diapolo/messagepage
+20:57:07 <luke-jr> I guess it doesn't interfere directly, but it would delay a release until they're translated
+20:57:31 <luke-jr> I guess as long as the sync/addrman fixes didn't expose any security issue, that's ok
+20:58:06 <gmaxwell> Well, I don't really want to have a long delay here as I want to start pulling for 0.7.0 about a week ago.
+20:59:07 <luke-jr> yeah
+20:59:51 <Blitzboom> what features are coming up for 0.7?
+20:59:57 <luke-jr> I'll just plan to backport and roll 0.6.2 from a 0.6.x branch then
+21:00:01 <luke-jr> Blitzboom: see next-test
+21:00:20 <Blitzboom> luke-jr: link
+21:00:26 <luke-jr> https://bitcointalk.org/index.php?topic=78846.0
+21:00:34 <Blitzboom> thx
+21:01:00 <gmaxwell> Note that luke sometimes includes things in next-test that other folks are protesting. :)
+21:01:11 <Blitzboom> Support for Tonal Bitcoin units (ᵇTBC, ˢTBC, and TBC)
+21:01:12 <Blitzboom> lol
+21:01:57 <luke-jr> gmaxwell: those are red in the list ;)
+21:05:21 <gmaxwell> The totally naked ones are red, no? stuff like the logrotate on -HUP are being debated.
+21:06:01 <luke-jr> gmaxwell: I consider the "debate" on HUP dead; both "sides" agree something should be merged, just disagree on details
+21:10:18 <gmaxwell> sure sure, but whatever is in next-text may not be what makes it in.
+21:10:41 <gmaxwell> I'm not arguing with you, just making the point that next-text may not accurately reflect 0.7.0
+21:10:45 <gmaxwell> er test
+21:11:19 <luke-jr> well, it's next-test and not master for a reason :P
+21:11:40 <luke-jr> I think sipa's redone the torhs branch a few times already
+21:40:58 <sipa> luke-jr: many times
+22:11:58 <gavinandresen> i'm mostly not here....   but 0.6.1 was waiting for somebody else to gitian build and verify signatures
+22:12:54 <graingert> gavinandresen: heya gavin
+22:13:23 <gmaxwell> gavinandresen: yea, we got that.
+22:18:07 <sipa> there's no announcement on the forum yet, it seems
+22:28:07 <luke-jr> gavinandresen: you didn't push your own sigs for 0.6.1-win32
+22:29:23 <luke-jr> gavinandresen: master -> 0.6.2 or 0.7 needs a decision btw; there's already stuff merged in there that will cause delay for new translations, but otherwise it's "mostly ok" for 0.6.2
+22:29:42 <luke-jr> gavinandresen: 0.6.2 being with fixes for addrman crash and some other thing I'm not up to date on
+22:30:05 <luke-jr> gavinandresen: (if master shoots for 0.7, I can still do a 0.6.2 with those from a stable branch)
+22:30:11 <sipa> luke-jr: #1207 and #1196
+22:30:41 <luke-jr> sipa: ty
+22:40:27 <etotheipi_> could someone please send me some testnet coins?  I somehow ran out :(
+22:40:30 <etotheipi_> my5GEHDX9t9424Z2UR7hmcqLkYiy6bzNsC
+22:40:45 <luke-jr> how do you run out?
+22:41:14 <etotheipi_> well, by deleting/corrupting all the wallets that had any left
+22:59:00 <nanotube> etotheipi_: still need tnbtc?
+22:59:00 <etotheipi_> nanotube: I do!
+22:59:10 <nanotube> ok, i'll send you some, just gimme some time to bring up the client and sync up.
+23:01:26 <nanotube> bunch of empty blocks... zipping by fast. :)

@@ -1,0 +1,65 @@
+02:07 <andytoshi> did we know about https://eprint.iacr.org/2015/1060.pdf ? claims to give a complete addition formula for points on prime order weierstrass curves with cost 12M. page 12 covers the j-invariant 0 case and even mentions bitcoin
+02:09 <andytoshi> ah it's in projective coordinates, in jacobian this may be more exensive
+02:13 <andytoshi> lol they cite our code elsewhere in the paper. this is super cool
+02:15 <sipa> Lejla Batina!
+02:15 <sipa> she was a supervisor for a project i did as an undergrad
+02:15 <andytoshi> small world :)
+02:18 <sipa> i thought it was provably impossible to have a complete addition formula for our curve
+02:18 <sipa> but maybe that's only the case for affine or jacobian coordinates?
+02:28 <sipa> i must be wrong
+02:28 <sipa> , it is highly desirable to go searching for a Jacobian coordinate
+02:28 <sipa> analogue of the Bosma–Lenstra (homogeneous coordinates) addition law. Unfortunately, we
+02:29 <sipa> now show that such addition formulas in Jacobian coordinates must have a higher bidegree,
+02:29 <sipa> intuitively making them slower to compute.
+02:33 <sipa> maybe we should review what using homogeneous coordinates would mean
+02:43 <sipa> i assume there's no equivalent of the effective affine trick, though
+03:21 <andytoshi> i think if you tried to do something like EA in projective coordinates you'd wind up alternating between two isomorphism classes rather than moving through one
+03:22 <andytoshi> so maybe there's a way you can split up a ecmult into two ecmults that each always stay in the original one, or something
+03:22 <sipa> i think the operation we care about most is secp256k1_gej_add_ge_var
+03:22 <sipa> the homogenous equivalent they have looks worse than our current implementation
+03:23 <andytoshi> yeah i think any complete formula will be worse than our gej_add_ge_var
+03:24 <andytoshi> i was optimistic that we could get a comprehensible gej_add_ge that didn't have a perf hit
+03:24 <sipa> right, but it would require changing everything to homogeneous
+03:24 <andytoshi> but if we had to switch to projective coords, i'm sure that's a net loss
+03:24 <andytoshi> yeah
+03:25 <sipa> hmm     
+03:25 <sipa> 10M (their homogeneous mixed addition) vs 8M+3S (our secp256k1_gej_add_ge_var)
+03:44 <andytoshi> :) i got batch validation of sha2 down from 58.44ms to 39.41ms on my test machine with my scalar-mult elimination work this week
+03:47 <andytoshi> i got down to 48.32 ms by rearranging calculations to reduce # of calls to scalar_mul, then the rest of the way by separating out bits in the circuit-generation code and then treating them specially since their constraints have an especially simple form
+04:09 <andytoshi> the pedersen hash results are not so dramatic, for 768-bit hash i get from 8.04 to 7.14 ms
+04:35 <gmaxwell> andytoshi: for some reason there are a dozen papers for fast addition formula in projective coordinates, I dunno why people keep writing them.
+21:21 <andytoshi> i'm having an annoying time trying to add stack frames to the scratch space API
+21:21 <andytoshi> if every frame uses the same allocation, then when we run out of memory and have to reallocate, this potentially invalidates pointers that are still live
+21:22 <andytoshi> (actually this is always true, but without stack frames our usage patterns are limited to calling _resize exactly once before doing any allocations)
+21:22 <andytoshi> OTOH if i allocate a new slab for each frame, the accounting gets ugly
+21:25 <sipa> you can turn it into a list of allocated blobs, each larger than the previous
+21:25 <sipa> and you only need to deallocate the blobs, not the object in it
+21:26 <andytoshi> i don't understand, if i deallocate a blob, anything inside will be invalidated
+21:28 <sipa> yes, that's the point?
+21:28 <sipa> that's what our scratch space does too
+21:29 <sipa> you deallocate the whole scratch space at once, not the objects in it
+21:29 <andytoshi> yes     
+21:29 <andytoshi> i do not intend to change that
+21:29 <sipa> that's what i'm saying :)
+21:29 <sipa> but it doesn't have to be a single allocated scratch space
+21:29 <sipa> it could be a list of scratch blobs
+21:29 <andytoshi> ah, i gotcha
+21:30 <sipa> and when one is full, you create a new one, but the old one isn't invalidated
+21:30 <andytoshi> right
+21:30 <andytoshi> that's potentially quite wasteful .. but maybe it won't be with our patterns
+21:31 <andytoshi> oh, yeah, derp, every one of my frames knows exactly how much memory it needs before it does any allocations
+21:31 <andytoshi> ok thanks
+21:31 <sipa> the overhead of an allocation is 16-31 bytes
+21:31 <sipa> on 64-bit linux
+21:32 <andytoshi> it's not space i care about, but cache locality
+21:33 <andytoshi> but this is probably also not an issue, i'll have 2 or 3 blobs at most
+21:44 <gmaxwell> there is also a question of how much code needs out of memory error handling.
+21:47 <andytoshi> yeah, it's nice right now that we can call `scratch_space_resize` and if it passes, an actual allocation is guaranteed to succeed because the memory is already there..
+21:48 <andytoshi> oh, actually let me check what the ecmult code does
+21:49 <andytoshi> everything else tries to call `resize` and fails if it can't resize, so it already has to deal with OOM. the ecmult code is weird in that it first asks "how much memory can I get?" and then tries to allocate the maximum..
+21:50 <andytoshi> ah, ok, it also tries to call `resize`, after deciding how much memory it thinks it can get, then fails if this fails
+21:50 <andytoshi> so i think every current usage of the scratch space already has OOM paths
+21:53 <andytoshi> so i'm going to replace `secp256k1_scratch_resize` with a function `secp256k1_scratch_allocate_frame` and corresponding `secp256k1_scratch_deallocate_frame`
+21:53 <andytoshi> and drop `secp256k1_scratch_reset`
+21:54 <andytoshi> then `secp256k1_scratch_alloc` will work as before, it will return a pointer into the most-recently-allocated frame
+23:03 <andytoshi> nice, this works very well. i'd expected the extra allocations to kill my performance but i guess even several of them don't matter against a multi-millisecond crypto operation

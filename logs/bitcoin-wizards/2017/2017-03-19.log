@@ -1,0 +1,226 @@
+00:21 <amiller> i'd assume pretty much anything is possible once you start with anyone-can-spend
+00:23 <kanzure> great
+02:23 <bramc> amiller: Fair enough, in principle anyone can spend can be soft forked into the underlying transactions just being an accounting system with the authentication done by something new
+02:26 <amiller> bramc, it's pretty tricky still, because the problem is that the *next* transaction has to refer to the previous one by its TXID, which necessarily includes its inputs
+02:27 <amiller> so the MULTIINPUT idea is what iddo came up with for getting around that in a soft-fork compatible way
+02:27 <amiller> i *think* it is soft-fork compaitble
+02:28 <bramc> amiller: But you could have the 'real' signing layer refer to transactions using a different id. That requires potentially two utxo databases, which would be annoying
+02:29 <amiller> yeah, i thought for a while it was possible to do softfork for this without having to resort to building a whole new UTXO and somehow putting all anyonecanspend coins in thre
+02:29 <bramc> amiller: MULTIINPUT fixes the one case, but it would be nice if inputs just plain didn't go into the txid. That seems to be the way you'd do it starting from scratch
+02:29 <amiller> actually that is sort of an interesting thing, i don't think the "make an entire anyonecan spend special account" has been fleshed out as a general concept here
+02:30 <amiller> sidechains is the only proposal that really does that i think
+02:31 <bramc> sidechains doesn't include inputs in the txid/
+02:31 <bramc> ?
+02:31 <kanzure> http://elementsproject.org/ is where segwit came from
+02:32 <gmaxwell> the idea of leaving out the @#$@ signatures from the hashes predates any of that, and I believe many people have independantly suggested that it would have been a better design over time.
+02:33 <gmaxwell> In elements we made one such construction and worked through things like for engineering reasons you still need commitments to the signatures.
+02:40 <bramc> gmaxwell: What do you mean by commitments to the signatures?
+02:41 <gmaxwell> the block has to have a hash of the witnesses; or otherwise there is a trivial denial of service attack where you can feed a node malleated blocks with invalidated signatures. (and it's generally useful for accountablity to know what signature was actually used, when multiple administratively distinct signatures are possible)
+02:45 <bramc> Oh of course that's needed
+02:45 <bramc> But I wasn't 100% sure dropping the inputs is okay, sounds like it is
+02:46 <sipa> dropping the _inputs_, not just the input scripts?
+02:46 <sipa> elements does not drop the inputs
+02:46 <sipa> that would enable replay attacks
+02:47 <bramc> sipa: Salt in the transactions can prevent replay attacks
+02:47 <gmaxwell> and then require a perpetually growing used salt database.
+02:48 <bramc> If the salt's long enough choosing it at random should work fine
+02:48 <gmaxwell> except for the unprunable perpetually growing salt database...
+02:48 <bramc> Why do you need a salt database? Each transaction creator can make sure their own salt is fine by making it long enough and random
+02:49 <sipa> if you don't have address reuse, it is possible
+02:51 <bramc> Without address reuse you don't need the salt at all. It only applies in the case where, for example, someone's accepting donations, and then pays someone else for something, and that other person snarfs an identical-sized donation
+02:52 <sipa> right
+02:52 <bramc> And in that case both of the people doing donations can just choose long enough random salt and the problem goes away
+02:53 <gmaxwell> it's very hard to reliably prevent all possible cases of reuse, due to concurrency and state (e.g. restarts.)
+02:54 <bramc> Maybe there's an attack where I send you a payment which is a duplicate of another in exchange for something, then get a payment back from you for something else and reclaim the original payment
+02:55 <bramc> But then, a duplicate payment can be rejected for already being in the utxo set and won't go through until the old one is spent
+02:56 <sipa> assuming there is only one per block
+02:56 <eck> is this bitcoin lizards?
+02:57 <bramc> sipa: It would be totally reasonable to check the utxo set and reject transactions which have outputs which are already in there
+02:58 <sipa> bramc: yes, but the utxo set only has outputs from confirmed transactions
+02:58 <sipa> you can't prevent multiple concurrent unconfirmed payments to the same address
+02:59 <sipa> though i guess you introduce the concept of 'double pay' to the mempool as well, mimicking double spend prevention
+02:59 <bramc> sipa: right but that attack only matters when multiple senders are intentionally using duplicate salt
+02:59 <bramc> and yes it should be backed up in the mempool as well
+03:01 <bramc> There could be a compression trick where 'unsalted' transactions make their salt by hashing the inputs, and the size of those bytes doesn't count to the block size
+03:05 <sipa> bramc: btw, as the discussion stopped afterwards, do you understand how TXO commitments can give you proof of unspentness?
+03:07 <bramc> sipa: Uh, no, they only seem useful for proofs of spentness
+03:08 <bramc> having STXO commitments can work but only if the STXO set format is one which allows for proofs of non-inclusion which append-only formats don't
+03:08 <sipa> bramc: TXO commitments (as proposed by peter todd) are append only, but still mutable
+03:09 <sipa> so the spent entries are overwritten
+03:09 <sipa> but there just is no rebalancing
+03:09 <sipa> as there is no rebalancing, wallets can easily keep track of where their own outputs in that tree are
+03:10 <bramc> Oh that, yeah, that seems to combine the worst of everything
+03:10 <sipa> while full nodes can completely forget it (i.e., the have no database or UTXO set at all anymore)
+03:10 <sipa> *they
+03:11 <sipa> wallets provide a proof that their inputs are in the tree, with enough information for full nodes to recompute the root after adding outputs and overwriting inputs
+03:11 <bramc> Not sure how that all works. Wallets wanting to prove unspentness of their own things still have to get updates to new roots
+03:11 <sipa> sure, they need to see the blocks
+03:12 <sipa> they can also outsource it
+03:12 <sipa> and full nodes can keep a partial utxo tree for recently created outputs, so the proofs are only needed for spending old coins
+03:12 <bramc> They can also outsource updating their unspent proofs in a much simpler format
+03:13 <bramc> And full nodes can remember what the recent updates were in a simpler format as well
+03:13 <sipa> i really like the idea of making the UTXO set size something that doesn't impact full node scalability anymore
+03:13 <sipa> of course, it comes with very different costs elsewhere
+03:14 <bramc> A simpler format gets all the same advantages
+03:14 <sipa> what do you mean by simpler format?
+03:15 <bramc> I mean having a simple utxo root like I proposed
+03:15 <sipa> oh, there are certainly many alternatives to the commitment structure
+03:15 <sipa> i still haven't read your proposal, and i plan to
+03:16 <sipa> but this idea of moving the (U)TXO set out of full nodes changes the priorities
+03:16 <bramc> My proposal is a really simple patricia trie with one performance trick thrown into the semantic definition and a bunch of tricks in the non-reference implementation to improe cache coherence
+03:17 <bramc> Fully relying on that is potentially problematic because a wallet which has been asleep for a while still needs to find a truly full node to get its proofs
+03:18 <bramc> But that issue is orthogonal to any issues of UTXO or TXO format, at least among the ones we're discussing. They all support it.
+03:19 <sipa> Absolutely.
+03:19 <sipa> But if for example no (or few) nodes will actually keep the full dataset around anymore, something like memory compactness becomes relatively unimportant.
+03:20 <sipa> So I just wanted to make sure you understood the idea.
+03:20 <bramc> Yeah I understand the idea, but having the whole world rely on a relatively small number of nodes to actually keep everything around is alarming to me
+03:21 <sipa> Nobody needs to keep everything.
+03:21 <sipa> And the blockchain still exists, you only need to replay it and apply it to your own subset.
+03:22 <bramc> *somebody* needs to keep everything around, because wallets reanimating after years of being asleep and wanting to spend is an important use case
+03:22 <sipa> well, sure, just replay old blocks
+03:22 <sipa> dumb storage is easy
+03:22 <bramc> That might be quite a bit of replaying
+03:23 <sipa> indeed, but it's much simpler than fully validating history
+03:23 <bramc> My thought is that it's possible to get away with doing everything the dumb way by using an efficient implementation
+03:24 <sipa> my opinion is pretty much the opposite
+03:24 <sipa> i think UTXO lookup/updating is already too slow, and it's only getting worse
+03:24 <bramc> Any of these formats will allow a simple proof of validity of every block
+03:24 <sipa> and any commitment structure that needs updating in real time will make it an order of magnitude worse
+03:24 <bramc> What's involved in it currently?
+03:25 <sipa> looking up an entry in the database, deleting it, and adding a new one
+03:25 <sipa> those are batched for hundreds of blocks, and cached in memory
+03:25 <sipa> and the occasionally flushed to disk
+03:26 <bramc> Not knowing how these databases work it's hard for me to evaluate. This sounds very strange
+03:26 <sipa> a disk lookup can be multiple milliseconds
+03:26 <sipa> you're not going to do better than that times the number of inputs
+03:26 <bramc> Well yes you want the utxo set to easily fit in memory
+03:27 <sipa> it's several GB already
+03:27 <sipa> if the whole thing is in memory, it's easy
+03:27 <sipa> but for many devices, it already can't
+03:27 <bramc> The inputs can be easily verified if they're hashes
+03:28 <sipa> so we'd need consensus rules to curb the utxo set growth
+03:28 <sipa> (which we probably should have anyway... but blah blah political drama)
+03:29 <bramc> Well *for now* it all fits in memory easily on most full nodes and having nodes do the dumb thing before it's necessary to require the much more complicated thing would give lots of lead time
+03:30 <sipa> it only fits in memory on dedicated machines, really
+03:31 <sipa> the representation in memory is several times larger than the one on disk
+03:31 <sipa> http://bitcoin.sipa.be/utxo_size.png <- i should redo this
+03:31 <gmaxwell> (as the one on disk is compressed in a multitude of ways.)
+03:31 <bramc> In the data structure I made the representation in memory is only slightly bigger than the list of hashes concatenated
+03:32 <sipa> but we'd pretty much need to replace the whole database with your representation?
+03:33 <sipa> or can it deal with just having a subset loaded from disk?
+03:34 <bramc> Not sure what you mean by 'a subset'
+03:34 <sipa> right now, the full utxo set is only on disk
+03:34 <bramc> or what exactly is currently stored on disk
+03:34 <sipa> and there is a cache/write buffer in memory
+03:34 <sipa> on disk there is LevelDB datbase with txid -> [list of unspent outputs] map
+03:35 <sipa> i'm working on changing that to a [txid,vout] -> {unspent output} map
+03:35 <sipa> and there is a cache in memory that keeps a subset of it around
+03:35 <sipa> if you set the cache size very high, it can become effectively the entire set
+03:36 <sipa> but we can't assume that you can just load the whole thing in memory
+03:36 <bramc> I haven't implemented it as a cache
+03:36 <sipa> most devices that run bitcoin core can't do that
+03:37 <bramc> You could easily tune my thing so that the leaves were kept on disk, that would result in a block update being done as basically a single scan across the whole set
+03:38 <sipa> that's why i like delayed commitments... they can be computed asynchronously, and can use a commitment structure that is independent from the database implementation
+03:38 <sipa> just read through the whole database once per week, and compute its hash (by merkleizing the items on the fly)
+03:38 <bramc> Commitments need to be delayed, it's just a question of how delayed
+03:39 <sipa> if it's delayed enough, you don't need any efficient updating at all; just recompute the whole thing
+03:40 <bramc> Yes that's the easy way, but there's no harm in using a format which makes incremental updates possible
+03:40 <sipa> absolutely
+03:40 <sipa> especially if it's something that is easily constructible from a sorted list of entries
+03:41 <bramc> I need to implement on-the-fly computation of my format on a sorted list of entries, also need to mention that on list because it came up
+03:41 <sipa> but at this point, my biggest uncertainty is whether we want UTXO commitments at all... or at least whether we want mandatory UTXO commitments at all, as they preclude any future change that removes the full utxo set from full nodes
+03:42 <bramc> Well full nodes need the full utxo set to validate blocks
+03:42 <sipa> not in a TXO+proofs model
+03:42 <sipa> which i'll very readily admit is not nearly researched enough to consider for the short term
+03:42 <bramc> You can also have utxo+proofs and it's a lot simpler. Apples to apples it's all the same data flows
+03:43 <sipa> ah yes, if blocks are easily applicable to subsets of UTXOs in it
+03:43 <sipa> agree!
+03:44 <bramc> Proofs of blocks could be shipped around with blocks easily enough
+03:44 <sipa> cool
+03:44 <sipa> i'll read more about this
+03:44 <sipa> it's been useful to bring it up :)
+03:45 <bramc> How are nodes validating blocks currently?
+03:46 <sipa> go through the inputs, find them in the database (with big caching layer in between), then build a batch of updates to apply to the database (which removes inputs and add outputs), iterate through the scriptsigs and validate them, and if they are all good, apply the batch to the cache (and perhaps trigger a flush to disk, if memory is low)
+03:48 <bramc> Using my non-reference implementation with the leaves on disk should be able to utterly ream that in terms of performance
+03:50 <sipa> how so?
+03:51 <sipa> i don't see how a commiting version would not do any of the steps that are already being done
+03:52 <bramc> It has a much better idea of exactly where everything is, there's semantic simplicity in knowing that you've just got a hash set
+03:52 <sipa> LevelDB also knows exactly where everything is...
+03:52 <bramc> hrm, fair enough, mostly after that it's just more compact
+03:53 <sipa> why would it be more compact
+03:53 <bramc> hashes are all the exact same size
+03:53 <sipa> so? the current implementation has no hashes at alll
+03:53 <sipa> and you still need the full utxos *somewhere*
+03:53 <sipa> which are not constant size
+03:53 <bramc> although if leveldb is really doing things right it should be about the same, but with the calculation of hash roots doing no harm
+03:54 <bramc> Yeah I'm assuming the full utxos are somewhere else
+03:54 <sipa> well, *all* the current time is spent dealing with the full utxos
+03:55 <bramc> right the current world is basically proofless, so when there's a reference to a utxo you need to go look up what the pkscript is
+03:55 <sipa> indeed
+03:56 <sipa> so in my view (but i'm glad to be proven wrong) any commitment structure is going to be purely additive to what we're already doing
+03:57 <sipa> and perhaps that extra is negligable or insignificant, but i'm skeptical about that
+03:57 <bramc> In a better world whenever you get a block it comes with all the earlier pkscripts and a proof of inclusion of its inputs in the current utxo set
+03:57 <sipa> yup
+03:57 <bramc> This better world is annoying because it requires no lag on utxo commitments at all
+03:58 <bramc> So it both enables and requires aggressive commitments
+04:06 <bramc> There are different levels of functionality here. One is to allow pruning of old history, that can be accomplished with occasional commitments. Another is to allow proofs of validity of nodes. That second one really sucks
+04:07 <bramc> Basically it can be done, but it requires a completely up to date root in every block, and peter todd's txo commitment structure doesn't change that requirement any
+04:08 <bramc> So wallets are stuck asking for updates to proofs of their own utxos still being u from nodes, which are cheap on an ongoing basis but get expensive when the gap is long enough because they require either a fresh lookup or re-running everything
+04:09 <bramc> On the plus side, each of those lookups is done by *one* node, and the proof is simply included in the block and verified by everyone else, so yeah it's a big win
+04:11 <bramc> And merging together proofs is actually pretty easy - a wallet can give a proof of unspentness from a milestone a while back and the full node can merge in the update since then easily
+04:12 <bramc> Those milestones don't even have to be baked into the format, they can be conventions of the peer protocol
+04:13 <sipa> i believe peter todd has work on delayed txo commitments as well that merge proofs from multiple blocks, but i haven't read up on that either
+04:14 <bramc> He's doing all the same stuff in obfuscated form
+04:14 <sipa> haha
+04:15 <bramc> There are some performance optimizations he's doing which might or might not help, and there are simpler ways of doing those same optimizations (simpler than what he's doing, more complicated than what I've built)
+04:17 <bramc> But all that doesn't change the algorithmic structure: There's a commitment at every block which can be used to prove the very next block
+04:19 <bramc> His approach does help a bit if you want servers to be able to rolling calculate that root without the benefit of the proofs. That doesn't seem particularly useful
+04:21 <bramc> or rather, you can get that same benefit by making everything trail a bit
+04:21 <bramc> Maybe it's possible to keep the trailing just a little bit and the constant proofs. Need to think about that a bit more.
+04:23 <sipa> the insertion ordering is nice for those that need to keep subsets around, as the vast majority of spends are recent
+04:24 <sipa> but perhaps the idea of having a structure that is not insertion-ordered but can be used for both utxo commitments and a full-nodes-utxo-less world is appealing enough to consider
+04:28 <bramc> Insertion ordering is a constant factor optimization
+04:28 <sipa> depends for what, and depends on usage pattern
+04:28 <bramc> And the same effect can be had with a much more general purpose data structure
+04:29 <bramc> Basically you make a trie which stores variable length strings and store the insertion numbers
+04:30 <bramc> That gets you all the performance benefits of insertion ordering without something so bespoke
+04:41 <bramc> The current UTXO set could probably be compacted down into less than half a gig in memory with an insertion ordered data structure. Problem being that it's all insertion numbers and you need to go from txids to insertion numbers
+04:42 <sipa> eh, no
+04:42 <bramc> no what?
+04:44 <sipa> it's 1838178283 bytes, just serializing the entries back to back without any commitment structure
+04:44 <bramc> How many entries?
+04:45 <sipa> 46812974, from 18331102 different transactions
+04:45 <bramc> At the extreme of aggression of compacting the transaction ordered set it's a bit field
+04:46 <sipa> i'm confused
+04:46 <sipa> just the txids of 18331102 transactions takes more than 500 MB
+04:47 <bramc> Yeah that's the problem: The transaction ordered set isn't so useful without going from txid -> entry number. The txids by themselves are quite a bit bigger
+04:49 <bramc> But the commitment structure could be made much smaller. You could trivially represent it all as a commitment to a bitfield
+04:50 <bramc> Maybe that isn't a bad idea. Proofs of txid -> position are taken directly out of the block chain
+04:54 <bramc> Then the math is: for about 50 million txids, adding commitments roughly doubles the size of storage, and the underlying storage is 50 million divided by 8 because it's only one bit per. That's about 12 megabytes.
+04:56 <bramc> If the size of the utxo set isn't much less than 1/10 the size of the txo set it's going to be really, really hard to beat this data structure
+05:03 <bramc> Presumably the txo set is much bigger but ever 120 megabytes wouldn't be a big deal
+05:05 <sipa> there have been 206M transactions total
+05:06 <sipa> over 91% have had all their outputs spent
+05:07 <bramc> How many outputs from those 206M transactions?
+05:08 <sipa> i don't have the number for that
+05:09 <bramc> One hacky but serviceable thing to do would be to start the set at a particular block and everything before that is positioned by its place in the utxo set at that time, to make it smaller
+05:13 <bramc> Then presto it's down to 12 megs today, and even if every block is full it's only growing at a rate of 30 megs/year
+13:19 <petertodd> bramc: your claim that TXO commitments requires an up-to-date commitment in each block is mistaken; they do not require a consensus protocol change at all: https://lists.linuxfoundation.org/pipermail/bitcoin-dev/2017-February/013591.html - I also gave a talk on this at mit earlier this month: https://twitter.com/petertoddbtc/status/838517271668604929
+13:20 <petertodd> bramc: secondly, your claim that TXO commitments requires a txid->index mapping to be kept is also mistaken, as it's only needed for interoperability between non-txo-commitment supporting nodes and upgraded nodes; it can be dropped if all your peers support txo commitments
+13:21 <petertodd> bramc: (you may want a mapping for reorgs of recent blocks, but that mapping only needs to store a small set of recently created txids)
+17:39 <bramc> petertodd: I meant the data needs to be kept up to date, not that it needs to be in the data format. If the data is canonical then every peer can calculate it locally and proofs can be sent in a side channel, which is kind of neat
+17:45 <bramc> petertodd: As for needing the txid -> position, the importance of it comes in when you receive a transaction which doesn't include position information, so you need to look it up. You can require a proof of position, which totally works, and is handy because the proofs of position basically never change except for extremely recent things which you can have cached
+17:46 <bramc> petertodd: I said before that the optimization which TXO commitments allow which might really help is compacting down the set. Running the numbers on it, if you turn that up to 11 and make it a bitfield everything works very well and I actually like that proposal
+17:49 <bramc> Making the commitments canonical so they don't have to be put in the blockchain itself is kind of neat. It makes there be some hope that an extension can actually be adopted in the current political climate, because there's no blockchain extension needed
+19:07 <bramc> I'm actually excited about having a txo bitfield. It seems to really work
+19:14 <sipa> what does the bitfield represent?
+19:19 <bramc> sipa the bitfield is just a bitfield of which txos are still in the utxo set: 1 for included, 0 for spent
+19:20 <bramc> indexed by position, obviously
+19:23 <sipa> that's an ever growing structure
+19:23 <sipa> presumably the ratio of txo vs utxo will increase over time
+19:24 <bramc> Yes it's a txo set as peter todd proposed. You can compactify down the older parts as they get overrun with with zeros and hence can be compressed to be smaller
+19:24 <sipa> i see
+19:24 <bramc> And the constant factors are so favorable it's ridiculous
+19:27 <bramc> Even without that compactification it's entirely practical. And it has the benefit that the proofs of position don't change after extremely short term reorgs so wallets can remember them forever. And it dramatically cuts down on database writes because the only real alterations are to spent status which are mostly done in memory
+19:33 <bramc> Funny how a constant factor of 256 actually matters
+19:52 <sipa> hahaha

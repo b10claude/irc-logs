@@ -1,0 +1,1363 @@
+00:00:09 <sipa> and immediately creating a bitcoin transaction to move them to a self-controlled address
+00:00:59 <gmaxwell> reindex working very nice.. I'm glad its in the backround.
+00:01:16 <gmaxwell> If people wouldn't be silly with it it would almost be cool to have it be an rpc. :)
+00:02:57 <gmaxwell> it's interesting that it's fairly slow in valgrind even with only 15000 blocks
+00:03:07 <gmaxwell> (i'm running gettxoutsetinfo concurrently with reindex)
+00:03:22 <Diablo-D3> >valgrind
+00:03:23 <Diablo-D3> >slow
+00:03:36 <sipa> hmm, that cannot work - the RPC takes cs_main, and reindex needs that for importing a block
+00:03:38 <Diablo-D3> ACHIEVEMENT UNLOCKED: MASTER OF THE OBVIOUS
+00:03:53 <gmaxwell> sipa: it appears to temporarily block reindex.
+00:04:00 <sipa> yes, expected
+00:04:21 <gmaxwell> Right. I didn't mean actually concurrent, but calling it while it's going on. (basically trying to trigger locking bugs)
+00:04:30 <sipa> there is some flaw with reindex/loadblock/bootstrap.dat, which we shouldn't forget: it disables the IBD mechanism temporarily; there should be some forced restart of IBD when they're done
+00:04:31 <gmaxwell> takes 40 seconds at height 20k to call it.
+00:04:37 <Diablo-D3> ooh ooh
+00:04:41 <Diablo-D3> I know how to trigger lockup bugs
+00:04:44 <Diablo-D3> use threads!
+00:04:46 * Diablo-D3 runs
+00:16:11 <gmaxwell> sipa: hm, I aborted a reindex, restarted.. it seemed to continue an ibd download. then I abored that started with reindex again.. and it seems to be reindexing everything.
+00:18:40 <slush1> can anybody send me to some starting point how to start process with my first shiny BIP?
+00:18:59 <sipa> gmaxwell: what did you expect?
+00:19:25 <sipa> -reindex means "throw out indexes, and build them again"
+00:20:19 <gmaxwell> sipa: two things— you mentioned it not starting ibd, so I expected it to be stuck.  I also I kinda of expected reindex to not know the rest of the chain was there after it had been aborted. E.g. if I let it reindex to height X and aborted I expected it to only reindex to X on the restart, having forgotten about the rest of the chain.
+00:21:17 <sipa> gmaxwell: maybe you were lucky and a new block had just been found?
+00:21:32 <gmaxwell> maybe.
+00:21:53 <sipa> anyway, -reindex doesn't overwrite any data, so if you abort, and rerun with -reindex it will still find all old data
+00:22:10 <sipa> it just scans the block files for things that look like blocks, and adds them to the index
+00:22:18 <gmaxwell> I must be pretty lucky, it just did it four times in a row. :P
+00:22:22 <sipa> :o
+00:22:33 <sipa> doing normal IBD in between is... interesting I guess
+00:22:44 <slush1> Just found something in https://en.bitcoin.it/wiki/BIP_0001, but it is still unclear to me if I should firstly write email to Genjix or not. Is he even alive?
+00:23:31 <gmaxwell> slush1: Try and if he's not, you tell us so we can appoint a new bureaucrat?
+00:23:46 <sipa> yeah - the bureaucrat shouldn't delay the process
+00:23:46 <slush1> gmaxwell: ok
+00:24:02 <sipa> but at least some coordination about the numbers is nice (there have been problems in the past...)
+00:24:32 <gmaxwell> sipa: obviously we need to use bitcoin for the sequence assignment. :P
+00:24:52 <sipa> gmaxwell: what happens is that the block files remain there, but since the metadata is used to find which blockfile has space, most of them are considered empty from the software point of view
+00:24:53 <gmaxwell> sipa: ah, I'd forgotten you changed how the space usage in the block files work so it isn't just pure append anymore.
+00:25:46 <sipa> i suppose that if there are no stale blocks in both runs, you exactly overwrote the existing blocks with their corresponding instances from IBD
+00:25:57 <sipa> so a reindex afterwards still found everything
+00:26:01 <sipa> which is kinda nice :)
+00:26:47 <gmaxwell> yea, I could see it overwriting out of sequence and then getting stuck.
+00:27:08 <gmaxwell> (well it should continue from the network— and as I mentioned, the IBD pull seems to still be active for some reason)
+00:30:02 <gmaxwell> wow .. okay thats fun.
+00:30:22 <gmaxwell> it was trucking along to 188643 and then exploded with hundreds of orphan blocks and is now 'stuck'
+00:30:46 <gmaxwell> I'm guessing what we were talking about did actually happen, but only later in the chain?
+00:30:49 <sipa> note that orphans found in loadblock/bootstrap/reindex are not stored in memory
+00:31:20 <gmaxwell> ah it's not stuck, it's getting blocks from some remote peer very slowly.
+00:31:29 <gmaxwell> like .. tens of seconds per block
+00:31:39 <sipa> ha
+00:31:46 <gmaxwell> I guess it got a new block from the network during reindex.
+00:31:46 <sipa> -connect=127.0.0.1 FTW
+00:31:55 <Diablo-D3> tens of seconds per block? thats still faster than 0.6.x
+00:32:03 <Diablo-D3> :<
+00:32:27 <gmaxwell> sipa: yea, though thats a bit ugly. hm.
+00:34:40 <sipa> Diablo-D3: try git HEAD :)
+00:34:59 <Diablo-D3> nothx.
+00:37:16 <jgarzik> ah good, the wallet fix was pushed
+00:37:39 <jgarzik> gmaxwell: so you're seeing the orphans/stuck stuff too now?
+00:37:54 <jgarzik> I had to restart a few times last night, before getting fully caught up
+00:39:20 <jgarzik> ultraprune is clearly a resource win here.  disk light barely blips, versus BDB.  disk wait (or lack thereof) reflects that.
+00:39:40 <jgarzik> haven't looked at CPU usage during IBD post-193000
+00:40:21 <sipa> should be >100% :)
+00:40:37 <gmaxwell> jgarzik: my comment and surprise here was limited to reindex.
+00:40:55 <gmaxwell> jgarzik: The orphans during IBD is something we've long (always?) had.
+00:41:36 <jgarzik> maybe I did not see them as much, because BDB was somehow slower or different.  rate of dups and orphans definitely seems up, here
+00:41:37 <gmaxwell> jgarzik: it's not stuck as far as I know though. What happens is during the IBD you'll get a new block far up the chain the you go fetching it's parents backwards and they're all orphans.
+00:41:47 <gmaxwell> hm.
+00:42:24 <gmaxwell> Well it certantly did it before, irritated the heck out of me because it would stop my fast local pulls and have me fetching from some Apple IIc in south africa.
+00:43:59 <Diablo-D3> on a 2400 baud modem
+00:44:13 <jgarzik> Atlas is so fscking useless
+00:44:23 <gmaxwell> Diablo-D3: no, it's a 300 baud acoustic coupler.
+00:44:27 <gmaxwell> jgarzik: what now?
+00:44:40 <gmaxwell> Diablo-D3: 2400 baud would actually be enough to keep up with the blockchain currently. :P
+00:45:29 <jgarzik> gmaxwell: the thread where you and cascasius(sp?) are talking, and cascasius(sp?) is smacking Atlas around
+00:45:49 <jgarzik> https://bitcointalk.org/index.php?topic=119525.0;all
+00:46:18 <jgarzik> nothing remotely considered important
+00:46:43 <sipa> (sp?) ?
+00:46:51 <jgarzik> sipa: unsure of speling
+00:46:53 <jgarzik> ;p
+00:47:05 <sipa> casascius
+00:47:11 <gmaxwell> jgarzik: oh god. I forgot he was watching that thread.
+00:47:24 <gmaxwell> jgarzik: I just spell everyone's name wrong. No one seems to complain. :P
+00:48:06 <gmaxwell> You can ask amiller, had dinner with him the other night and it took me a half hour to remember wumpus' irc nick— all I could think of was w<tab>  :P
+00:48:41 <sipa> gmaxwell: loi
+00:50:55 <BlueMattBot> Project Bitcoin build #110: FAILURE in 1 hr 24 min: http://jenkins.bluematt.me/job/Bitcoin/110/
+00:51:23 <gmaxwell> jgarzik: Atlas works at odds with his stated goals, — he makes me want to centeralized bitcoin just so we can write him out of it. :P
+00:52:44 <BlueMatt> ummmm...thats not good
+00:53:07 <BlueMatt> does that patch not work on ultraprune?
+00:53:43 <sipa> it's the first time PullTester ever tries building/running something derived from ultraprune since the test merges
+00:53:52 <gmaxwell> BlueMatt: it seems to have accepted some blocks.
+00:54:04 <gmaxwell> Which means you may have just prevented the end of the universe, congrats.
+00:54:17 <BlueMatt> hmm?
+00:54:50 <gmaxwell> BlueMatt: if I'm not misreading the test output it only starts complaining at height 100, which means the patch that allows the lower difficulty blocks should have worked, no?
+00:54:54 <BlueMatt> no, its gotta be a bug with the tester (unless ultraprune is REALLY broken...) bitcoind and bitcoinj acceptance differs on block b1
+00:55:12 <gmaxwell> ooh. okay, I'm misreading it.
+00:55:30 <BlueMatt> it gets an incorrect result for 66/66 blocks...
+00:55:43 <sipa> but the pulltest of the reindex patch is interesting: there actually is a bug in there
+00:56:34 <BlueMatt> oh, good, dont have to re-run the test :)
+00:56:42 <sipa> anyway, high time to go to bed
+00:56:48 <BlueMatt> night
+00:57:08 <BlueMatt> wait, am I missing some new place the patch needs to touch to create the altcoin?
+00:57:26 <sipa> how does it differ?
+00:57:43 <sipa> i can't think of anything obvious
+00:58:11 <gmaxwell> -    nSubsidy >>= (nHeight / 210000);
+00:58:11 <gmaxwell> +    nSubsidy >>= (nHeight / 150);
+00:58:21 <sipa> nah, that won't be a problem
+00:58:22 <BlueMatt> its just different genesis, powlimit, subsidy change limit, etc
+00:58:32 <BlueMatt> and pchMessageStart, but thats it
+00:58:44 <gmaxwell> pchMessageStart, block.nNonce (genesis)
+00:58:57 <sipa> all fine
+00:59:18 <gmaxwell> sipa: do you have special casing of the genesis block? You mentioned acceptblock wouldn't take it before.
+00:59:19 <BlueMatt> oh...actually...
+00:59:26 <BlueMatt> it is accepting up to the first test-block
+00:59:32 <BlueMatt> "ERROR: CheckInputs() : tried to spend coinbase at depth 99"
+00:59:35 <BlueMatt> may actually be a bug
+00:59:53 <gmaxwell> BlueMatt: would be helpful if debug log was stdout in that test.
+00:59:58 <gmaxwell> well. maybe.
+01:00:08 <sipa> BlueMatt: how does it test whether a block gets accepted?
+01:00:12 <BlueMatt> gmaxwell: Ill see what I can do
+01:00:22 <BlueMatt> sipa: it just pings the bitcoind to get its best block
+01:00:38 <sipa> ok, should work
+01:00:56 <BlueMatt> but debug.log does indicate it did reject a should-be-valid blocks
+01:01:01 <gmaxwell> interesting, a difference in the coinbase permissable hight check would be bad indeed.
+01:01:02 <BlueMatt> s/blocks/block/
+01:01:33 <gmaxwell> Fencepost error in the height in chain? hm. how would that have been introduced.
+01:03:30 <sipa> gmaxwell: yes there is special casing for the genesis block, but it shouldn't be affected
+01:03:58 <sipa> it tests for hashGenesisBlock, which I assume got updated in BlueMatt's patch
+01:04:07 <BlueMatt> yes
+01:05:18 <sipa> anyway, if this turns out to be an actual ultraprune bug, i'm personally gonna send PullTester a cookie!
+01:06:02 <sipa> but now: sleep
+01:06:09 <BlueMatt> night sipa
+01:10:02 <BlueMatt> are there no blocks on testnet3 which spend a coinbase at exactly the min depth?
+01:11:30 <gmaxwell> BlueMatt: I don't believe I added any that did. I will be surprised if gavin didn't however.
+01:12:16 <BlueMatt> hmm...
+01:14:39 <gmaxwell> There should be ones in the production chain too.
+01:14:46 <gmaxwell> God knows I put a bunch in the namecoin chain.
+01:15:14 <gmaxwell> And IIRC some bitcoin pools were spending at the minimum. Maybe they never actually made it? hm.
+01:15:19 <BlueMatt> yea...im doubting there exist none...must be a test error
+01:16:20 <gmaxwell> well, the test shouldn't be able to distinguish ultraprune from the old code. So that it can is interesting!
+01:16:57 <BlueMatt> im still thinking patch issue
+01:20:06 <BlueMatt> gmaxwell: jenkins should archive debug.log after next build
+01:20:11 <BlueMattBot> Project Bitcoin build #111: ABORTED in 28 min: http://jenkins.bluematt.me/job/Bitcoin/111/
+01:25:39 <sipa> it seems to me that ultraprune and preultraprune test for the same thing: the difference in nHeight between the block containing the coinbase and the block spending it should not be structly less than coinbase_maturity
+01:26:40 <gmaxwell> the preultraprune test is kinda goofy.
+01:27:06 <gmaxwell> the stepping backwards and seeing if it hits the same block along the way. 0_o
+01:28:43 <gmaxwell> I note that the old test couldn't hit the error if it was walking orphans.. but that wouldn't make it have a validity difference, thought it might change what error you get on an invalid block.
+01:29:15 <sipa> orphans never get into the block index
+01:29:25 <BlueMatt> the first block (which is rejected) should be valid
+01:29:53 <sipa> you got an error in debug.log?
+01:29:58 <BlueMatt> there is absolutely nothing special about the first block (though it does spend at min coinbase depth)
+01:30:06 <BlueMatt> yea "ERROR: CheckInputs() : tried to spend coinbase at depth 99"
+01:33:18 <gmaxwell> BlueMatt: can you make it print pindexBlock->nHeight and coins.nHeight ?
+01:33:23 <gmaxwell> it's not clear to me which is wrong.
+01:34:00 <sipa> everything smells like an off-by-one, but i don't see it
+01:34:19 <BlueMattBot> Project Bitcoin build #112: ABORTED in 14 min: http://jenkins.bluematt.me/job/Bitcoin/112/
+01:35:37 <sipa> BlueMatt: just to be clear, it spends at 100 block difference, or at 100 confirmations?
+01:35:43 <sipa> i'm
+01:35:50 <sipa> your test, that is
+01:36:41 <BlueMatt> lets see, it should be building exactly 100 blocks on top of genesis, then attempts to spend from the first in the 101st
+01:36:48 <BlueMatt> (if Im reading the code right)
+01:36:51 <BlueMatt> http://jenkins.bluematt.me/pull-tester/files/FullBlockTestGenerator.java
+01:37:42 <gmaxwell> spend block 1 at block 101, right?
+01:38:56 <BlueMatt> yes
+01:39:06 <BlueMatt> (where coinbase is 0)
+01:39:24 <sipa> genesis, you mean?
+01:39:40 <gmaxwell> so pindexBlock->nHeight should be 101, and coins.nHeight == 1 so 101-1 = 100  which is not < COINBASE_MATURITY.  So which value is unexpected?
+01:39:41 <sipa> in that case: that should indeed be allowed
+01:40:26 <BlueMatt> ok, re-running with a printf("pindex: %d, coins: %d\n", pindexBlock->nHeight, coins.nHeight);
+01:40:34 <gmaxwell> thanks.
+01:40:36 <BlueMatt> sipa: yea, sorry genesis is 0
+01:42:41 <gmaxwell> BlueMatt: [OT] if you're taking notes on tests, you should have a test that tries to spend in the very same block. Seems like that would be an easy mistake to make for someone who uses iteration to check this like the old reference code.
+01:43:35 <BlueMatt> gmaxwell: ack....Ill add it to my list of to-be-added blocks next time I do
+01:45:57 <sipa> BlueMatt: i owe you
+01:46:21 <sipa> that code uses getbestblock as 'current' pindexBest
+01:46:35 <sipa> but that is before the currrnt is best is updated
+01:46:45 <sipa> -> off by one
+01:47:15 <gmaxwell> BlueMatt: you have rescued bitcoin yet again.
+01:47:28 <BlueMattBot> Project Bitcoin build #113: ABORTED in 7 min 16 sec: http://jenkins.bluematt.me/job/Bitcoin/113/
+01:47:37 <gmaxwell> BlueMatt: and yea, I said before that this was a good part of the testing we needed for ultraprune. :P
+01:47:43 <BlueMatt> sipa: hey, thats what jenkins is there for :)
+01:47:44 <sipa> so it uses the height of its parent instead of its own
+01:48:12 <sipa> BlueMatt: still, i owe you - remind me if i ever see you irl :)
+01:48:15 <gmaxwell> BlueMatt: do you also have a test which is on the other side of the boundary? e.g. at 99?
+01:48:18 <BlueMatt> sipa: will do
+01:48:23 <BlueMatt> gmaxwell: IIRC, yes
+01:48:30 <gmaxwell> okay. good.
+01:48:58 <gmaxwell> also, wtf, why isn't there a at boundary test in testnet3. tisk tisk.
+01:48:58 <BlueMatt> yea, b20 appears to be: "Attempt to spend a coinbase at depth too low"
+01:49:42 <BlueMatt> anyway...back to reverse header syncing bitcoinj :)
+01:50:19 <gmaxwell> Ideally it would be a test at 99. Since it's not hard to have a bug thats okay at 70 off but broken at 1 off.
+01:50:55 <BlueMatt> yea, if Im reading it right, its short by one
+01:51:26 <BlueMatt> (I sure hope I did 99, would be stupid to have done some arbitrarily low value)
+01:53:25 <sipa> if you didn't you still add one at 99
+01:53:43 <sipa> anyway, will fix tomorrow
+01:53:46 <sipa> cua
+01:53:54 <BlueMatt> gnight (finally)
+01:54:16 * gmaxwell moves his mining nodes off ultraprune before someone gets clever. :P
+01:54:43 <BlueMatt> (if anyone is waiting on pull-tester for anything, I went ahead and paused it to avoid having this bug cause pulls that get rebased to be marked invalid)
+02:00:45 <gmaxwell> jgarzik: good thing atlas hasn't discovered our true diabolical plans yet.
+02:03:52 <theymos> You better watch out; he'll keep posting dozens of threads per day until he defeats you CIA-sponsored demons.
+02:04:25 <Diablo-D3> hey its a theymos
+02:04:43 <Diablo-D3> theymos: so, since you owned 3.3% of glbse, Im going to sue you for 20k btc.
+02:04:46 <Diablo-D3> goat said I can
+02:06:28 <gmaxwell> theymos: s/day/hour/
+02:07:03 <theymos> Diablo-D3: Funny how he forgot about his vehement posts about how he legitimately owns shares in GLBSE... ;)
+02:07:19 <Diablo-D3> OOH!
+02:07:21 <Diablo-D3> I CAN SUE GOAT!
+02:07:26 <gmaxwell> theymos: posts like this are really disappointing, https://bitcointalk.org/index.php?topic=4384.msg1288826#msg1288826
+02:08:26 <BlueMatt> wow...
+02:08:29 <theymos> Yeah.
+02:08:43 <Diablo-D3> >bloom filters
+02:08:50 <Hasimir> gmaxwell, think of it this way; he serves as a demonstration of what happens when people don't take their meds
+02:08:52 <Diablo-D3> why the fuck do people even care about those
+02:09:05 <Diablo-D3> I mean, its bad enough I use them in my STM impl to great effect
+02:09:25 <gmaxwell> theymos: he's also gone basically nuts on every other bitcoin forum available to him. He's most of the edits on the wikipedia article, he's made 5 /r/bitcoin posts today at a minimum (each under another identity)
+02:09:52 <Hasimir> yep, not taking his meds
+02:10:03 <gmaxwell> I can only hope that he's spending so much time on this that he's not actually eating and will pass out eventually.
+02:10:04 <theymos> gmaxwell: I don't ban him because underneath his hyperbole he does often make a few good points. For example, I do think that ultraprune is potentially very dangerous and needs a lot of testing.
+02:10:31 <gmaxwell> theymos: I'd like you to look at the logs here about that.
+02:11:16 <theymos> I mean that ultraprune is dangerous just because it's a major code change. The idea is fine.
+02:11:21 <gmaxwell> theymos: we've have extensive discussion about this, including a recommendation I made that potentially we should have 0.8.0 be advised to be for end users only (not miners or infrastructure)
+02:11:37 <Luke-Jr> theymos: what's the excuse for trolls like Diablo-D3 and kano?
+02:11:55 <gmaxwell> theymos: This is not a novel idea; his fearmongering has not made a contribution. And the histeria makes me want to reconsider my involvement with bitcoin.
+02:12:21 <gmaxwell> theymos: or at least if it expanded to more than him and his socks it would.
+02:12:31 <Hasimir> it reminds me of the panic in the Linux world when the NSA announced SELinux
+02:12:42 <gmaxwell> theymos: although the ironic thing is that he's gone so overboard he's actually making prudent people look stupid.
+02:12:52 <Hasimir> panic from ppl who don't uderstand the diff between comsec and comint
+02:13:12 <Hasimir> this is the same, but on a smaller scale
+02:13:53 <theymos> gmaxwell: You wanna moderate Dev&Tech so you can remove those posts of his which are not constructive at all?
+02:14:12 <Luke-Jr> theymos: I vote gmaxwell for global mod
+02:14:14 <gmaxwell> I don't know what I want. :(
+02:14:30 <gmaxwell> meh. my disposition lately is not sutable for moderation.
+02:14:42 <Luke-Jr> gmaxwell: sure, but you don't abuse it even then
+02:14:58 <Luke-Jr> worst case, IMO, you seem to just not moderate
+02:15:00 * BlueMatt votes for "the forum got ddos'd and we cant afford to keep paying the bills, sorry"
+02:15:03 <Luke-Jr> which is what happens when you can't anyway
+02:15:12 <Luke-Jr> BlueMatt: hah, +1
+02:15:16 <gmaxwell> Luke-Jr: well I do, I got tired of kanos fear mongering about me editing posts, so I started adding silly messages to the end of his messages every time he accused me of it.
+02:15:35 <theymos> Regarding safety, I've always wanted a separate stable release that is 6-12 months behind the main/"unstable" release in terms of features.
+02:15:35 <Luke-Jr> gmaxwell: eh, has anyone complained about that? I thought everyone took it in good humour
+02:15:44 <Luke-Jr> theymos: we have those now…
+02:16:03 <gmaxwell> theymos: stable / unstable is not the right metric for a potentially forking change.
+02:16:07 <Luke-Jr> pretty sure 0.5.x is 6 months old
+02:16:15 <Luke-Jr> 0.4.x certainly is
+02:16:32 <Hasimir> gmaxwell, gotta love the one who can't do anything contructive, so they waste everyone's time attacking others
+02:16:35 <gmaxwell> theymos: worse a lot of our mandatory must deploy now fixes have been of a magnitude that I would not trust backports.
+02:17:14 <theymos> Luke-Jr: Ah, right. There was some reason why I stopped using your stable releases, but I forgot what it was. It should be linked from bitcoin.org somewhere.
+02:17:29 <Luke-Jr> theymos: testnet3 probably
+02:17:59 <gmaxwell> For a potential fork generating change we really want all the mining to be on it or none on it.  Even if its wrong, it's more important to be consistent in bitcoin than correct. :(
+02:18:00 <Luke-Jr> before linking from bitcoin.org, it'd be nice to get more people who can reach the 3 signers policy
+02:18:30 <gmaxwell> And more releases will only further dilute our profoundly inadequate testing concentration.
+02:18:33 <gmaxwell> :(
+02:18:41 <Diablo-D3> theymos: why havent you made me a global admin by now?
+02:19:08 <Hasimir> gmaxwell, what's needed for testing?
+02:19:28 <Luke-Jr> gmaxwell: I've been delaying stable releases to avoid taking testing away from master ones
+02:19:44 <Luke-Jr> Hasimir: more testing for RCs is always helpful
+02:20:07 <gmaxwell> Hasimir: People to actually run pre-release / rc versions and report issues, and maybe beat on them a little.  Testing with testnet (so you can move lots of coin without risking real funds) would also be very good.
+02:20:16 <Hasimir> well if it helps find the solution to the qt client crashing on my mac I'm in
+02:20:55 <gmaxwell> Hasimir: Were you on OSX 10.5 ?
+02:21:01 <Luke-Jr> the situation for Macs is bad all around :P
+02:21:19 <Hasimir> Luke-Jr, yes, we've had that chat  ;)
+02:21:43 <Hasimir> I'd rather not test on the server either
+02:22:00 <Hasimir> but I may be able to cobble some little linux box together
+02:22:23 <Luke-Jr> Hasimir: if you don't want to test bleeding edge master releases on your server, perhaps consider testing the backport for whatever version it's running?
+02:22:50 <Hasimir> yeah, might do
+02:23:15 <Hasimir> where are the rc versions of the code?
+02:23:21 <Luke-Jr> git
+02:23:26 <Hasimir> of course
+02:23:41 <Luke-Jr> http://gitorious.org/bitcoin/bitcoind-stable for the backports
+02:23:50 <Hasimir> cool
+02:24:16 <Hasimir> the server is running CuntOS 5, so it needs an overhaul too
+02:24:33 <Hasimir> definitely going back to slackware after that experiment
+02:24:45 <Luke-Jr> lol
+02:25:54 <Hasimir> Luke-Jr, yeah, that typo is intentional
+02:27:19 <Hasimir> the other little btc project I've taken on is an attempt to port gribble to the v1 API and get real support for multiple currencies
+02:28:04 <Hasimir> that should make a lot of ppl in -otc happy
+02:28:21 <Hasimir> including me, of course
+02:32:47 <gmaxwell> ::sigh:: listunspent  doesn't show coinbase outputs. How the hell did I miss this before.
+02:36:03 <gmaxwell> testnet3 should have a spend at 100 at the block after next.
+02:37:03 <D34TH> atomic batteries to power
+02:37:06 <D34TH> miners to speed
+02:38:13 <gmaxwell> well, it'll probably be an hour, since I'm not going to bother throwing real hashpower at it when I can just wait. :P
+02:43:39 <BlueMatt> yay! working reverse headers sync at the application layer in bitcoinj...lots of orphans, but its all bounded so..wooo
+02:43:53 <BlueMatt> (downloads blocks from all peers +/- slow ones)
+02:44:24 <gmaxwell> BlueMatt: I assume you'll need a new protocol message in order to pipeline the header pulls?
+02:44:51 <BlueMatt> well, the initial sync is headers-only and just uses existing block download code
+02:46:23 <BlueMatt> its more of a two-step download than reverse headers
+02:46:37 <BlueMatt> same general effect though
+02:49:08 <gmaxwell> anyone have a testnet ultraprune running right now?
+02:51:52 <BlueMatt> gmaxwell: I never really understood the reasoning of why headers need to be downloaded in reverse order?
+02:52:11 <BlueMatt> (blocks, sure, populate wallet with txes earlier, etc) but headers too?
+02:53:24 <gmaxwell> BlueMatt: Because it prevents a dos attack where someone gives you an infinite stream of difficulty 1 headers that can't possibly be the best set.
+02:53:42 <BlueMatt> ok, thats what I was thinking...
+02:53:54 <BlueMatt> still, could be avoided with more sanity first...
+02:54:24 <BlueMatt> (ask >1 peer for initial block list and find common ones...)
+02:54:49 <gmaxwell> I'm not sure about that. I mean, there is probably some way of load balancing across multiple header sources... I'd have to think about that. Reverse made it more obviously correct in my mind.
+02:54:50 <BlueMatt> anywhoo...that part is easy, its the multi-peer download part thats fun :)
+02:55:03 <gmaxwell> But yea, that part isn't a super big deal.
+02:59:22 <gmaxwell> freeking sendraw transaction won't take a transaction at 100. this is probably why the network doesn't have one— the test for the block and mempool are not the same.
+02:59:44 <BlueMatt> ahh, yea, the 120 rule
+02:59:52 <BlueMatt> (it is 120 like wallet, right?)
+03:01:24 <gmaxwell> nah, 120 is the wallet. The mempool is using the current best.
+03:01:37 <gmaxwell> It should be using +1 since the mempool is testing for the next block.
+03:01:55 <gmaxwell> I'm pretty sure I hit this on namecoin and never understood why. :(
+03:02:21 <BlueMatt> ahh, ok
+03:06:03 <gmaxwell> Okay 86eefc0c47a0402d353faf82f5b3dac3995319403aba699ae58e9ed29e412ef2 in
+03:06:03 <gmaxwell> block 33596 spends 59f99e31fc5fba5a350a0c932b592ceeb629ef16de36f54ba35c7302fbec2b59:0
+03:06:06 <gmaxwell> from block 33496, so ultraprune should be dead on testnet now.
+03:06:17 <BlueMatt> nice
+03:07:16 <gmaxwell> sipa: when you fix the height 100 bug, you should also make it allow 99 for the mempool, I think. (I just stuck a +!fBlock into the test but I'm tired so there might be more to worry about)
+03:11:12 <gmaxwell> (this feeds nicely into my belief that if you don't find bugs in the reference implementation you're not testing your new implementation. :P )
+03:12:58 <BlueMatt> gmaxwell: I still disagree with that - finding bugs in the reference implementation (in highly critical code) is still incredibly rare, despite all the smart people writing their own implementations
+03:17:14 <gmaxwell> well, not just highly critical code. Working with this ultraprune bug made me find a non-critical mempool bug due to reusing the same code for block and mempool validation. The locktime checks are probably wrong for the mempool too, though I haven't looked yet.
+03:19:47 <BlueMatt> gmaxwell: I dont see how this situation applies. you found a bug in a fork which showed you more bugs in the original, not an alt client...
+03:21:12 <gmaxwell> Ultraprune is partially an altclient from the exposure perspective... and had a bug like an altclient, which exposed the same bug in the reference (but only for mempool). ::shrugs:: Well, I'm not trying to convince you. :P
+03:23:11 <BlueMatt> fair enough
+03:23:12 <gmaxwell> (in particular, I found the bug by reading the code after my first attempt ended up at offset 101 instead of 100)
+03:23:42 <gmaxwell> but I could have found it just the same by working on ultraprune and thinking about how blocks and mempool differ, though I didn't.
+03:24:05 <BlueMatt> I find this to be a different case because the bug was found because code was copied from one place to another, which I would think would not effect an alt implementation
+03:24:17 <BlueMatt> (or reused)
+04:02:29 <gmaxwell> BlueMatt: you don't use the same code for transaction validity for mempool and blocks?
+04:03:05 <BlueMatt> bitcoinj doesnt mine, so there is no (traditional) mempool
+04:06:48 <gmaxwell> BlueMatt: but you do accept unconfirmed transactions right?
+04:11:03 <Trudel> Hello, I am writing a handout to give out to help promote bitcoins in my local area.  I think we should have such things posted somewhere ready for bitcoin community members to take and use easily and I might as well start here.  Although fixing the wikipedia article should also be a high priority of course.  the handout is here and I am looking for some people to help make sure it is factually error free, that  imo is the most
+04:11:39 <Trudel> It is directed at both retailers and users as of course both need to be worked on.
+04:12:10 <Trudel> http://piratepad.net/x1h9j4w2Ed my email  for this project is r5t6yuiovbnmj@hmamail.com
+04:16:25 <BlueMatt> gmaxwell: yes, but only to wallets and they arent verified (much)
+04:16:54 <gmaxwell> Hm. Interesing.
+04:17:11 <gmaxwell> It's bad if that could result in transactions being displayed that can't ever be confirmed.
+04:17:20 <BlueMatt> (In other words, I havent touched that code)
+04:17:30 <gmaxwell> Yea. :P
+04:17:50 <BlueMatt> but, yea, thats another thing that has to happen eventually
+04:18:58 <BlueMatt> ugg, it took waay less time to write a multi-node block syncer than to write a (still not fully working) dnsseed... :(
+04:19:34 <BlueMatt> ^why I hate java
+04:38:42 <gmaxwell> ::sigh:: "I'm vehemently opposed to this, as it is economically inefficient and opaque."  Meni on payment protocols where the reciever specifies the transaction fees and includes them in the advertised prices.
+04:53:26 <jgarzik> gmaxwell: ignoring the real world, it sounds like
+04:59:22 <gmaxwell> he goes on, but I was concerned about forehead bleeding and stopped reading the thread.
+05:19:28 * jgarzik wonders if ultraprune has a higher orphan rate, for some odd reason
+05:21:03 <gmaxwell> jgarzik: er. are you mining ultraprune on testnet?
+05:21:08 <gmaxwell> lol lol
+05:22:07 <gmaxwell> If so I have forked you with with an earlier discovered ultraprune flaw— I stuck the trigger case in testnet.
+05:22:55 <gmaxwell> (also found a minor bug in the preultraprune code along the way)
+05:23:59 <gmaxwell>     "blocks" : 33600,
+05:50:11 <NaruFGT> ;;log
+05:50:12 <gribble> Error: "log" is not a valid command.
+05:50:15 <NaruFGT> oops
+05:50:25 <NaruFGT> wrong irc channel, sorry guys
+06:08:04 <echelon> bitcoind is using 50-75% cpu
+06:08:06 <echelon> :/
+06:49:13 <orion> I'm running v0.7.1-64-g2ef1569-dirty-beta. I would like to reduce the size of my ~/.bitcoin directory now that I am using leveldb. What is the recommended way of doing this?
+06:49:44 <gmaxwell> orion: What is the current usage?
+06:50:21 <orion> gmaxwell: 7.6G
+06:51:07 <gmaxwell> Delete the old blk0001.dat blk0002.dat and blkindex.dat. They aren't used anymore.
+06:51:28 <Diablo-D3> gmaxwell: when will 0.7.0 be shipped?
+06:51:50 <gmaxwell> Diablo-D3: um. in -1.5 months or so?
+06:51:55 <Diablo-D3> k
+06:52:06 <gmaxwell> (you note the negative, right?)
+06:52:12 <Diablo-D3> erp?
+06:52:18 <gmaxwell> 0.7 has been out for a long time.
+06:52:23 <Diablo-D3> wtf
+06:52:23 <sipa> 0.7.1 is already out
+06:52:29 <Diablo-D3> no one ever tells me this shit
+06:52:32 <gmaxwell> sipa: good morning.
+06:52:42 <sipa> we're now pulling for 0.8.0 :)
+06:53:01 <sipa> Diablo-D3: you may want to read the forums :p
+06:53:16 <sipa> gmaxwell: thanks *yaaaaawn*
+06:53:31 <orion> gmaxwell: Thank you. I am now down to 3.2G.
+06:53:38 <jgarzik> gmaxwell: mining on testnet yes, mining with ultraprune, no
+06:53:42 <gmaxwell> sipa: dunno if you saw in the backscroll but you should be able to test ultraprune against testnet now.
+06:54:18 <orion> Also, I opened a pull request, 1945. :)
+06:55:29 <gmaxwell> orion: hm. There is BE freebsd, e.g. ppc.
+06:55:33 <gmaxwell> (not that we run on it)
+06:56:21 <Diablo-D3> gmaxwell: so what were the major changes in 0.7.0?
+06:56:41 <jgarzik> Diablo-D3: switched to tonal
+06:57:28 <gmaxwell> Plus the CIA backdoor key.
+06:57:32 <gmaxwell> Diablo-D3: https://bitcointalk.org/index.php?topic=110243.0
+06:57:43 <Diablo-D3> heee those jokes never get old
+06:58:44 <sipa> 0.8.0 will be even more fun, we'll switch to scrypt based hashes with 4 KiB of memory
+06:58:52 * Diablo-D3 snorts
+06:59:36 <sipa> gmaxwell: hmm, why should we allow 99 conf mempool transactions?
+07:00:09 <gmaxwell> sipa: no way to ever mine at 100 if we don't accept at 99.
+07:00:39 <sipa> imho, we should only accept coinbase spends with 120 conf...
+07:00:43 <sipa> hmm
+07:00:50 <gmaxwell> Makes the 100 limit effectively 101, which is almost certantly why we have none.
+07:01:09 <Diablo-D3> whats the actual problem?
+07:02:32 <gmaxwell> sipa: the same behavior with locktime (I didn't actually check) would also create a weird situation where you could outrun the earliest spend by having a deal with a single modified miner. For the coinbase spends it's not really a big deal... but I don't see any reason to constain spending beyond the protocol rule.
+07:02:54 <gmaxwell> The wallet use of 120 is helpful because it makes sure things will propagate even if there is some chain fraying.
+07:04:36 <gmaxwell> Diablo-D3: no real problem, while creating a testcase for an ultraprune bug I discovered that stock bitcoin won't mine a minimum age coinbase spend, because to mine it at the minimum point you have to accept it while its still immature.
+07:05:38 <sipa> gmaxwell: ACK
+07:11:22 <Luke-Jr> gmaxwell: it won't mine a lot of things ;)
+07:11:55 <Diablo-D3> gmaxwell: huh.
+07:13:30 <gmaxwell> Luke-Jr: its true, but that one seems less intentional. :P
+07:13:45 <orion> Luke-Jr: How old are you?
+07:14:02 <Luke-Jr> orion: 27, why? O.o
+07:14:11 <orion> You look young in your github photo.
+07:14:20 <Luke-Jr> it's an old photo
+07:14:23 <orion> ahh ok
+07:14:44 <Luke-Jr> though I think only 3 or 4 years old
+07:15:03 <orion> I was about to say... I am 21 and I thought I was young.
+07:18:51 <gmaxwell> Luke-Jr: whaha?!?! "Also note that despite many headers/software making the assumption that endian is fixed at build time, that assumption is apparently not necessarily true in theory"
+07:19:10 <gmaxwell> Luke-Jr: do you mean that the _build host_ and the _target_ may not have the same bytesex?
+07:19:29 <gmaxwell> Surely you're not saying that it may be runtime different. 0_o
+07:19:31 <Luke-Jr> gmaxwell: no, apparently it's possible for the target to have an unknown endianness
+07:19:40 <Luke-Jr> at build time
+07:19:54 <Luke-Jr> trivia, probably not worth supporting, tho
+07:20:27 <gmaxwell> okay, well thats not as bad as runtime endianness.. It's always possible to write neutral code, but it's often not as fast.
+07:20:35 <Luke-Jr> right
+07:21:33 <orion> sipa: port_posix.h, not env_posix.h
+07:22:09 <sipa> orion: thx, fixed
+07:22:19 <sipa> (sorry, just woke up)
+07:22:28 <orion> NP
+07:23:30 <sipa> yeah, i feel particularly non-deterministically polynomial today
+07:25:08 <gmaxwell> https://bitcointalk.org/index.php?topic=114585.msg1289314#msg1289314 < nice mining as a lottery success story
+07:26:11 <gmaxwell> solomined for 10 months with 400MH/s and found two blocks, used them to preorder a 54GH/s mining device.
+07:27:37 <sipa> gmaxwell: mempool accepts non-final transactions anyway, and createnewblock correctly uses the new block's height to determine finalness
+07:27:44 <sipa> gmaxwell: so no issue for nLockTime
+07:27:58 <gmaxwell> sipa: thank you for being less lazy than me.
+07:28:42 <gmaxwell> oh yea, I'd forgotten that we accept non-final transactions, thats one strike aganst using nlocktime when replacement doesn't exist. :(
+07:34:45 <sipa> gmaxwell: bugfix_maturity branch pushed
+07:37:12 <sipa> well, what's the problem with enabling replacement now?
+07:37:41 <sipa> (not a decision we should make lightly, but we should at least have an idea why not to do that)
+07:46:43 <_dr> will i find all relevant leveldb changes by looking for 'leveldb' in the github commits?
+07:47:51 <sipa> _dr: i think so yes
+07:48:11 <_dr> okay, thanks
+08:09:39 <sipa> TD: yeah, i should have seen how much more of your leveldb branch was reusable
+08:10:02 <TD> the import was a nasty hack. there's a pullreq somewhere from someone that does the rescanning nicer
+08:10:23 <TD> i didn't want to change all the code that keeps track of current file position in the leveldb pull to keep it as small as possible
+08:11:59 <sipa> well i adapted jgarzik's -reindex for ultraprune now, which does an in-place upgrade
+08:13:06 <sipa> in parallel with a running node
+08:13:14 <abrkn> i'm working on a card game and i'd like to send the user proof that i'm not cheating him by hashing the result with my pk and sending it upfront. how would i go about this? (node.js and i know nothing of crypto)
+08:13:59 <sipa> abrkn: you don't hash with a key - if you do, it is a MAC
+08:14:29 <abrkn> ok, my lack of language for this accurately describes how little i know of crypto
+11:03:32 <Tykling> do any other clients implement the ability to sign messages ?
+11:05:15 <zveda> armoury does I think
+11:05:26 <zveda> *armory
+11:06:01 <zveda> yeh it does: http://bitcoinarmory.com/index.php/start-page/what-is-armory/features
+11:50:29 <orion> I am getting 100% CPU usage. :(
+11:50:39 <orion> No blocks are being downloaded and verified.
+11:50:58 <orion> The best I can do to track it down is this:
+11:50:59 <orion> #2  0x00000000005ce57b in ThreadSocketHandler2 (parg=0x0) at src/net.cpp:779
+11:50:59 <orion> #3  0x00000000005cfbe6 in ThreadSocketHandler (parg=0x0) at src/net.cpp:647
+11:51:07 <orion> Any ideas?
+11:54:06 <sipa> git head?
+12:07:11 <upb> lol @ Handler2
+12:07:22 <upb> is that because of the homegrown stack-aslr ?:P
+12:09:16 <sipa> orion: which platform and version, and did have earlier version have the same problem?
+12:16:53 <orion> sipa: 2ef15697f84208e05764046dd86bcf067029a9b8
+12:17:17 <orion> And yes, I believe 0.7.0 had the same problem.
+12:17:29 <sipa> BSD?
+12:17:30 <orion> FreeBSD 9-STABLE
+12:17:55 <sipa> i suppose it's a BSD-specific issue then
+12:18:21 <_dr> you could always run a linux binary
+12:18:24 <sipa> we're not actively supporting BSD, but patches are welcome
+12:19:32 <orion> I'll open another pull request. I am not familiar with the codebase or anything, so I don't even know where to look.
+12:20:00 <orion> What I've done so far is to identify the thread causing the issue and switch to it in gdb.
+12:20:08 <orion> From there I get unhelpful backtraces.
+12:20:27 <orion> Or at least, it appears unhelpful to me.
+12:20:32 <sipa> i assume it's related to the select() call
+12:20:57 <sipa> which is what that thread is built around
+12:20:57 <orion> I assume that too, since that's the thread using all the CPU.
+12:28:33 <orion> hmm
+12:33:35 <orion> sipa: I fixed it. A PR is forthcoming.
+12:53:20 <orion> sipa: https://github.com/bitcoin/bitcoin/pull/1947
+13:07:33 <sipa> orion: oh, again the boost ipc failure?
+13:07:44 <sipa> so not the socket handler?
+13:08:10 <orion> sipa: Correct. I identified the wrong thread when I was talking to you earlier.
+13:11:54 <sipa> orion: strange that no progress was made, in that case
+13:44:24 <gmaxwell> sipa: your branch fixes testnet.
+13:45:06 <gmaxwell> Also, reindex was useful— I first reproduced the failure, then restarted with the maturity fix— node was stuck because got inventory: block 00000000dc3a9cee3f1b  have and didn't refetch it.
+13:45:34 <gmaxwell> Reindex made it accept it and it continued on.
+13:47:49 <sipa> maybe there can be we -softreindex, which only resets the block database and rescans that, but doesn't wipe the coins db
+13:48:09 <sipa> that should allow you to recover from such things much more quickly
+13:52:18 <sipa> then again, such things shouldn't happen at all
+13:52:59 <Diablo-D3> what exactly is happening?
+13:53:13 <gmaxwell> Right, I mean we also could attempt to reattach a detached block when we hear about it from a peer after restart or something.. then it would recover automatically.. but that code would be risker than the problem it solves.
+13:53:50 <Diablo-D3> btw, that ultraprune shit? that can be turned off, right?
+13:54:49 <sipa> no
+13:55:10 <sipa> but it doesn't mean your block chain gets pruned
+13:55:38 <sipa> the name refers to the fact that it uses an ultra-pruned copy of the chain for validation, instead of an index into the full one
+13:56:29 <Diablo-D3> ahh
+13:56:30 <gmaxwell> I propose we rename ultraprune  'weeblix' ... because no one will make assumptions about what weeblix does. :P
+13:56:44 <Diablo-D3> because I want to keep the chain history
+13:57:02 <gmaxwell> Diablo-D3: good, we want you to do so too.
+13:57:17 <sipa> how about "turbo engine" ? :)
+13:57:21 <Diablo-D3> well, everyones like they want new clients to start instantly
+13:57:27 <Diablo-D3> and not need to store 2gb of data
+13:57:36 <Diablo-D3> I dont see how that can be secure =/
+13:57:56 <sipa> those are two separate issues
+13:58:12 <sipa> a zero-trust node will always need to see the entire history to synchronize
+13:58:19 <sipa> but that doesn't mean it needs to keep it
+13:58:58 <Diablo-D3> yeah, but if no one has the history anymore, how can you add new nodes?
+13:59:30 <sipa> that's another question
+14:00:04 <sipa> but surely people on a network connection that only supports very slow uploading, better don't serve the entire history (better for them, and better for the rest as well, as it slows them down)
+14:00:25 <Diablo-D3> so we end up doing the whole supernode shit
+14:00:28 <Diablo-D3> and that shit always goes wrong
+14:01:13 <sipa> i suppsoe i'll start referring to ultraprune as "the 0.8 engine" or something
+14:02:24 <gmaxwell> v8 engine, obviously, if that hasn't been taken
+14:02:57 <sipa> gmaxwell: bummer!
+14:03:05 <gmaxwell> Diablo-D3: in any case thats irrelevant now; we're not doing any of that, we're a long way from being able to do that.
+14:03:47 <helo> so the goal is to make it comfortable for everyone to run a bitcoin node to the extent that their resources allow it
+14:04:04 <sipa> helo: that would be ideal, i guess
+14:04:15 <helo> if nobody ever noticed any negative performance impact from running a node, presumably everyone would
+14:04:27 <gmaxwell> helo: thats _my_ vision at least.
+14:04:28 <helo> everyone being 'all bitcoin users'
+14:04:49 <sipa> well, bandwidth and storage aren't free
+14:05:05 <sipa> as long as you're relaying on consumer hardware (and for now, we can), that is typically not a problem
+14:05:39 <sipa> but as soon as running a (full) node becomes something that requires investment, i'm afraid things can change
+14:06:01 <t7> is the difference between signed and unsigned add just the condition for the carry add being set?
+14:06:10 <t7> oh wrong channel, excuse me
+14:07:14 <Diablo-D3> t7: there is so much wrong with your statement
+14:07:32 <t7> add = flag
+14:07:50 <t7> oh and minus :)
+14:08:04 * t7 shoots self in head :)
+14:08:08 <Diablo-D3> wikipedia twos complement
+14:08:17 <sipa> is there an implementation difference between unsigned and signed add?
+14:08:28 <sipa> i don't think so
+14:08:29 <Diablo-D3> sipa: I dont think so.
+14:08:48 <Diablo-D3> not with twos complement math and the way processors implement math
+14:09:47 <helo> right now say 90% of nodes are full nodes... so the chance that none of eight connections will be full nodes is 1 in 100,000,000. if things are scaled down so that a lower percentage of the network are full nodes, at which point do we need raise the number of default connections?
+14:10:18 <sipa> helo: nodes only connect to full nodes
+14:10:34 <sipa> as SPV nodes don't relay, they are not interesting to connect to
+14:11:03 <helo> oh... only two tiers?
+14:11:08 <sipa> for now, yes
+14:11:44 <helo> i was thinking some people will have resources to maybe not serve the full chain, but still be useful for something
+14:12:34 <sipa> well, i think a first step is separating full nodes into archive nodes and validation nodes (i assume every archive node will also validate, but that's no techncial requirement)
+14:12:46 <sipa> you'd only need archive nodes for IBD
+14:54:51 <gmaxwell> helo: right now I expect that something like <20% of users are using full nodes.
+14:55:06 <gmaxwell> helo: worse, they've mostly moved to insecure webwallets.
+14:56:07 <Diablo-D3> why did my brain try to parse that as wallabes
+14:56:19 <helo> because they are delicious?
+14:56:31 <Diablo-D3> nothx.
+14:56:52 <sipa> well, i don't count those as nodes whatsoever
+14:57:09 <gmaxwell> BlueMatt: Some food for thought while you're working on header fetching.  While talking to ThomasV about how electrum is becoming more SPVish and how he'll handler historical headers I thought of a new kind of checkpoint that nodes could use to improve security against isolation.
+14:57:24 <Diablo-D3> so wait
+14:57:28 <Diablo-D3> people actually use electrum?
+14:58:18 <gmaxwell> BlueMatt: the thought would be that you'd checkpoint only the total work and not accept as 'real' any chain which is under that threshold. Because it only sets a minimum it doesn't goof with the consensus algorithm (except letting someone who sets it block the user from working at all)
+14:58:50 <gmaxwell> BlueMatt: so someone could be _very_ agressive about updating it. E.g. updating it at the moment a client is downloaded and setting it to their own network tip.
+14:59:44 <gmaxwell> (or accepting signed copies of it from the developers over a network connection— would only give the developers a DOS attack)
+15:00:22 <gmaxwell> (but in exchange would give immunity to isolation)
+15:03:06 <UukGoblin> gmaxwell, ohai, did you get my messages about the timestamp?
+15:03:20 <gmaxwell> UukGoblin: hm. No.
+15:03:22 * gmaxwell looks
+15:16:25 <molecular> testing ultraprune (git from 20 hours ago): ./bitcoin-qt -loadblock=/home/nick/.bitcoin/blk0001.dat -loadblock=/home/nick/.bitcoin/blk0002.dat
+15:16:25 <molecular> Application asked to unregister timer 0x2b000010 which is not registered in this thread. Fix application.
+15:17:02 <molecular> then when I try to start bitcoin-qt again, a popup pops up: "Warning: error reading wallet.dat! Alle keys read correctly, but transaction data or address book entries mieght be missing or incorrect"
+15:17:22 <molecular> and ten another one: "failed to connect best block"
+15:17:34 <Turingi> so computational proof of work is the only way to build a distributed crypto money system?
+15:18:19 <Turingi> or can we call it, protocol-based crypto money system
+15:18:31 <UukGoblin> Turingi, I guess not, e.g. a proof-of-stake is another option
+15:18:35 <Joric> lol http://www.reddit.com/r/Bitcoin/comments/11vtfk/mining_addresses_is_currently_more_profitable/
+15:18:56 <UukGoblin> there's probably lots of other ways
+15:20:55 <Joric> looks like mining vanity addresses 10 times more profitable
+15:22:15 <Turingi> UukGoblin: thanks, looking at that now https://en.bitcoin.it/wiki/Proof_of_Stake
+15:22:19 <sipa> Joric: that is sad...
+15:22:49 <Turingi> what's wrong with vanity addresses?
+15:22:54 <Joric> can't be done with asics though
+15:23:37 <UukGoblin> people are paying THAT MUCH for them? :-O
+15:24:47 <gmaxwell> Turingi: They weakly violate the bitcoin design— bitcoin is highly public, the only source of privacy people have comes from minimizing address reuse.
+15:25:05 <Joric> might be the next big thing after block mining pools )
+15:25:19 <gmaxwell> Turingi: a cute address here or there is harmless but if you're willing to pay a lot for a vanity address you're going to be sure to use it a lot.
+15:25:23 <Turingi> there may be a need for a truly anonymous money transfer system, one that doesn't keep transactions visible to everyone
+15:26:19 <Joric> eg 1stJune* costs 0.64 BTC
+15:26:23 <gmaxwell> Turingi: if it were as simple as saying there was a need we'd have it. Bitcoin is not too far if used correctly (_every_ transaction to a new address).
+15:26:28 <UukGoblin> Turingi, to quote Dan Boneh: "Everything that can be done with a central server, can also be done without it"
+15:26:57 <Turingi> well, when you try to spend BTC, all those unique addresses point back to you
+15:27:12 <Turingi> so does it matter that you create a new one for each transaction?
+15:27:46 <Turingi> what about stuff like mixnets?
+15:27:52 <gmaxwell> Turingi: yes, because it minimizes the amount of connected informations, and minimizing crosslink. _only_ the person who paid that address can observe the connection.
+15:28:27 <orion> I think people who don't understand bitcoin use it horribly. For example, why on Earth would you EVER get a wallet from some random website instead of running the client on your own machine?
+15:29:07 <Turingi> some people need to move lots of BTC, you have to use some trading platform for that (like mtgox)
+15:29:09 <UukGoblin> orion, a LOT of people these days choose to use random websites rather than install free clients on their own machines
+15:29:17 <gmaxwell> orion: because people reason poorly about risks. We use 'social' proxies to determine safty.  FooWebWallet is "intutively" safe because the website is very polished.
+15:29:32 <gmaxwell> orion: and they haven't heard of anyone getting ripped off that way!
+15:29:32 <UukGoblin> orion, facebook is a great example
+15:29:52 <gmaxwell> Turingi: for the bitcoin inflation-free promise to be upheld the motion of coins must be disclosed so you can tell that the amount isn't being inflated.
+15:30:18 <Turingi> gmaxwell: I thought inflation is a tunable parameter
+15:30:27 <Joric> gmaxwell, true, coinbase looks so 'reliable'
+15:31:03 <Turingi> gmaxwell: you can tune the reward to be slightly inreasing over time with a constant factor (a Milton Friedman-style central bank)
+15:31:12 <Joric> not to mention instawallet it was rated 3rd in that bitcoin analysis pdf
+15:31:22 <gmaxwell> Turingi: in _bitcoin_, no. In the methods we use, sure— but if you can't see the transactions, you can't tell what the inflation level is, at least in our kind of distributed system.
+15:32:14 <gmaxwell> Turingi: what you're describing is not bitcoin it's something else. Every bitcoin node enforces the scheduled introduction of codes. It's fixed and can't be changed without replacing everyone's software with something else.
+15:32:19 <helo> isn't a deflationary bitcoin more valuable than an inflationary bitcoin? why would we want to make bitcoin worth less?
+15:32:39 <Turingi> actually, the weak pseudonimity can be exploited by tax authorities, it could make btc legal transactions
+15:32:49 <Turingi> since auditing is a matter of data mining
+15:32:58 <gmaxwell> But thats an aside and not my point, my point was is that showing the behavior is correct requires the data be available. :(
+15:33:27 <helo> bitcoin used on large scales is taxable just as cash on large scales is
+15:33:38 <gmaxwell> Turingi: um. Weird idea what all transactions are not 'legal transactions' it's not like coal is illegal because you can trade it without contacting a centeral registration.
+15:33:39 <helo> i.e. audits will send you to prison
+15:33:44 <echelon> bitcoind cpu usage: 57% :/
+15:33:54 <gmaxwell> As helo says.  Idiots cheat on taxes, bitcoin doesn't change that.
+15:33:59 <echelon> this has been going on for 2-3 days
+15:34:27 <gmaxwell> echelon: is the node otherwise working correctly? are you current with the chain? What verison? What OS?
+15:34:42 <Turingi> just monitor outflows from known addresses associated with people
+15:35:00 <Luke-Jr> Turingi: ok, good. tax evasion is bad, don't do it
+15:35:21 <gmaxwell> Turingi: that doesn't work so well with current bitcoin usage, since almost every transaction moves funds to new addresses.
+15:35:25 <Turingi> hey, everyone is doing it at some level Luke-Jr :)
+15:35:43 <Turingi> gmaxwell: the IRS just needs to work backwards from new addresses
+15:35:49 <Turingi> from known addresses, that is
+15:35:50 <gmaxwell> Turingi: And "making" everyone use constant addresses makes bitcoin very unattractive because it would be highly non-private.
+15:36:07 <edcba> it doesn't make it unattractive
+15:36:13 <gmaxwell> Turingi: this isn't how tax collection works even on systems where it wouldn't totally ruin privac.
+15:36:14 <edcba> it makes it less attractive
+15:36:21 <Turingi> when you post a donation addresses associated with your name, any transactions from that address can be monitored
+15:36:27 <Turingi> as an example
+15:36:37 <gmaxwell> edcba: the first time your mother in law calls and asks why you're buying contraceptives when she wants grandkids you will stop using bitcoin.
+15:36:46 <edcba> haha
+15:36:59 <helo> afaict because every transaction is public, "laundering" is essentially built into the system
+15:37:14 <edcba> hopefully i rarely buy condoms by internet :)
+15:37:24 <gmaxwell> Turingi: it's not like every transaction you make at a bank is being constantly streamed to the IRS— even though it would be completely feasable to do this and would hardly harm banking privacy.
+15:37:24 <Luke-Jr> helo: the inverse!
+15:37:30 <edcba> i wonder how IRS do with cash...
+15:37:32 <Turingi> it is at least one aspect that can make it pallatable potentially to payment processors
+15:37:39 <helo> Luke-Jr: because every transaction is private?
+15:37:48 <Joric> would it be more appropriate to provide random addresses for donation?
+15:38:03 <Turingi> yeah, but eventually you will want to spend the BTC there
+15:38:05 <gmaxwell> Turingi: er, generally payment processing _must_ use unique addresses, otherwise you don't know who paid you.
+15:38:13 <Turingi> and when you spend it, it's all traced
+15:38:16 <Luke-Jr> helo: because every transaction is public
+15:38:41 <edcba> i don't see what your problem is
+15:38:50 <gmaxwell> Joric: it's a preferred thing to do, but few do it. We haven't created good tools for that yet.
+15:38:53 <edcba> either you can justify a transaction either you can't
+15:39:05 <sipa> Turingi: but if every address is unique, "tracing" isn't more than linking addresses together
+15:39:06 <helo> Luke-Jr: ahh, right :)
+15:40:57 <echelon> gmaxwell: yeah, peers are connected to me just fine.. bitcoin ver 0.7.1, linux 2.6.37.6
+15:40:59 <helo> Turingi: also, recommended practice is that every donor will receive their own donation address, so there will not be a common address to monitor
+15:41:19 <helo> Turingi: it is trivial to never show the same address twice
+15:41:26 <echelon> i think the chain is still downloading, and the blk index is being processed
+15:41:57 <echelon> 188707523 Oct 22 11:29 blk0004.dat
+15:42:01 <echelon> 978403328 Oct 22 11:29 blkindex.dat
+15:42:04 <Turingi> helo: ok, in that case you will need to set up your donation page through some obfuscation service, i.e. never post a single address, just a web service of sorts
+15:42:05 <gmaxwell> echelon: How many blocks do you have? Hovering over the status will tell you the block count.
+15:42:14 <gmaxwell> blk0004.dat ?! you've done something .. odd.
+15:42:24 <sipa> gmaxwell: he -loadblock='ed himself, i guess
+15:42:25 <echelon> what
+15:42:34 <echelon> nope
+15:42:36 <Turingi> helo: I see now :) pseudonimity reinforced
+15:42:40 <echelon> i aborted loadblock
+15:43:11 <gmaxwell> Turingi: thats the normal behavior for payment processing— if you don't give out new addresses you can't tell which person paid you. For donations it's only important for privacy purposes.
+15:43:14 <echelon> gmaxwell: i downloaded the archived blockchain from bitcoincharts :/
+15:43:17 <Joric> gmaxwell, it's rather trivial, if you delete blkindex.dat it concatenates a new blockchain to the old one =)
+15:43:44 <gmaxwell> Joric: or drop in a chain without an index.
+15:43:47 <Joric> ^ this
+15:44:37 <Joric> bitcoincharts should add blkindex.dat to the archive
+15:45:14 <Luke-Jr> Joric: it was just removed
+15:45:17 <Luke-Jr> for good reason
+15:45:37 <sipa> they should call their downloaded file bootstrap.dat instead of blk000*.dat
+15:45:43 * Luke-Jr wonders if bitcoincharts redid their thing to be built upon the minimal blk0001.dat
+15:47:03 <gmaxwell> sipa: well, I understand that it will be going away.
+15:48:07 <echelon> gmaxwell: 197287 blocks
+15:49:35 <gmaxwell> echelon: how long has it been syncing since the last time you restarted it?
+15:49:49 <echelon> for 2 days now
+15:50:11 <echelon> was i supposed to use loadblock for bitcoinchart's tarball'd archive?
+15:50:18 <Luke-Jr> of course
+15:50:23 <sipa> molecular: is that at startup?
+15:51:59 <echelon> so is it just redownloading the entire blockchain from the beginning?
+15:52:04 <echelon> i never needed to do that before
+15:52:49 <sipa> echelon: if the archive doesn't contain an index, it will assume nothing is there, and just download stuff and append it to whatever file is available
+15:53:10 <echelon> bah
+15:53:22 <sipa> however, supplying the index is a bad idea, since it means you trusted them to do the indexing for you
+15:53:31 <sipa> if you do that, you're better off running a lightweight node
+15:53:57 <echelon> so i should just abort then?
+15:54:01 <sipa> yes
+15:55:06 <sipa> abort, put the downloaded files NOT in the datadir, and -loadblock them
+15:55:23 <echelon> gotcha
+15:55:32 <echelon> and where can i get the version that has your changes?
+15:55:40 <echelon> for faster block indexing thingy ^_^
+15:56:05 <sipa> i think there are too many problems with it still for a general preview build
+15:56:51 <echelon> oh
+15:57:16 <gmaxwell> ask again in a week
+15:57:18 <sipa> maybe in a few days i'll put a build online with big warnings on it
+15:57:21 <gmaxwell> yea...
+15:59:00 <gribble> New news from bitcoinrss: TheBlueMatt opened issue bitcoin/bitcoin#1657 <https://github.com/bitcoin/bitcoin/issues/1657> || apetersson opened issue bitcoin/bitcoin#1656 <https://github.com/bitcoin/bitcoin/issues/1656> || gmaxwell opened pull request bitcoin/bitcoin#1655 <https://github.com/bitcoin/bitcoin/pull/1655> || gmaxwell opened issue bitcoin/bitcoin#1654 <https://github.com/bitcoin/bitcoin/issues/1654> || gmaxwell opened issu
+16:03:49 <sipa> gmaxwell: i wonder if there could be logic to automatically -reindex, for example when blocks/blk* is available, but blktree/ isn' t
+16:15:42 <molecular> sipa: yes
+16:16:18 <molecular> sipa: I posted report in thread: https://bitcointalk.org/index.php?topic=119525.msg1290009#msg1290009
+16:16:50 <sipa> molecular: can you try with a clean datadir, for now?
+16:17:19 <molecular> sipa: redownload or loadblocks= ?
+16:18:07 <sipa> molecular: either is fine
+16:18:41 <molecular> it is possible by blk000x.dat are screwed. I wasn't able to start the old version due to "out of memory" error
+16:18:59 <molecular> s/by/my
+16:19:22 <sipa> you should be able to feed /dev/urandom into -loadblocks without problem
+16:19:24 <molecular> I think I will try both, loadblock= first, if that doesn't work, readownload chain
+16:19:39 <molecular> is it "loadblock" or "loadblocks"?
+16:19:44 <sipa> eh
+16:19:50 <sipa> whatever --help says
+16:19:52 <Luke-Jr> sipa: in theory, or practice?
+16:20:03 <Luke-Jr> I wonder what happens if you get the magic bytes followed by ffffffff
+16:20:08 <sipa> Luke-Jr: in theory, but i've seen no counterevidence in practice
+16:20:14 <Luke-Jr> or really <any 3>ff
+16:20:30 <Luke-Jr> sipa: you run 64-bit I bet ;)
+16:20:49 <sipa> Luke-Jr: nothing will happen in that case, as it checks for MAX_BLOCK_SIZE before reading
+16:20:58 <gmaxwell> "<user> okay I -loadblock=/dev/urandom and I'm not getting any blocks! it's using LOTS of CPU!"
+16:21:19 <sipa> "this sucks, i'm going to use electrum"
+16:21:24 <Luke-Jr> sipa: i c
+16:21:54 <sipa> Luke-Jr: the difference between theory and practice, however, is that in theory there is none, but in practice there is
+16:22:35 <gmaxwell> heh. yea, it just pegs the cpu. :P
+16:22:48 <sipa> well, -loadblock does rely on fseek
+16:23:01 <gmaxwell> sipa: well, must not catch the failure then.
+16:23:22 <Luke-Jr> does fseek fail if you're only moving forward?
+16:23:44 <sipa> i don't think you can fseek on a fifo at all, even only forward
+16:40:05 <BlueMatt> gmaxwell: re: checkpoint total chain work: sounds like a cool idea...at least downloading a signed copy of the min total chain work on a regular basis...though Im not sure which potential attack scenarios it really prevents...I mean the only real reason for checkpoints is to prevent the "feed you 1 billion diff-1 blocks" dos (and to sanity-test your acceptance), beyond that you should be able to identify sane chains on your own...
+16:40:32 <BlueMatt> its nice to be able to update the checkpoints more often, but...meh
+16:41:34 <gmaxwell> BlueMatt: nah, the other case checkpoints prevent is "You get your bitcoin from a signed software repo / ssl website/ etc;  then you start it, but the attacker is your ISP/router/etc and intercepts your network connection and doesn't let you see the real chain"
+16:42:39 <gmaxwell> One of the security assumptions in bitcoin is that the attacker cant totally deny you access to honest nodes.  In practice attackers really can do this, though it's usually harder than a random sybil attack (also protected against by checkpoints).
+16:43:11 <BlueMatt> well, yea, ok...still that falls pretty easily under "put an arbitrary checkpoint back three months"
+16:43:23 <BlueMatt> doesnt seem like doing more often updates solves much there
+16:44:12 <BlueMatt> (plus performing any actual attacks by rejecting your access to the real chain is hard to pull off, assuming the client is sane and alerts the user that its not getting new blocks)
+16:44:53 <gmaxwell> Do any do that yet? It's somewhat hard to do, because long gaps happen so you need to be careful with the warnings.
+16:45:24 <gmaxwell> BlueMatt: right, I was pointing out that regular checkpoints defend against this too— respending to your 'the only real reason for checkpoints' comment.
+16:45:28 <BlueMatt> I thought bitcoin-qt notified you if it was running behind...
+16:45:33 <BlueMatt> maybe not then...
+16:46:05 <gmaxwell> BlueMatt: not really. it'll show that it's syncing onces its a couple hours back, but it's not something cautioning you at all.
+16:46:13 <BlueMatt> well, ok, checkpoints really all fall under "sanity test" case, but sure they do prevent a few "attacks"
+16:46:23 <BlueMatt> gmaxwell: ahh, ok well that needs fixed then ;)
+16:47:00 <BlueMatt> anyway, I suppose a "total height" (and maybe a block height -> total work) checkpoint is probably more useful than static checkpoints if you do reverse header sync
+16:47:23 <BlueMatt> (though block height -> total min work is probably no more useful than block height -> hash because it needs to be sufficiently far back anyway)
+16:48:09 <sipa> the problem with reverse-header sync is that you can't do much with the data (except verify that it is potentially correct, and was as hard to create as they claim) before it's connected to the genesis
+16:48:15 <gmaxwell> yea, It was just a thought. I don't think it's a really important idea. It's just one way to have more frequent checkpoints without worrying about disrupting the consensus algorithim. Dunno that anyone needs more frequent ones. :P
+16:48:35 <BlueMatt> gmaxwell: ok, fair enough
+16:49:32 <sipa> you could think of an algorithm where you first just ask for the timestamps of the multiple-of-2016 blocks... that's a tiny amount of data, and you'd immediately know the resulting total amount of work
+16:50:21 <BlueMatt> sipa: downloading the full set of 200000-some headers is really cheap (you could even throw away everything but the hashes themselves for most blocks)
+16:50:38 <sipa> yeah
+16:50:46 <sipa> it's probably not worth optimizing this further
+16:50:56 <sipa> at least for now
+16:52:02 <sipa> anyway - what could be done, is then iteratively requesting block headers in between 2016-apart timestamps, starting with the ranges where difficulty is the highest
+16:52:44 <BlueMatt> yea, that would be faster if you were tight on bw
+16:52:51 <BlueMatt> (or there were millions of blocks)
+16:53:34 <sipa> even with a million blocks, which is at a point in time where moore's law will have pushed technology a lot further than we are today, it's only 84 MB to download all headers
+16:53:55 <BlueMatt> yea...
+16:54:12 <gmaxwell> sipa: amiller has an algorithim idea that would require some additional commitments but would allow log time chain selection instead of linear. But I think it's mostly a pointless optimization (though academically interesting)
+16:54:14 <sipa> faking a longer header chain, requires one that has shorter intervals, thus higher difficulty
+16:54:48 <sipa> faking a shorter header chain... well, at most 84 MB of RAM temporarily wasted at the receiver side
+16:55:56 <gmaxwell> yea, mostly the concern is that it's a lot of data.. it's that one doofus with an ASIC could potentially make you waste 84mb*n_hosts pulling a bunch of hopeless chains... since you have to pull ~all offered you to sum them up.
+16:56:15 <gmaxwell> The stuff about fetching backwards is just a hurestic to make early termination maximally effective.
+16:57:26 <sipa> but forward header fetching means you can start downloading actual blocks and validating those, while headers are still being downloaded
+16:57:53 <sipa> (and if the validation fails, you also cut of the header download)
+16:58:25 <sipa> then again, producing valid low-difficulty blocks is about as hard as creating low-difficulty block headers
+17:00:20 <gmaxwell> Yea, I don't think that helps you with header flooding.  Alternatively, just shipping the last 32 bits of all block IDs up to the checkpoint. Would help.
+17:01:14 <gmaxwell> I think after things stablize with the reward halving and asic shipping I'm going to float a BIP to increase the minimum difficulty above some height, to mostly kill these stupid flooding attacks.
+17:01:51 <sipa> how about just shipping the 2016-cycle timestamp intervals?
+17:02:04 <sipa> that means you know what difficulty every block needs to have in advance
+17:02:11 <gmaxwell> sipa: this is in fact what thomasv is going to do.
+17:02:30 <gmaxwell> Because he plans on only pulling historical headers if the user has older keys.
+17:03:18 <gmaxwell> But for the anti flooding I don't know that it helps...
+17:03:39 <sipa> it means that an attacker has to redo as much work as the real chain at every point in time
+17:03:39 <gmaxwell> Because for the first years worth of blocks you can compute an enormous number of alternative chains which comply with that rule completely.
+17:03:44 <sipa> agree
+17:04:13 <sipa> well, a combination is also possible
+17:04:16 <gmaxwell> Requring a minimum difficulty of 100k after the first point that we hit 100k+, would seriously complicate attacking and bitcoin would be dead if difficulty ever fell below that. Clients could then ship minicheckpoints (32 bit values) to that height.
+17:04:56 <gmaxwell> (I'd wait until after the halving and introduction of asics before talking about it just because there is hashrate uncertanty from both of these changes)
+17:10:22 <BlueMatt> yea, Im still a fan of shipping the full list of last 32-bit of block hashes up to block N where N has a high diff...
+17:10:59 <BlueMatt> means you can do forward headers sync and not get screwed by 1-diff chains
+17:15:19 <orion> Flooding attacks?
+17:15:27 <orion> Bitcoin is under attack?
+17:15:55 <gmaxwell> orion: ... No.
+17:16:34 <gmaxwell> orion: bitcoin does not get attacked because we think up the attacks first and make it strong against them.
+17:18:36 <sipa> ... hopefully
+17:23:26 <Luke-Jr> well, there's the ongoing SDice attack…
+17:23:47 <sipa> molecular: also, using ~ after -loadblock= won't work i think; the shell only expands that at the beginning of an argument
+17:37:53 <slush> sipa: Can you please point me to place in bitcoind sources, where are different validation rules for testnet blocks?
+17:38:29 <slush> I'm still breaking my head on this; code which works on live network don't work on testnet. Even when I'm submitting every block which has at least difficulty 1
+17:39:26 <sipa> search for GetNextWorkRequired
+17:39:44 <Luke-Jr> slush: are you encoding the minimal-length block height?
+17:40:42 <slush> Luke-Jr: I don't know about that, so probably - no
+17:40:51 <slush> you mean block height in coinbase?
+17:40:53 <Luke-Jr> slush: yes
+17:40:59 <slush> yes, I'm doing this
+17:41:08 <slush> im producing v2 blocks
+17:41:15 <Luke-Jr> with Bitcoin it's always 3 bytes for the near future, but on testnet it's probably 2 bytes
+17:41:18 <slush> sipa: thanks, I'll take a look
+17:41:41 <slush> Luke-Jr: I know, I should implement that correctly
+17:41:56 <slush> btw my code worked on testnet without any issue few weeks ago
+17:42:12 <slush> I don't know what happen; I developed stratum pool on testnet3 :-/
+17:42:49 <Luke-Jr> slush: does the older version still work?
+17:43:37 <slush> Luke-Jr: older version of what?
+17:43:42 <gmaxwell> slush: testnet3 may have cross over the header enforcement threshold in that time.
+17:44:00 <jgarzik> testnet differences I can see:  (1) difficulty calculation, (2) block nVersion=2 supermajority checking (3) pchMessageStart, (4) bitcoin address id, (5) alert key, (6) checkpoints, (7) IRC usage, (8) testnet mempool accepts non-standard transactions [it does??? sigh], (9) Changing pblock->nTime can change work required on testnet, (10) DNS and hardcoded seeds avoided
+17:44:06 <gmaxwell> slush: what error are you getting when your blocks are rejected.
+17:44:06 <jgarzik> slush: ^^
+17:44:21 <jgarzik> has nVersion==2 requirement kicked in, on testnet3?
+17:44:48 <gmaxwell> jgarzik: of course testnet mempool accepts non-standard txns. Thats how you can actually expirement with them there without having to mine all your own blocks.
+17:45:15 <gmaxwell> jgarzik: I would be shocked if it hadn't.
+17:45:20 <slush> gmaxwell: Luke-Jr: http://blockexplorer.com/testnet/block/000000002076870fe65a2b6eeed84fa892c0db924f1482243a6247d931dcab32 This is block produced by my pool. Can you check if height in coinbase is OK?
+17:45:55 <gmaxwell> coinbase there is 020862062f503253482f04b8864e50080800000200000001072f736c7573682f
+17:45:57 <Luke-Jr> slush: looks good to me
+17:46:17 <slush> ad 1) difficulty calculation: I just re-use nbits what I get from GBT
+17:46:27 <slush> ad 2) I use version 2
+17:46:36 <slush> ad 3) Have no idea what it is :)
+17:46:43 <Luke-Jr> slush: also, might note there is an odd corner-case encoding blocks like 0x8000-0xffff etc
+17:46:48 <gmaxwell> slush: okay, so whenever bitcoin rejects a block it logs _why_ it was rejected.
+17:47:03 <Luke-Jr> (that isn't the case with the block you linked tho)
+17:47:15 <slush> gmaxwell: oh, I completely forgot that there may be anything interesting in debug.log ;)
+17:48:38 <slush> hm,  hash doesn't match nBits
+17:49:08 <slush> it means "low difficulty", right?
+17:50:05 <gmaxwell> Right it means the share is too low difficulty even for the _claimed_ nbits.
+17:50:12 <Luke-Jr> "high-hash"
+17:55:06 <slush> ok, miner returned hash "1063466275312296339748953154347848099967999507717274656009989480033" as diff1 solution
+17:55:20 <Luke-Jr> …
+17:55:22 <slush> and my pool sees current testnet nbits as "133697245282347990925091246082784728529847289082728363897074483200"
+17:56:51 <slush> Luke-Jr: ok, target in hexa is 0000000001450000000000000000000000000000000000000000000000000000
+17:57:10 <slush> Luke-Jr: it looks much higher than diff1, claimed by bitcoind getinfo, right?
+17:57:43 <gmaxwell> getinfo shows the difficulty of whatever the last block was.
+17:57:55 <Luke-Jr> 000000000a1924b018a1b8d8aa0471ce043fa2da55a520a0f5fd3601afcd5e61 > 0000000001450000000000000000000000000000000000000000000000000000
+17:58:15 <gmaxwell> Testnet is currently at difficulty ~200 except for blocks under the 20 minute exception.
+17:58:18 <slush> Luke-Jr: ok, so bitcoind getinfo is here just for fun?
+17:58:31 <Luke-Jr> slush: it's not for miners
+17:58:43 <Luke-Jr> it's for users to see the network's last difficulty
+17:58:52 <gmaxwell> slush: it's always a block behind.
+17:59:06 <gmaxwell> E.g. last difficulty, not next difficulty.
+17:59:08 <Luke-Jr> slush: testnet3 blocks can change difficutly pretty often tho
+17:59:10 <slush> I feel like idiot, really
+17:59:34 <Luke-Jr> slush: always use the 'bits' from GBT ;)
+17:59:40 <slush> Luke-Jr: yes, I'm using it
+17:59:45 <gmaxwell> slush: were you using getinfo to get the target? How did that ever work? :P
+18:00:09 <slush> gmaxwell: I expected that nbits and difficulty should be linked together, so I'm using it for human cross-check
+18:00:24 <gmaxwell> ah! yea, it's confusing, and more obviously so on testnet.
+18:00:28 <slush> of course im using nbits
+18:00:33 <slush> yes, totally confusing
+18:00:55 <slush> so what? testnet diff is just higher? I expected there are some shortcuts to maintain it lower
+18:01:08 <slush> so I wasn't surprised that I see difficulty in getinfo at 1
+18:01:12 <Luke-Jr> slush: if 10 minutes pass since the last block, you can mine at diff 1
+18:01:17 <slush> but now Im confused, because you're talking that it is above 200
+18:01:33 <Luke-Jr> for 1 block
+18:01:42 <Luke-Jr> after that block, it goes back to what it "should" be
+18:01:45 <Luke-Jr> until 10 mins pass again
+18:01:59 <slush> who created these rules?
+18:02:06 <Luke-Jr> Pizza Hut
+18:02:13 <gmaxwell> Luke-Jr: 20 minutes, not 10. :P
+18:02:18 <Luke-Jr> oh
+18:03:03 <gmaxwell> slush: unfortunately people keept mining testnet up to several hundred difficulty then walking away and we'd go many days without a block and people couldn't use it for testing.
+18:03:19 <slush> yes, testnet is currently unusable for testing
+18:03:46 <slush> now I see that my problem was just that I wasnt able to produce diff 200+ block with my testing equipment
+18:03:47 <gmaxwell> slush: You can easily make that disabled for yourself with a small additional change.
+18:03:58 <gmaxwell> oh you mean the diff is too high
+18:04:05 <Luke-Jr> slush: just give it 20 minutes between blocks
+18:04:19 <gmaxwell> well if set your time to +20 minutes since the last block you can mine at diff 1 until you hit two hours into the future. :)
+18:04:35 <slush> Luke-Jr: I'm mining for 40 minutes, but somebody "withdrawn" that "lucky" 20-minute block for me :-P
+18:04:46 <Luke-Jr> slush: TNIAB
+18:05:26 <slush> better to setup own testnet :/
+18:05:27 <gmaxwell> slush: you can get the 20 minute blocks early by twiddling your time.
+18:05:27 <gmaxwell> void CBlock::UpdateTime(const CBlockIndex* pindexPrev)
+18:05:27 <gmaxwell> { nTime = max(pindexPrev->GetMedianTimePast()+1, GetAdjustedTime());
+18:06:08 <gmaxwell> change to GetAdjustedTime()+1201  ... and you can mine a couple blocks right away.. until you run up against the future test.
+18:06:16 <gmaxwell> (main.cpp)
+18:06:23 <gmaxwell> (or isolate yourself)
+18:06:31 <slush> gmaxwell: Setting up my own rules to testing production software is the way to the hell.
+18:06:39 <slush> That resetting rule on testnet sucks, really
+18:06:45 <slush> I'm going to setup my own testnet :/
+18:06:55 <Luke-Jr> …
+18:06:57 <gmaxwell> slush: you're confusing me.
+18:07:14 <gmaxwell> You're complaining about the high difficulty and then also complaining about the only thing that lets you mine a block on it at all?
+18:07:43 <gmaxwell> And yea, the production mismatch is a little unfortunate, but then again it causes people to test more corner cases (e.g. that they're actually applying the right nbits)
+18:07:54 <slush> gmaxwell: combination of unlimited difficulty + one "lucky" guy able to mine one block per 20 minutes is backward
+18:08:57 <gmaxwell> slush, meh. It's not luck, it's hashpower based. there is a good 20 MH/s or so on testnet constantly.
+18:09:10 <slush> gmaxwell:  I'm not complaining about that you're trying to help me. I'm complaining that this hacking can lead to unexpected behaviour
+18:09:28 <Luke-Jr> slush: only with buggy software
+18:09:48 <gmaxwell> Indeed, but the alternative was that testnet was demostrably useless for many kinds of testing. :(
+18:09:53 <gmaxwell> Luke-Jr: I dunno about that...
+18:10:26 <slush> Luke-Jr: the basic rule for writing stable software is to test everything with as much similar environment as on production. Compiling my own bitcoind goes across this recommendation
+18:10:41 <Luke-Jr> slush: so use TNIAB
+18:10:46 <slush> what's TNIAB?
+18:11:02 <Luke-Jr> TestNet In A Box; ie, 2 local clients that only talk to each other
+18:11:10 <Luke-Jr> so nobody else can find blocks on your TN
+18:11:23 <slush> Luke-Jr: yes, I was reffering to that by "setup my own testnet"
+18:11:34 <Luke-Jr> i c
+18:12:04 <slush> although it is fucked in another way, like I cannot check blocks in blockexplorer etc
+18:12:23 <slush> but ok, I'll live with that
+18:12:38 <Luke-Jr> slush: yet another reason why I think blockexplorer needs to be integrated into Bitcoin-Qt
+18:13:03 <slush> Luke-Jr: oh no,please don't integrate "yet another useful tool" to bitcoin client :-P
+18:13:26 <slush> but okay, it's not my problem
+18:13:35 <slush> thanks you guys for your help, I appreciate it
+18:14:16 <sipa> i think getinfo dies tell you the difficulty of the next block
+18:14:20 <sipa> not of the last
+18:15:22 <ghostic777> Hello all
+18:16:34 <gmaxwell> well block explorer is already integrated for that purpose.
+18:17:00 <gmaxwell> slush: getblockhash, getblock  basically gives you the blockexplorer detailed view.
+18:17:18 <gmaxwell> About the only thing blockexplorer does that isn't built in is index by address.
+18:17:53 <gmaxwell> well, and fail to work much of the time— blockexplorer has gotten pretty good at not working. :(
+18:17:59 <ghostic777> I need someone who can help me to understand and later create my won alternative for bitcoin system.
+18:18:29 <gmaxwell> ghostic777: as people advised you when you asked in #bitcoin; you ought to understand bitcoin first before talking about 'alternatives'
+18:19:21 <ghostic777> Likei said,  I need someone who can help me to understand and later create my won alternative for bitcoin system.
+18:19:40 <ghostic777> Does it make sence to people?
+18:20:27 <slush> no
+18:20:57 <BlueMatt> why are you set on making an alternative if you dont yet understand it?
+18:21:59 <ghostic777> What doyou meanby sayingundersrand? The source code part or ?
+18:22:37 <helo> ghostic777: understand http://bitcoin.org/bitcoin.pdf
+18:23:18 <ghostic777> I mean the code part, i understand it well,and tes i have seen that pdf before
+18:24:33 <helo> ghostic777: test question #1: why does the block reward go down every 210000 blocks?
+18:25:10 <ghostic777> I am not understanding the code construction, because it is so complicated written
+18:25:33 <Luke-Jr> ghostic777: you want someone else to do the work behind creating a scam for you?
+18:25:49 <sipa> ghostic777: first explain why you want an alternative
+18:25:52 <ghostic777> Helo, because it is a scheme
+18:26:16 <ghostic777> For myself, sipa
+18:26:23 <sipa> that's no reason
+18:27:04 <sipa> "to learn" is a reason, but writing an alternative will still require you to understand what already exists
+18:27:32 <ghostic777> Why is it concerning you that much? Yes i agree with you
+18:28:15 <BlueMatt> "I need someone who can help me to understand" do you have a specific question?
+18:28:15 <sipa> because in general i think it's not a good idea to create an alternative, in my opinion
+18:28:19 <Luke-Jr> ghostic777: because scams built on Bitcoin make Bitcoin look bad
+18:28:35 <Luke-Jr> and like 99% of "alternatives" people made so far are scams
+18:29:11 <orion> Even regular bitcoin services are scams.
+18:29:17 <ghostic777> Scams? Its nothing common in my learning and creating my own system with scam
+18:29:20 <orion> Like those dumb online wallets I mentioned earlier.
+18:29:53 <sipa> ghostic777: writing code is easier than reading code, so you may be inclined to prefer writing an alternative rather than learning what exists first
+18:29:56 <helo> ghostic777: there are a few different bitcoin implementations, aside from the c++ client
+18:30:29 <ghostic777> Is there anything on python or php or delphi?
+18:30:29 <sipa> ghostic777: first that is a false sense: along the way, you'll discover that you need to understand way more than you originally thought
+18:30:39 <sipa> ghostic777: there's pynode in python
+18:30:45 <helo> ghostic777: https://github.com/jgarzik/pynode
+18:31:05 <ghostic777> I can create alternative b bitcoin with pynode?
+18:31:10 <orion> ghostic777: What is your nationality? I detect a possible language barrier.
+18:31:28 <BlueMatt> orion: possible?
+18:31:43 <ghostic777> I am justtyping on my android, it make mistakes in words for me
+18:32:40 <ghostic777> Justneglect my mistakes
+18:32:43 <BlueMatt> ghostic777: what is your primary language?
+18:33:11 <ghostic777> Armenian , you wantto speak on armenian?
+18:33:40 <sipa> ghostic777: but if your objective is learning, do you think you'll learn more by writing an alternative than by trying to understand the original?
+18:33:42 <BlueMatt> no, but you didnt answer his question, I was rephrasing it and now you did ;)
+18:34:02 <helo> ghostic777: there is no such thing as a distributed digital currency creation toolkit. it will require a lot of work regardless of where you start.
+18:35:05 <ghostic777> Sure
+18:35:46 <ghostic777> Thats why i am here
+18:36:41 <helo> ghostic777: most of the implementations (python, c++, java, javascript) have most of the pieces that bitcoin uses. an alternative could use some or none of those pieces.
+18:36:45 <ghostic777> But anyway i need something like framework to be explained on howto, or some tutorials written for me
+18:37:29 <sipa> well we'll certainly answer specific problems with things you fail to understand, but it's not like we can teach you bitcoin in its entirety -- you'll need to learn by reading the wiki, study source code, ...
+18:38:11 <sipa> or just start by using it
+18:38:28 <sipa> and maybe contribute some code to a bitcoin-related project
+18:38:35 <sipa> no better way for learning
+18:38:40 <helo> ghostic777: what part of bitcoin do you think should be different in an alternative?
+18:39:08 <ghostic777> Ok thankyou, from what should i start from, i know c++ and other languages, but i have no idea how the system working, the pdf is very complicated fr me me.
+18:39:14 <helo> ghostic777: a _lot_ of different ideas have been discussed before. the devs are usually happy to explain particular decisions.
+18:40:05 <ghostic777> First of all the 1 difference should be the separateing from bitcoin
+18:40:36 <sipa> that makes no sense on itself, if you want no properties that are different
+18:40:49 <jgarzik> ghostic777: RE pynode:  pynode current does not support mining (though that would be easy to add) or wallet management (time-consuming to add)
+18:40:49 <sipa> unless the reason is "i want more of it for myself"
+18:40:58 <Luke-Jr> the only difference that justifies a competing altcoin is some reasonable economic change, since that can never be reconciled with Bitcoin
+18:40:59 <jgarzik> pynode is just a fully validating network node
+18:41:04 <jgarzik> a blockchain server, basically
+18:41:06 <jgarzik> or router
+18:41:39 <helo> ghostic777: one big part of bitcoin is the network of miners that use their processing power to secure the blockchain. a new alternative would have very low network power to prevent manipulation.
+18:42:05 <jgarzik> well, I take that back.  pynode does support submitblock.  I should add getblocktemplate support :)
+18:42:06 <helo> ghostic777: bitcoin doesn't exclude anyone from using it, anywhere in the world. if you think people in your area of the world need something like bitcoin, they can just use bitcoin :)
+18:42:39 <Luke-Jr> jgarzik: that'd be neat
+18:42:51 <ghostic777> What if i use chain of computers with Beowulf and generate the blocks bymyself, or isit possible to controll the whole system?
+18:43:16 <Luke-Jr> ghostic777: if you want to control the system, then it makes no sense to use Bitcoin as a foundation
+18:44:09 <Luke-Jr> 99% of Bitcoin code is only useful *because* there is no centralized control
+18:44:15 <helo> ghostic777: with bitcoin, the more people that use it, the more powerful it is. starting out at 0 will make your alternative very insecure from certain attacks compared to bitcoin, so nobody would use it instead
+18:44:15 <inertia186> beowulf, he's trolling
+18:44:26 <Luke-Jr> if you accept a central control, then you can do it without any of that code
+18:44:29 <ghostic777> I amnot saying i want to, i am asking is itpossible?
+18:45:03 <Luke-Jr> ghostic777: I doubt all the CPUs in the world combined could overtake Bitcoin itself right now
+18:45:07 <helo> a system that has a central point of control is not possible using bitcoin's code
+18:45:43 <ghostic777> Ok, the first part regarding beowulf
+18:45:44 <BlueMatt> helo: of course it is: all messages must be signed with a static key, it just makes all the bitcoin code entirely redundant :)
+18:46:50 <ghostic777> But there are alternatives like xcoins etc ....
+18:47:01 <ghostic777> And they exist
+18:48:32 <ghostic777> There is so liitle said on internet about p2p networks, i cant find what i am loking for
+18:48:39 <helo> ghostic777: the altcoins that exist do things 99% like bitcoin. they change 1% of things that they think may make them a useful alternative. to be like this, you have to understand everything about bitcoin extremely well.
+18:49:18 <ghostic777> But if they exist, someone using them, right?
+18:50:10 <Luke-Jr> ghostic777: ixcoins are one of the many scams
+18:50:48 <inertia186> ghostic777, it's a really good troll attempt, I'll give you that.
+18:51:47 <ghostic777> Inertia186 is a troll he joined this channel with me when i change the chatroom
+18:52:30 <helo> ghostic777: without being able to explain something you think should be different to address a bitcoin flaw, it is not possible to know if you are just trying to waste our time
+18:53:11 <ghostic777> I am not going t continue while he is here if anyone wants to help me pease pm me, i have o time either helo
+18:53:30 <inertia186> ghostic777, how many of your friend are you planning to invite to use your alternate currency?
+18:53:55 <ghostic777> Minus you,inerta186
+18:54:33 <jgarzik> Take it elsewhere, please.  This is bitcoin-dev, not altcoin-dev.
+18:54:48 <helo> ghostic777: i don't think anyone is going to volunteer to be your private bitcoin tutor. if you have any specific questions about how bitcoin works, this is the place to ask them.
+18:55:34 <ghostic777> You think wrong, i already have.
+18:56:39 <helo> ahh, well good luck then :)
+18:57:09 <ghostic777> I'll be back
+18:59:50 <orion> That was exhausting.
+19:09:04 <BlueMatt> talking through google translate always is ;)
+19:10:42 <sipa> haha
+19:29:44 <sipa> molecular: pfork->pprev is null... i have not seen that error before, interesting
+19:30:22 <sipa> that basically means it wants to reorg the genesis block :s
+19:31:29 <molecular> sounds like fun
+19:32:00 <molecular> still 54700 block remaining to see wether it works with fresh .bitcoin dir
+19:32:45 <sipa> but with an clean datadir it syncs at least
+19:32:51 <sipa> loadblock or not?
+19:32:56 <molecular> what do you mean by "it syncs"?
+19:33:03 <molecular> I used: "./bitcoin-qt -loadblock=/home/nick/.bitcoin/blk0001.dat -loadblock=/home/nick/.bitcoin/blk0002.dat"
+19:33:10 <molecular> sorry
+19:33:12 <sipa> well it is downloading blocks
+19:33:15 <molecular> "./bitcoin-qt -loadblock=/home/nick/.bitcoin_20121022/blk0001.dat -loadb
+19:33:16 <molecular> lock=/home/nick/.bitcoin_20121022/blk0002.dat"
+19:33:17 <sipa> it is making progress
+19:33:26 <molecular> I don't know where it's loading the blocks from, but it is loading blocks
+19:33:28 <molecular> yes
+19:33:35 <molecular> as it did last night
+19:33:43 <sipa> ok
+19:35:13 <orion> ls -l
+19:35:14 <orion> oops
+19:35:20 <molecular> .
+19:35:21 <molecular> ..
+19:35:22 <molecular> file1.dat
+19:40:45 <gmaxwell> bluematt darnit, where is the debug.log? :P
+19:40:46 <gmaxwell> http://jenkins.bluematt.me/pull-tester/8ea5a8cccdcbee1389e3310129c1f48e8c271c60/test.log
+19:40:54 <BlueMatt> sipa: so looks like ultraprune differs on another of the block acceptance rules...sadly I lost the debug.log :(
+19:41:07 <BlueMatt> (it started another pull test and cleared the temp chroot...)
+19:41:25 <gmaxwell> Blocks which were not handled the same between bitcoind/bitcoinj: 16
+19:41:26 <gmaxwell> Blocks which should/should not have been accepted but weren't/were: 0
+19:41:39 <gmaxwell> what does 'not handled the same' mean if not accepted/!accepted?
+19:41:44 <BlueMatt> the 16 is mostly "got one bad one, then the rest didnt connect, so they are different"
+19:41:54 <gmaxwell> ah.
+19:41:58 <BlueMatt> it means the head after providing the block was different
+19:42:19 <BlueMatt> first one is b9: "Try to create a block that has too much fee"
+19:42:40 <BlueMatt> (it creates a block with a coinbase which has 1 satoshi too much output)
+19:45:08 <BlueMatt> ok, re-running pull-tester with a cp debug.log outdif
+19:47:07 <sipa> you're going to make me look like an idiot :)
+19:47:53 <sipa> because i don't see a check for fees at all in my code :(
+19:49:11 <gmaxwell> hahah
+19:49:28 <gmaxwell> So, we need to order a nice gold star for BlueMatt and a nice dunce cap for sipa. :P
+19:49:46 <gmaxwell> sipa: secretly we know you left that stuff out in order to test the testing infrastructure.
+19:50:26 <gmaxwell> (I'm only mostly kidding there: once pulltester passes what I intend to do is to start going through your code and inverting the logic if(foo) -> if(!foo) and making sure it _fails_.)
+19:53:17 <sipa> i admit that most of my testing was seeing whether the database remained identical, but that is of course only testing using valid blocks
+19:53:54 <sipa> BlueMatt: can you rerun? i updated the pullreq
+19:53:57 <Luke-Jr> I'm all for accepting blocks without checking coinbase reward
+19:54:10 <BlueMatt> sipa: restarted
+19:54:24 <gmaxwell> Luke-Jr: haha
+19:54:33 <BlueMatt> Luke-Jr: hell, even I could generate a block if I get inf coins/block
+19:54:39 <Luke-Jr> just trust the miners to pick the right subsidy based on price, ok?
+19:55:09 <sipa> Luke-Jr: g'damnit you're revealing my secret plan!
+19:55:13 <gmaxwell> In other news I hear SIPA is FPGA mining these days.
+19:55:42 <BlueMatt> In other news, how many bitcoin-based jokes can be made about a test failure?
+19:56:43 <gmaxwell> Obvious sipa was hacked and the theves stole the fee code. :P
+19:58:07 * Luke-Jr trolls -otc
+19:58:58 <Luke-Jr> bah, they're too busy calling each other scammers to pay attention :P
+20:01:05 <sipa> Luke-Jr: what did you do there?
+20:01:13 <Luke-Jr> [19:46:15] <Luke-Jr> Bitcoin 0.8 will bring a major upgrade: clients won't check the reward in blocks anymore, enabling miners to pay themselves whatever it cost them to mine the block - this solves the GPU and CPU mining problems without hurting ASICs!
+20:01:24 <sipa> haha
+20:01:29 <gmaxwell> 12:47 <+gmaxwell> Luke-Jr: are you trying to become Atlas 2.0? Twice as self aware but also twice as much a troll?
+20:01:40 <Luke-Jr> I would be very saddened if anyone took that seriously
+20:02:05 <sipa> i just don't understand where those lines went - they didn't even need to be modified
+20:02:20 <gmaxwell> Hackers! they're now with all the bitcoinica bitcoins.
+20:02:32 <sipa> anyway, good that BlueMatt's tests found it - and i hope he doesn't find any more...
+20:02:35 <gmaxwell> And romney's tax returns. Pay now to get htem back! :P
+20:02:51 <gmaxwell> sipa: I hope it finds all the bugs there are!
+20:03:11 <sipa> gmaxwell: can i please keep my exploit for myself?
+20:03:17 <sipa> *puppy-eyes*
+20:03:22 <sipa> s/my/one/
+20:04:10 <TD> sipa: ultraprune deleted the coinbase size checks?
+20:04:17 <sipa> TD: so it would seem :S
+20:04:21 <TD> hmm
+20:04:27 <TD> i guess it needs better review :)
+20:04:54 <gmaxwell> Missing code is hard to spot in reviews.
+20:05:18 <gmaxwell> This is why I like mutation testing, too bad there are no good tools for it for c/c++.
+20:06:10 <sipa> well, if anything we should have unit tests of our to that detect this...
+20:06:25 <sipa> and this is probably a perfect time to add them
+20:07:00 <BlueMatt> sipa: my goal is to use the bitcoinj comparison tool's blocks to create another data-driven test
+20:07:34 <sipa> that would be very nice, but smaller tests are also possible since Luke-Jr's fCheckOnly
+20:07:37 <TD> sounds nice
+20:08:14 <TD> it doesn't help that githubs code review tools suck
+20:08:40 <BlueMatt> TD: who actually has good code review tools?
+20:08:44 <TD> google :)
+20:08:53 <BlueMatt> not on google code
+20:09:04 <TD> no
+20:09:12 <TD> unfortunately not. the actually good tools are internal only
+20:09:21 <TD> that said
+20:09:28 <BlueMatt> well thats "evil"
+20:09:30 <TD> can github do side-by-side diffs? if it can i can't find how to activate it
+20:09:36 <Luke-Jr> BlueMatt: what do you expect? Google is "evil"
+20:09:54 <BlueMatt> Luke-Jr: I generally expect it to get close to its motto
+20:09:58 <BlueMatt> TD: not afaik
+20:10:02 <Luke-Jr> kdiff3 is nice
+20:10:03 <TD> weak
+20:11:11 <gmaxwell> TD: gerrit is kind of obnoxious... but it does at least collect data.
+20:11:40 <TD> internally we have a tool called critique. it's very good. by which i mean it supports side-by-side diffs :)
+20:11:46 <gmaxwell> haha
+20:11:50 <BlueMatt> heh
+20:12:11 <sipa> side-by-side views are indeed far less confusing than diff-type views often...
+20:12:30 <BlueMatt> significantly (usually)
+20:12:52 <Luke-Jr> I wish there was a nice visualization for diffing diffs
+20:12:55 <jgarzik> github has side-by-side diffs
+20:12:55 <gmaxwell> In any case, a goal for testing should be to make it complete by making sure that every way we can break the applicable code triggers a test failure. I will start spending time working on that, since I think it's a good idea.
+20:13:00 <sipa> jgarzik: :o
+20:13:02 <Luke-Jr> jgarzik: how?
+20:13:05 <TD> more helpfully it also supports commenting on revisions that don't get blown away when you rebase your tree
+20:13:06 <jgarzik> I occasionally see them... no idea how to trigger a side-by-side diff though
+20:13:21 <jgarzik> some of the git tools have that too
+20:14:12 <sipa> BlueMatt: pulltester interrupted?
+20:14:49 <BlueMatt> gmaxwell: sounds awesome, though would it be possible to keep block/tx tests/etc in one place (bitcoinj test tool or data-driven tests)?
+20:14:55 <BlueMatt> sipa: building: http://jenkins.bluematt.me/pull-tester/d60eeeb4401f0ab708b5dc13db1aa8d71d9b9685/test.log
+20:15:52 <sipa> ok
+20:16:42 * sipa thinks it could use a beefier machine
+20:17:38 <BlueMatt> it certainly could, though Im afraid gavin's new-found money may result in an over-beefy machine (I dont care about run times, only that it never falls behind, which it does now)
+20:18:08 <gavinandresen> mmmm, beefy....
+20:18:18 <sipa> </homer>
+20:21:01 <TD> sipa: i realize this is satoshis code, but are you sure std::sort on vector<pair<int,T>> is safe?
+20:21:26 <TD> std::pair defines a comparator in a non-obvious way, it's not just "return a.first < b.first"
+20:21:31 <TD> this is // Calculate bnChainWork
+20:21:45 <sipa> TD: i always assumed it implements lexicographic ordering
+20:22:01 <TD> "In inequality comparisons (<, >), the first elements are compared first, and only if the inequality comparison is not true for them, the second elements are compared."
+20:22:13 <sipa> indeed
+20:24:36 <sipa> TD: so in this case, it sorts by work, and then by pointer comparison
+20:24:41 <sipa> which is safe
+20:24:57 <TD> albeit odd. but yes.
+20:26:21 <TD> for nCode the comment says bits 1 2 and 4. shouldn't it be bits 1 2 and 3?
+20:26:39 <sipa> either you call them 0, 1 and 2, or you call them 1 2 and 4
+20:26:56 <sipa> it gets more obvious with higher numbers
+20:27:13 <TD> well, i understand why you selected 4, but that seems like an odd notation for bit positions
+20:27:37 <sipa> i've seen bits denoted both by position and by value
+20:29:41 <TD> this is way better commented than the first version i saw
+20:31:28 <sipa> some parts
+20:32:28 <sipa> SetBestChain / ConnectBestBlock / InvalidChainFound / InvalidBlockFound could use some comments still
+20:33:28 <sipa> BlueMatt: is it done?
+20:35:29 <BlueMatt> it looks like its gonna pass (its running through the 1 really expensive block now)
+20:35:35 <sipa> ah
+20:36:46 <sipa> 20k sigops?
+20:38:27 <BlueMatt> yep
+20:40:35 <sipa> sure takes a while :)
+20:41:03 <BlueMatt> yea...actually it may be stuck its only att 100% cpu, not 200% where it would be if it were running sigops...
+20:41:05 <BlueMatt> not sure where it is
+20:42:51 <sipa> Blocks which were not handled the same between bitcoind/bitcoinj: 0
+20:42:53 <sipa> Blocks which should/should not have been accepted but weren't/were: 0
+20:43:04 <sipa> \o/
+20:43:08 <BlueMatt> thats a pass :)
+20:43:38 <TD> or at least an equal fail :)
+20:44:02 <BlueMatt> well thats also a good possibility
+20:44:57 * BlueMatt wonders if Runtime.getRuntime().availableProcessors() is broken on aws
+20:44:58 <sipa> hey if BlueMatt never thought of it, no criminal will either
+20:45:06 <BlueMatt> heh, yea right
+20:45:44 <BlueMatt> sipa: at least you pass 100% code coverage on the old code...
+20:46:18 <sipa> your tests had 100% code coverage? :o
+20:46:31 <BlueMatt> well, line coverage in the block acceptance stuffs
+20:46:40 <BlueMatt> (not script/tx acceptance)
+20:46:55 <sipa> ok, still nice
+20:46:56 <BlueMatt> (and obviously not lines that I saw no way to get to)
+21:09:19 <sipa> damn these "endorsements" on linkedin in are annoying
+21:09:47 <sipa> it asks me whether my professor for artificial intelligence knows about artificial intelligence..
+21:10:18 <copumpkin> yeah, they are
+21:29:55 <gmaxwell> BlueMatt: in validation code if there are lines that can't be reached we should consider reordering tests to make them reachable, or prove them not and remove them.
+21:30:43 <sipa> BlueMatt: do you have some code coverage report of your test somewhere?
+21:30:54 <sipa> (even for pre-ultraprune)
+21:31:03 <gmaxwell> BlueMatt: of course, wrt tests. Whatever I come up with I'll send to you to merge.
+21:31:19 <gmaxwell> sipa: I ran some on his tester but it was a long time back.
+21:32:06 <gmaxwell> I can do it again a bit later this evening.
+21:32:45 <sipa> i can understand why pulltester lags behind... we're 80 minutes further, and it's still not done
+21:32:54 <BlueMatt> gmaxwell: there were a few "test for memory corruption" tests
+21:33:06 <BlueMatt> sipa: uhh...dont think so...probably got rm'd
+21:33:10 <gmaxwell> BlueMatt: hm. Okay, thats a littler tricker.
+21:33:59 <BlueMatt> sipa: consider it passed (it just has to re-build for windows, re-test for windows, do qt builds and qt tests (which require a separate full qt build because I didnt do them right))
+21:35:14 <sipa> BlueMatt: sure, just noticing that it takes waaay longer than i exptected
+21:38:50 <TD> sipa: in CBlock::CheckBlock why was a call to BuildMerkleTree added?
+21:38:56 <TD> also what do you have against BOOST_FOREACH :)
+21:39:28 * TD is trying to read through main.cc changes in a rather tired state
+21:40:11 <sipa> TD: buildmerkletree builds the merkle tree, which needs to be done anyway, and has the nice side effect (which should be documented, i guess) that it caches the tx hashes in the block
+21:40:19 <TD> ah
+21:40:28 <TD> it's a performance tweak
+21:40:29 <sipa> TD: which results in far fewer tx hash recalculations (in normal IBD, none at all)
+21:40:46 <sipa> if you see the commits individually, that's probably clearer
+21:40:53 <sipa> but there's many of them, i know :)
+21:41:08 <TD> well, and anyone from now on will see just the code, not the commits :)
+21:41:13 <sipa> true
+21:41:34 <sipa> hmm, at least recently i often use BOOST_FOREACH, but maybe i didn't some time ago
+21:42:06 <sipa> ah, i don't use it for maps
+21:42:15 <TD> some of the changes seem to boil down to just removing it in favor of a regular for loop
+21:42:33 <sipa> really?
+21:44:34 <kasimir> is there a reason Ubuntu 12.10 bitcoin PPA only has libdb4.8++?
+21:45:04 <helo> is there a 12.10 ppa now?
+21:45:14 <kasimir> http://ppa.launchpad.net/bitcoin/bitcoin/ubuntu/dists/quantal/main/binary-amd64/Packages
+21:45:19 <kasimir> same PPA (bitcoin/bitcoin)
+21:45:25 <sipa> TD: ah yes, in ConnectBlock - maybe I needed the index position at some point
+21:45:37 <kasimir> only it's missing Bitcoin
+21:46:07 <TD> sipa: in CBlock::CreateNewBlock
+21:46:19 <TD> you changed this: int nConf = txindex.GetDepthInMainChain();
+21:46:27 <TD> to this: int nConf = pindexPrev->nHeight - coins.nHeight;
+21:46:29 <BlueMatt> kasimir: because I started uploading, hit an error and never finished :)
+21:46:39 <TD> isn't that off by one?
+21:46:44 <BlueMatt> kasimir: (12.10 removed libdb entirely, so there is a missing dep)
+21:48:00 <kasimir> BlueMatt: ah, okay :) I did notice that bitcoind (0.6.2.2) was in mainline, wasn't sure if a PPA was needed anymore
+21:48:12 <sipa> TD: yes!
+21:48:45 <BlueMatt> kasimir: 0.6.2 is still (somewhat) old, but if they stick to the stable branch and actually update (unlike they tend to)...not really (unless of course you want the latest and greatest)
+21:48:52 <TD> sipa: so that's a newly found bug?
+21:49:01 <sipa> TD: yes, 4 now.. :S
+21:49:14 <TD> ok. well, that's what i was trying to find with this review :-)
+21:49:37 <BlueMatt> sipa: if you find new bugs that a block verification engine /could/ find, can you mention them to me?
+21:50:02 <kasimir> BlueMatt: thanks for the information.  I hate being asked this... but any rough ETA on packaging? Are you running into major blocking issues?
+21:50:03 <TD> there are no unit tests around checking which mempool transactions get into blocks, i guess :(
+21:50:19 * TD wishes satoshi had understood his code would be changed by other people one day ....
+21:50:25 <sipa> TD: yes, there are
+21:50:34 <TD> ah ok
+21:50:57 <TD> would be good to make sure the tests are covering the priority calculation at the same time as fixing the bug
+21:50:58 <BlueMatt> kasimir: blocking issues? no, but I hate packaging libdb...will happen by the end of the week, hopefully sooner
+21:51:10 <edcba> i think he didn't think bitcoin would be popular
+21:51:22 <sipa> this bug you found only influences the priority calculation, so it wouldn't have resulted in invalid code, but it surely wasn't the intention to change it
+21:51:24 <kasimir> okay, thanks :)
+21:51:32 <edcba> so now he is retiring :)
+21:55:06 <TD> sipa: btw why specify the concrete CCoinsViewCache type in the signatures of methods like GetValueIn? why not use the interface type
+21:56:12 <sipa> TD: that used to be the case, but the GetCoins() method that returns a reference (optimization) is only provided by CCoinsViewCache
+21:56:48 <sipa> I could have added an interface that extended CCoinsView and included that method, and have just one implementation of it, but that seemed overkill
+21:56:55 <TD> oh, it's to reduce copying?
+21:56:56 <TD> hmm
+21:56:57 <sipa> yes
+21:57:05 <TD> does it really make a noticeable difference?
+21:58:19 <sipa> callgrind showed that as a very significant contributor to the runtime, but its model isn't very accurate
+21:58:44 <sipa> i believe i benchmarked it normally afterwards, and noticed a speedup, but it may have been statistical variance
+21:59:12 <TD> ok
+21:59:41 <sipa> copying a CCoins = 1+N+M calls to malloc, with N the number of vout and M the number of unspent vouts
+22:00:59 <sipa> no, just N+M - but still
+22:01:26 <sipa> i wish someone noticed all these things earlier :)
+22:02:21 <sipa> BlueMatt: damnit! mingw32 build of leveldb failed
+22:02:48 <sipa> BlueMatt: port/port_win.cc:33:21: fatal error: windows.h: No such file or directory
+22:04:24 <TD> i don't think this is a bug but in CTxMemPool::accept, there's a loop labelled // do all inputs exist?   but tx.HaveInputs(view) appears to do exactly the same check the very next thing
+22:04:34 <TD> or, well, no
+22:04:42 <TD> i guess that wouldn't set pfMissingInputs
+22:05:13 <sipa> it's halfway duplication, indeed
+22:05:33 <sipa> but HaveInput checks more than that loop (it tests for the availability of the specific output as well)
+22:06:06 <sipa> and that loop distinguishes between missing and spent (which is only half-accurate anymore)
+22:06:30 <TD> hm, yeah. a bit confusing
+22:06:38 <TD> btw ::accept doesn't seem to update the view anywhere?
+22:07:19 <sipa> CCoinsViewMempool calculates the view on the fly
+22:08:29 <TD> the comment says "It does not check for spendings by memory pool transactions."
+22:09:47 <BlueMatt> sipa: fun...
+22:09:48 <sipa> yes, it could do that, but accepttomemorypool has more specific code anyway, as it wants to deal with finalness/replacement (though that part is disabled for now)
+22:10:04 <sipa> so having the view also filter spent outputs would be a waste of time
+22:10:20 <TD> i'm confused (because i'm tired, i think). when a new tx is accepted into the mempool, what removes the connected outputs from the view?
+22:10:27 <TD> what stops me inserting double spends into the mempool
+22:10:38 <sipa> TD: the mempool keeps track of which outpoints are spent by which inputs
+22:10:48 <sipa> s/which/its/
+22:11:12 <sipa> and the accepttomemorypool checks that map for spendings
+22:11:47 <sipa> CTxMemPool::mapNextTx
+22:12:15 <TD> yeah i saw that's in pruneSpent
+22:13:04 <sipa> CTxMemPool::accept also checks mapNextTx, under // Check for conflicts with in-memory transactions
+22:13:41 <TD> ah yes. it's clearer now i'm viewing the whole file
+22:13:49 * TD stabs githubs diff viewer
+22:15:04 <sipa> hmm, that wouldn't actually be a problem, as CTxMemPool::accept doesn't use CCoinsViewMemPool at all
+22:17:24 * jgarzik needs to run a 0.7.1 and ultraprune node side by side
+22:17:40 <sipa> jgarzik: why?
+22:17:41 <jgarzik> it just "feels" </unscientific> like I've been getting way more orphans in ultraprune
+22:17:48 <jgarzik> need to measure, and prove or disprove
+22:18:15 <jgarzik> mempool tx orphans, to be specific
+22:18:25 <sipa> well if it behaves different with regards to orphans, it's a bug
+22:18:27 <jgarzik> hit the 10,000 limit within 24 hours, twice
+22:18:42 <jgarzik> it is entirely possible (and likely?) that this is unrelated to ultraprune
+22:29:11 <gmaxwell> oh mempool orphans. ! ah
+22:29:19 <gmaxwell> I misunderstood you last night.
+22:29:39 <gmaxwell> I'd have no idea, my nodes block some kinds of transactions... so I see tons of mempool orphpans.
+22:35:57 <sipa> https://github.com/sipa/bitcoin/commit/8fc2efd0063b70b1988cfb78131ecefe0c08a023
+22:36:00 <sipa> TD: ^
+22:37:10 <sipa> the typo is already fixed
+22:40:44 * rdponticelli also see a ton of orphan tx on ultraprune
+22:42:48 <TD> cool
+22:44:00 <rdponticelli> And I'm not seeing the same behavior on 70099
+22:44:08 <sipa> rdponticelli: interesting
+22:44:35 <sipa> rdponticelli: do you see any transactions being refused for a reason other than inputs missing?
+22:45:11 <rdponticelli> sipa: Yeah, there's some inputs already spent
+22:47:40 <sipa> jgarzik, rdponticelli: i think i understand why...
+22:48:36 <sipa> jgarzik, rdponticelli: transactions that depend on another that is spent entirely already (rebroadcast or double spend), its inputs won't be found, as they are pruned
+22:48:49 <sipa> so they are considered orphans
+22:49:12 <TD> rebroadcast should be a no-op
+22:49:30 <TD> are there people flooding the network with double spends?
+22:49:59 <sipa> no, but rebroadcasts of spent transactions happen, maybe
+22:50:12 <sipa> though i wouldn't expect thousands of them
+22:50:43 <TD> the hash truncation is unfortunate
+22:50:49 <TD> i can't look up tx 61dd6b8fbb in block explorer
+22:51:10 <sipa> you can in block explorer, but not in blockinfo
+22:51:24 <TD> ag
+22:51:25 <sipa> but more importantly, you can't use it in getrawtransaction
+22:51:27 <TD> ok
+22:51:46 <sipa> it's been brought a couple of time, but somehow nobody changed it yet
+22:52:03 <TD> my regular node has a giant orphan map too
+22:52:25 <TD> (well this is leveldb minus ultraprune)
+22:52:31 <TD> (i need to update it)
+22:52:45 <TD> mempool is nearly 10k transactions now
+22:52:48 <TD> which is ridiculous :(
+22:53:03 <sipa> i think we already keep some list of recently-relayed invs, but if not, we can certainly keep a list of a few thousand most-recently-accepted-into-mempool txids, and ignore those when they arrive again
+22:53:40 <TD> assuming that theory is correct
+22:53:48 <TD> it may be that it's not to do with ultraprune
+22:53:59 <TD> like i said, i see overflowing mapOrphan on a regular(isn) node too
+22:54:37 <TD> is there any web view on the memory pool? i know blockchain.info sorta has one
+22:54:39 <TD> but it's not great
+22:55:32 <sipa> there was a site that showed them
+22:55:55 <TD> judging from the beeps on blockchain i'm guessing we're averaging close to 1tps now. maybe a bit less.
+22:56:33 <sipa> http://bitcoincharts.com/bitcoin/txlist/ but it is very slow now
+22:56:38 <TD> ah yeah
+22:56:40 <TD> i remember that
+22:56:57 <TD> we need blocks to be at least 600 txns on average
+22:56:59 <TD> we're nowhere near that
+22:57:14 <TD> so i think it's expected that mempool will bloat up and start overflowing, and then orphan transactions start appearing naturally
+22:57:19 <TD> (if they spend mempool contents)
+22:57:29 <sipa> yes, that seems likely
+22:59:52 <sipa> just started a node
+23:00:03 <TD> it would be useful if the poolsz readout not only told you how many transactions are in the pool, but how many would make it into the current block, even if you aren't mining
+23:00:14 <sipa> mempool and orphan maps seem to grow simultaneously and equally +-
+23:00:34 <TD> are you behind the chain?
+23:00:40 <sipa> no
+23:01:02 <sipa> 99 orphans, 104 mempool
+23:01:08 <TD> stored orphan tx b33c1c4231 (mapsz 9107)
+23:01:08 <TD> CTxMemPool::accept() : accepted 535c52f434 (poolsz 109)
+23:01:09 <TD> stored orphan tx 930db9ca0d (mapsz 9108)
+23:01:16 <TD> that's on my laptop node that's been running for a few hours
+23:01:35 <TD> pretty strange
+23:01:45 <sipa> well, mempool transactions get removed by new blocks coming in
+23:01:50 <sipa> orphans aren't...
+23:02:01 <sipa> well, unless their parents arrive
+23:02:05 <TD> sure, but orphans are supposed to be removed by seeing their parents
+23:02:05 <TD> yeah
+23:03:22 * sipa wonders why an incoming orphan doesn't cause a getdata tx of its missing parents
+23:04:17 <TD> btw what's up with the 5k transactions
+23:04:32 <TD> ignoring large orphan tx (size: 5445, hash: 8557b7fbc6)
+23:04:32 <TD> ERROR: CTxMemPool::accept() : inputs already spent
+23:05:12 <TD> i keep meaning to write some diagnostic tools with bitcoinj that let you just see the current contents of the mempool
+23:05:26 <sipa> there's getrawmemorypool
+23:05:49 <TD> yeah
+23:05:57 <sipa> getrawmempool
+23:06:37 <TD> praise be to slush for clearing out lots of transactions
+23:06:47 <TD> and boo to BTC Guild. 10 transactions?
+23:06:50 <TD> botnets can do better
+23:06:55 <sipa> ha
+23:06:57 <slush> TD: what?
+23:07:02 <rdponticelli> TD, sipa: My numbers are alike
+23:07:16 <TD> ok, i take it back
+23:07:21 <rdponticelli> 7790 orphans, 218 accepted
+23:07:43 <TD> btcguild seem to have made some big blocks. probably the one with 10 txns attributed to them was just a relay
+23:08:23 <TD> oh no. they do claim credit for it. weird.
+23:08:26 <slush> TD: no, it has "BTC Guild" in coinbase
+23:08:47 <TD> oh right. it was only 20 seconds after the last block
+23:08:56 <rdponticelli> And I've got several "large orphan"
+23:10:39 * TD -> sleep
+23:10:53 <sipa> same
+23:11:32 <gmaxwell> 15:37 < TD> are there people flooding the network with double spends?
+23:11:32 <gmaxwell> 15:38 < sipa> no, but rebroadcasts of spent transactions happen, maybe
+23:11:45 <gmaxwell> kinda, I mean not flooding, but I've certantly seen a fair number of them.
+23:12:16 <gmaxwell> people end up with them from wallet copies/imports/trying to get around confirmation limits to play dice.
+23:13:14 <TD> bitminter does seem to have a problem with 1tx blocks
+23:15:04 <gmaxwell> how did they get all that hashrate?
+23:15:23 <TD> dunno
+23:15:55 <gmaxwell> DrHaribo: So... Whats with the 1tx blocks?
+23:16:31 <TD> they have a neat looking custom gui
+23:17:17 <gmaxwell> DrHaribo: if you're just trying do avoid slow processing from some kinds of transactions I can give you patches to filter things out without leaving you with just 1tx blocks.
+23:20:25 <sipa> i fear
+23:20:51 <sipa> there's another bug: it doesn't consider transactions already in the memorypool for spending
+23:21:09 <sipa> which would explain tons of orphans
+23:21:35 <TD> i was asking about this earlier with the mempool updating the view. i thought it was doing CheckInputs against a consolidated view of all mempool txns
+23:22:01 <sipa> now i remember: i originally wrote CCoinsViewMempool exactly for this
+23:22:04 <gmaxwell> I wonder what it more likely, spends against the mempool or spends against the utxo set?
+23:22:21 <sipa> but in one of the optimisations it got swapped out for just using pcoinsTip
+23:22:26 <TD> huh. from the bitminter thread
+23:22:27 <TD> Some server changes are in. CPU usage reduced by 20-25%. The server is now also using Luke-jr's trick of sending pre-computed "empty" blocks (only transaction is the generation transaction) through long poll. So now the load spikes from abusive miners are greatly reduced and long poll is faster.
+23:22:42 <TD> pre-computed empty blocks as a workaround for load spikes?
+23:23:08 <gmaxwell> TD: luke does that but it only results in empty blocks very rarely
+23:23:37 <TD> it sounds like that hack may have gone wrong somehow
+23:23:42 <TD> i'm seeing several blocks in a row be empty
+23:24:11 <gmaxwell> yea, I checked four and all four were empty.
+23:24:19 <TD> sipa: oh dear :(
+23:24:41 <TD> sipa: i guess this is a great opportunity to find ways to upgrade the test suite. it'd be nice if every bug found so far, had an accompanying unit test with the fix
+23:24:45 <Luke-Jr> maybe he's neglecting the 2nd longpoll
+23:24:47 <TD> a 20% project maybe
+23:25:20 <TD> does somebody want to post on his thread? i don't know enough about pools to do it
+23:26:01 <gmaxwell> I've already emailed our criticial infrastructure POC email address.
+23:26:13 <Luke-Jr> O.o
+23:27:11 <sipa> gmaxwell: ?
+23:27:32 <gmaxwell> sipa: You don't have that spreadsheet?
+23:27:38 <sipa> oh yes
+23:27:46 <gmaxwell> Yea, they've got an address on that. I emailed that.
+23:27:51 <gmaxwell> (lets see if it works to reach them)
+23:41:21 <gmaxwell> BlueMatt: is there some scm I can pull the blocktester source from?
+23:41:39 <gmaxwell> (I mean, beyond a url to .java file)
+23:56:09 <sipa> gmaxwell: there are sometimes long chains of transactions that depend on eachother
+23:56:30 <sipa> without bringing the mempool into scope, they're automatically all orphans
+23:56:48 <sipa> chain up to 200-300 transactions long
+23:56:56 <sipa> *chains

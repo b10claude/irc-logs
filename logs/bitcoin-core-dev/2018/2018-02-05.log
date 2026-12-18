@@ -1,0 +1,168 @@
+02:50:32 <conman> will 0.16.0 have bech32 support? I don't see it in the readme
+02:51:08 <gmaxwell> conman: yes, it has BIP173 support for sending; and if you request it, for recieving too.
+02:51:29 <conman> great, so validateaddress will return true for it too then
+02:51:33 <gmaxwell> it won't use it for rx by default, but you can set the default wallet wide, or request BC1 addresses on a case by case basis.
+02:51:36 <gmaxwell> Yes.
+02:51:40 <conman> ack     
+02:51:51 <conman> thanks
+02:52:04 <conman> guess I better add support in my pools for it soon then
+02:53:05 <gmaxwell> would be nice, ... though we were expecting the rollout to take a long time.
+02:53:17 <gmaxwell> Electrum has pushed it forward by making their segwit mode require it.
+02:53:28 <conman> nod     
+02:54:21 <conman> my pool code asks bitcoin core to validate addresses so if I upgrade to .16 without adding support it will likely create corrupt generation transactions for bech32 
+02:54:48 <conman> should look to see what new rpc commands are in .16...
+02:54:55 <gmaxwell> hm. how would it end up corrupt? 
+02:55:14 <conman> I hard code to look for a 3x address and it does p2sh output on that
+02:55:42 <conman> if it doesn't see 3 it will assume it's a p2pkh and just code up the bech32 directly into that which will be of course a mess
+02:56:09 <gmaxwell> how would it do that? the bech32 won't decode as base58.
+02:56:19 <gmaxwell> even with an invalid checksum.
+02:56:22 <conman> yeah that's what I mean, it will explode
+02:56:28 <gmaxwell> okay, fair enough.
+02:56:39 <gmaxwell> I could see paying to an empty address or 0x00 or something as a result.
+02:57:02 <conman> exploding is actually preferable to that :P
+02:57:03 <gmaxwell> (though man, that would be fragile!)
+02:57:11 <conman> heh     
+02:57:50 <gmaxwell> in any case, it's pretty straight forward to convert BC1 addressesto scriptpubkeys.
+02:58:02 <conman> yeah that's what I need to figure out how to do
+02:58:29 <gmaxwell> about the only gotcha is that the v0 vs other versions gap due to script.  There are test vectors that tell you what the resulting scriptpubkey should be.
+02:58:37 * gmaxwell bbl
+02:58:43 <conman> ty     
+02:59:27 <conman> hmm is there a core rpc that converts it to scriptpubkeys?
+02:59:45 <conman> I guess I need to investigate for myself
+03:04:45 <conman> ok decode is one function, no rpc for it tho afaics
+03:26:52 <sipa> conman: validateaddress will give you the scriptpubkey iirc
+03:27:11 <conman>  oh? That's awesome
+03:30:05 <conman> indeed it does
+03:31:11 <conman> I should pay attention :P
+03:32:59 <conman> I seem to be duplicating work already done
+03:33:35 <conman> oh and it returns the decoded address already
+03:34:24 <sipa> what do you mean by decoded address?
+03:34:44 <conman> bech32
+03:34:52 <conman> no?     
+03:35:09 <conman> I'm looking at the function, not actually trying it
+03:35:26 <sipa> if you give it a p2sh-p2wpkh, and it knows the script (which means it's your own address, really), it will report the embedded p2wpkh address
+03:37:40 <conman> okty
+04:29:49 <conman> ok this should be easy, check the validateaddress return value of "isscript" and then use the pubkey it returns with it
+04:30:09 <conman> can consolidate and remove some of my duplicate code
+04:31:33 <sipa> conman: why do you need to know of something is a script?
+04:31:44 <sipa> isscript will also return true for p2wsh
+04:32:24 <conman> sipa: because I'm generating transactions
+04:32:43 <conman> sec     
+04:33:20 <sipa> i'd expect that you'd need to put the scriptPubKey in the output?
+04:33:52 <conman> I have two functions to determine what to put into the coinbase generation transaction 
+04:34:12 <conman> only 10 lines of code, so hopefully you wont mind me showing you? https://bitbucket.org/ckolivas/ckpool/src/0ab1e33e8193a28c7a4d9c89b5f6193fe926e7f2/src/libckpool.c?at=master&fileviewer=file-view-default#libckpool.c-1733
+04:34:25 <conman> address_to_pubkeytxn and address_to_scripttxn is what I currently use
+04:34:39 <conman> it's extremely braindead
+04:35:01 <sipa> right, but for p2wsh and p2wpkh you'll need more
+04:35:12 <conman> hrm that's what I feared
+04:35:23 <sipa> there is reference c code for doing that, btw
+04:35:36 <conman> I must be looking in the wrong places
+04:35:37 <sipa> https://github.com/sipa/bech32
+04:35:42 <conman> ty     
+04:35:42 <sipa> it's listed in the bip
+04:38:34 <conman> that's to decode, understood thanks
+04:38:57 <sipa> it does both
+04:39:24 <conman> but I'm still fuzzy on what extra is needed on creating a generation transaction from a decoded segwit address as opposed to a p2sh address
+04:40:13 <conman> you say I'll need more
+04:41:05 <sipa> yes, it needs to be a segwit output
+04:41:08 <sipa> it's not hard
+04:41:14 <sipa> but it will be different logic
+04:41:29 <sipa> it OP_0 + 20-byte push for P2WPKH
+04:41:40 <sipa> and OP_0 + 32-byte push for P2WSH
+04:42:22 <conman> ah     
+04:44:15 <conman> so if there was a current p2wsh address in the coinbase txn in my current code's form it would go to a random nowhere
+04:45:09 <sipa> presumably
+04:45:15 <sipa> i didn't look very closely
+04:45:25 <conman> :\     
+04:45:29 <conman> that's okay
+04:46:09 <luke-jr> how would a p2wsh address get in the txn if you don't put it there?
+04:46:41 <conman> huh?
+04:47:09 <conman> it just applies the existing logic for any 3x address to all 3x addresses
+04:47:16 <conman> in a braindead fashion
+04:47:32 <luke-jr> all 3x addresses should work with your code; I think sipa is talking about the new bc1 addresses
+04:47:40 <conman> hrm     
+04:48:25 <sipa> yes,p2sh-p2wpkh addresses are for the sender indistinguishable from p2sh addresses, by design
+04:48:34 <conman> okay so it's still okay
+04:48:58 <sipa> i'm talking about bech32 address, which encode p2wsh and p2wpkh addresses, without bech32
+04:49:28 <conman> yeah so once bech32 is decoded, what to do with it then is what I'm still coming to grips with
+04:51:59 <luke-jr> sipa's reference code has: int segwit_addr_decode(int* witver, uint8_t* witdata, size_t* witdata_len, const char* hrp, const char* addr)
+04:52:17 <luke-jr> test to be sure, but I think you can just concatenate the witver, witdata_len, and witdata
+04:52:33 <luke-jr> to make the scriptpubkey
+04:52:58 <sipa> the unit test code even demosnstrates that, actually
+04:53:29 <sipa> it's not part of the reference itaelf, because in production wallet code it would likely tie in with existing scriot creation code already
+04:56:32 <luke-jr> oh, right, you need to add 0x50 to any witver != 0
+05:03:05 <conman> bech32 automatically guarantees it is a p2w* address?
+05:03:43 <conman> oh my UPS hit
+05:03:54 * conman wonders if he's still connected
+05:04:00 <luke-jr> it guaranteed it's a native segwit address, at least
+05:04:03 <luke-jr> conman: yes
+05:04:17 <conman> thanks, it's coming and going
+05:04:27 <luke-jr> if there's a p2w-random-other-mode added in the future, bech32 will probably support that too without change
+05:07:16 <conman> ok     
+06:57:01 <bitcoin-git> [bitcoin] kien999 opened pull request #12350: i want (master...master) https://github.com/bitcoin/bitcoin/pull/12350
+06:57:51 <bitcoin-git> [bitcoin] fanquake closed pull request #12350: i want (master...master) https://github.com/bitcoin/bitcoin/pull/12350
+08:17:04 <kallewoof> wumpus: we are in feature freeze right now, right? (was thinking of #10267)
+08:17:07 <gribble> https://github.com/bitcoin/bitcoin/issues/10267 | New -includeconf argument for including external configuration files by kallewoof · Pull Request #10267 · bitcoin/bitcoin · GitHub
+08:20:45 <sipa> kallewoof: 0.16 is branched ofd
+08:21:05 <sipa> so i don't think there is any freeze on the master branch, just not a lot of focus
+08:31:32 <kallewoof> sipa: ah, okay, cool :)
+08:52:42 <Randolf> We need to be careful about updating copyright dates, and extending "2017" to a range of "2017-2018" instead of merely replacing with a new year of "2018."  I made these comments in this PR, but also mention it here in case someone else also encounters a year that needs updating elsewhere: 
+08:52:42 <Randolf> https://github.com/bitcoin/bitcoin/pull/12348
+08:57:57 <FTBCraig> ho     
+08:58:07 <Randolf> FTBCraig:  ?
+08:58:17 <FTBCraig> hi     
+08:58:25 <Randolf> Hello.
+09:00:16 <dafuq> is it possible to get a log with the full output of a build? to see "g++ -Wall -whatever -o foo.o foo.c" instead of just "CXX     foo.o"
+09:01:00 <dafuq> also ho
+09:02:06 <Randolf> dafuq:  Do you have access to a tool called "script" (Unix, probably in Linux too)?  If so, that should capture everything for you.
+09:03:18 <dafuq> no the problem is I don't see the "g++ ...", just "CXX ..." (which is cleaner admittedly)
+09:03:53 <kallewoof> dafuq: do V=1 make
+09:04:18 <dafuq> cool, V for verbose?
+09:04:20 <kallewoof> Yeah
+09:04:36 <Randolf> You're asking to see the full commands.  That's actually quite interesting to know that V=1 will expose that.
+09:04:58 <dafuq> thanks kallewoof what I was looking for
+09:14:41 <kallewoof> dafuq: great! :)
+09:31:23 <wumpus> rc2 executables up https://bitcoincore.org/bin/bitcoin-core-0.16.0/test.rc2/
+09:54:47 <Randolf> Nice!
+10:48:08 <dafuq> a pull request that changes the type of a variable in the code would fall under what prefix? 
+10:48:27 <dafuq> not really trivial?
+10:58:29 <bitcoin-git> [bitcoin] murrayn opened pull request #12351: Libraries: Use type more precisely indicating usage and avoid compilers warnings. (master...ptrdiff_t) https://github.com/bitcoin/bitcoin/pull/12351
+12:21:50 <bitcoin-git> [bitcoin] murrayn opened pull request #12352: Libraries: Get rid of compiler warning (master...logging_warning_fix) https://github.com/bitcoin/bitcoin/pull/12352
+12:23:16 <bitcoin-git> [bitcoin] fanquake closed pull request #12352: Libraries: Get rid of compiler warning (master...logging_warning_fix) https://github.com/bitcoin/bitcoin/pull/12352
+12:45:46 <bitcoin-git> [bitcoin] fivepiece opened pull request #12353: Add fivepiece gpg key (master...add-fivepiece-gpg-key) https://github.com/bitcoin/bitcoin/pull/12353
+12:46:01 <bitcoin-git> [bitcoin] fivepiece closed pull request #12353: Add fivepiece gpg key (master...add-fivepiece-gpg-key) https://github.com/bitcoin/bitcoin/pull/12353
+12:46:11 <arubi> err sorry, wrong branch
+12:49:56 <bitcoin-git> [bitcoin] fivepiece opened pull request #12354: add gpg key for fivepiece (master...add-fivepiece-gpg-key) https://github.com/bitcoin/bitcoin/pull/12354
+12:50:17 <arubi> there we go
+15:55:42 <bitcoin-git> [bitcoin] Empact opened pull request #12356: Fix 'mempool min fee not met' debug output (master...minfee-message) https://github.com/bitcoin/bitcoin/pull/12356
+15:59:09 <bitcoin-git> [bitcoin] Empact opened pull request #12357: Rationalize the CValidationState interface by splitting ::DoS across ::Invalid and ::Corrupt (master...validation-state-corrupt) https://github.com/bitcoin/bitcoin/pull/12357
+16:55:30 <bitcoin-git> [bitcoin] filips123 opened pull request #12359: Update license year range to 2018 (master...master) https://github.com/bitcoin/bitcoin/pull/12359
+16:59:39 <bitcoin-git> [bitcoin] MarcoFalke closed pull request #12348: Update year to 2018 (master...master) https://github.com/bitcoin/bitcoin/pull/12348
+17:23:30 <bitcoin-git> [bitcoin] jnewbery opened pull request #12360: Bury bip9 deployments (master...bury_bip9_deployments) https://github.com/bitcoin/bitcoin/pull/12360
+19:48:02 <sipa> wumpus, mesh_: i went over the release notes and added some things about validateaddress
+19:48:09 <sipa> and made some more edits
+19:48:49 <sipa> https://github.com/bitcoin-core/bitcoin-devwiki/wiki/0.16.0-Release-notes/_compare/8b4da4b6acc70361c00eaea5cc3929127f3733f0...024b9407344717a0c55ec48698c38328dad617c8
+20:20:06 <BlueMatt> cfields: #12349 isnt a regression, right?
+20:20:08 <gribble> https://github.com/bitcoin/bitcoin/issues/12349 | shutdown: fix crash on shutdown with reindex-chainstate by theuni · Pull Request #12349 · bitcoin/bitcoin · GitHub
+20:20:15 <BlueMatt> afaict you should absolutely be able to hit that same case in 0.15.1
+20:20:30 <BlueMatt> just as long as your disk is somewhat slow to get the first block loaded before you can quit
+20:23:17 <BlueMatt> oh, err...wow that's one hell of a race, you have to manage to kill right after pcoinsTip is created after the db is loaded and emptied and before the ActivateBestChain call in LoadChainTip (so that it returns from the ShutdownRequested() check)
+20:27:32 <jtimon> so jnewbery, regarding #12360, do we want to remove bip9? don't we want to reuse that code for bip8 ?
+20:27:33 <gribble> https://github.com/bitcoin/bitcoin/issues/12360 | Bury bip9 deployments by jnewbery · Pull Request #12360 · bitcoin/bitcoin · GitHub
+20:30:06 <jtimon> nevermind you're just removing tests related to csv it seems, perhaps conserve some parts of feature_bip9_softforks with the dummy deployment?
+20:46:18 <cfields> BlueMatt: unsure. I hit it last night and didn't have time to look at it deeply, I just didn't want to forget about it. Looking now
+20:46:52 <cfields> BlueMatt: I assumed it was a regression caused by the FlushStateToDisk changes in init, but sure, maybe it's unrelated
+21:03:57 <jnewbery> jtimon: feature_bip9_softforks only tests CSV. it was never extended to test other bip9 deployments. It's also written using the comparison test framework, so i think it should just be removed
+21:06:25 <jtimon> jnewbery: makes sense, thanks, we have the unittests for the dummy deployment anyway
+21:18:03 <arubi> if anybody's got some spare time for more review on #12315 or #12321, I'd appreciate your input
+21:18:06 <gribble> https://github.com/bitcoin/bitcoin/issues/12315 | Bech32 addresses in dumpwallet by fivepiece · Pull Request #12315 · bitcoin/bitcoin · GitHub
+21:18:07 <gribble> https://github.com/bitcoin/bitcoin/issues/12321 | p2wsh address in decodescript by fivepiece · Pull Request #12321 · bitcoin/bitcoin · GitHub
+21:19:42 <bitcoin-git> [bitcoin] MarcoFalke pushed 2 new commits to master: https://github.com/bitcoin/bitcoin/compare/d32528e733f2...2a30e67d20f7
+21:19:42 <bitcoin-git> bitcoin/master c409b1a João Barbosa: [rpc] Reduce scope of cs_main and cs_wallet locks in listtransactions
+21:19:43 <bitcoin-git> bitcoin/master 2a30e67 MarcoFalke: Merge #12330: Reduce scope of cs_main and cs_wallet locks in listtransactions...
+21:20:40 <bitcoin-git> [bitcoin] MarcoFalke closed pull request #12330: Reduce scope of cs_main and cs_wallet locks in listtransactions (master...2018-02-listtransactions) https://github.com/bitcoin/bitcoin/pull/12330
+21:30:53 <BlueMatt> cfields: I dont recall any such changes in 0.16, though we did do a few late in 0.15
+21:33:17 <cfields> BlueMatt: looks like you're right, I was thinking commit 3192975 was new for 0.16
+22:24:26 <bitcoin-git> [bitcoin] fanquake closed pull request #11398: Hardcode CSV and SEGWIT deployment (master...csvburied) https://github.com/bitcoin/bitcoin/pull/11398
+22:27:43 <bitcoin-git> [bitcoin] promag opened pull request #12361: Replace unreachable error handling with assertions in feebumber (master...2018-02-feebumper) https://github.com/bitcoin/bitcoin/pull/12361
+23:13:43 <promag> ryanofsky: are you aiming at me?

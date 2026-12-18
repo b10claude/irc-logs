@@ -1,0 +1,96 @@
+16:03 <AlekosFilini> i'd like to help with the taproot work in rust-miniscript: i'm playing a bit with the code from this pr https://github.com/rust-bitcoin/rust-miniscript/pull/278, specifically i'm working on integrating schnorr keys in `DescriptorPublicKey`
+16:03 <AlekosFilini> i'm trying to come up with a way to ensure ecdsa keys aren't used in taproot descriptors and the only thing i can think of is adding either `ScriptContext` itself or something similar to the `MiniscriptKey` trait
+16:05 <AlekosFilini> is there a better/less "invasive" way to do it in your opinion?
+16:07 <sipa> what are "ecdsa" keys? they're all just EC keys
+16:08 <sipa> the only difference is that in tr descriptors you're additionally allowed to use 64-character-hex x-only pubkeys
+16:08 <AlekosFilini> in rust-bitcoin there are different types for ecdsa and schnorr keys
+16:09 <sipa> oh, ok
+16:09 <AlekosFilini> for instance i don't think a ecdsa::PublicKey can parse an x-only pk, and vice-versa
+16:09 <sipa> vice-versa should work
+16:09 <sanket1729_> that would be changed to xonly keys and ec keys in the next release
+16:10 <sipa> you can use 66-char hex pubkeys in tr() descriptors e.g. (but when serialized to script, only their 32-byte x-only part is emitted)
+16:11 <sanket1729_> AlekosFilini: can you look at test_tapscript_rtt? I think it is already implemented
+16:11 <sipa> also xpubs etc
+16:12 <AlekosFilini> sanket1729_: thanks, i'll take a look
+16:13 <AlekosFilini> so the idea is to just keep using `bitcoin::PublicKey` everywhere and then depending on the context serialize it differently in the actual scripts?
+16:13 <sipa> (i'm talking about the textual descriptor language, not about whatever internal representation rust-bitcoin is using)
+16:15 <AlekosFilini> yes sorry, the question was directed to sanket1729_ specifically
+16:17 <sanket1729_> Yes. For DescriptorPublicKey, we would need to parse both bitcoin::PublicKey and XonlyKeys
+16:17 <sanket1729_> The serialization is already implemented
+16:18 <AlekosFilini> sanket1729_: awesome, that makes sense
+16:18 <sanket1729_> All keys in tr() descriptor would be encoded as xonly keys regardless how they were parsed from textual representations
+16:21 <AlekosFilini> and if there's an odd pubkey is it rejected or negated (not sure if that's the right term) internally to get the even one?
+16:21 <sanket1729_> The first byte is ignored
+16:22 <sanket1729_> In particular, I think what is missing in 1) update for DescriptorPublicKey::from_str to parse xonly keys and 2) BIP32 derivation of xonly keys. 
+19:13 <sanket1729_> andytoshi: while in rust review spree. This cannot be merged until a new rust-bitcoin release, but we can still work on addressing the review. https://github.com/rust-bitcoin/rust-miniscript/pull/275
+19:43 <andytoshi> yep sure
+19:56 <andytoshi> lol sanket1729_ it already needs updating as rust-bitcoin master has changed 
+19:56 <andytoshi> (but i will read the code regardless)
+20:04 <andytoshi> did we agree to use OP_NUMEQUAL for multi_a? i like it, it's a new opcode and makes parsing very easy
+20:04 <andytoshi> but NUMEQUAL does not appear in my IRC logs so i wanted to draw attention to it here
+20:05 <sipa> any reason not to?
+20:07 <andytoshi> nope, i think it's good
+20:11 <sanket1729_> I got that from https://github.com/bitcoin/bips/blob/master/bip-0342.mediawiki#cite_ref-5-0
+20:12 <andytoshi> oh, nice
+20:14 <sanket1729_> I remember discussing it somewhere, but I don't know where :( 
+20:15 <andytoshi> maybe waaay back when we were designing checksigadd?
+21:25 <jeremyrubin> Does checksigadd support weighted keys?
+21:28 <sipa> no
+22:18 <_aj_> "CHECKSIG <w> MUL ADD" for that?
+22:18 <sipa> right
+22:19 <sipa> if all the weights form a multiplication chain you can use CSA
+22:20 <sipa> e.g. k1 CHECKSIG k2 CHECKSIGADD w1 MUL k3 CHECKSIGADD k4 CHECKSIGADD w2 MUL k5 CHECKSIGADD k6 CHECKSIGADD v NUMEQUAL
+22:20 <sipa> tests k1 and k2 with weight w1*w2
+22:20 <sipa> and k3 and k4 with weight w2
+22:20 <sipa> and k5 and k6 with weight 1
+22:24 <jeremyrubin> that'd be cool to support in ms
+22:24 <jeremyrubin> altho i guess you can do that by adding the same key >1 times in musig / having >1 key per person
+22:25 <_aj_> 0 {k1 CHECKSIG k2 CHECKSIGADD .. w MUL ADD} v NUMEQUAL -- isn't much more complex if you want independent groups of weights
+22:26 <jeremyrubin> ah right this is why i was going to ask about numequal
+22:26 <jeremyrubin> we should make it gtequal
+22:27 <jeremyrubin> if weights are involved
+22:27 <_aj_> sure
+22:27 <sipa> well for multi_a it doesn't matter, unless it's extended to support weights
+22:28 <jeremyrubin> altho
+22:28 <jeremyrubin> numequal also works
+22:28 <jeremyrubin> if you have a combinatorial thing
+22:28 <jeremyrubin> to compute all possible weightings
+22:28 <jeremyrubin> possible minimally exceeding threshold weightings
+22:29 <sipa> for something with weights, i think gtequal is probably more natural as a policy
+22:29 <jeremyrubin> but this is also problematic
+22:29 <jeremyrubin> yeah
+22:29 <jeremyrubin> the issue being extra witness data
+22:29 <jeremyrubin> numequal guarantees "minimal"
+22:30 <sipa> that's a good point
+22:30 <sipa> you get trivial malleability with gtequal
+22:30 <jeremyrubin> so you kinda want to expand the weighted multi to all minimal satisfactions
+22:30 <jeremyrubin> or something
+22:31 <jeremyrubin> ¯\_(ツ)_/¯ 
+22:31 <jeremyrubin> i guess strictly speaking there's no point in having multi weighted in script since they can always be a multi_a in miniscript?
+22:32 <sipa> ?
+22:32 <jeremyrubin> uh
+22:32 <jeremyrubin> handle it at policy layer
+22:32 <jeremyrubin> is what i mean
+22:33 <sipa> i think they're distinct policies
+22:33 <sipa> and distinct miniscripts
+22:34 <jeremyrubin> e.g., policy multi(A w 2, B w 1, C w 1, D w 1, thresh= 3) could just be expanded to OR(AB, BCD, AC, AD)? 
+22:34 <jeremyrubin> how complex can a weighted multi be computationally?
+22:34 <sipa> not every weighted threshold can be translated to an efficient and/or tree
+22:35 <jeremyrubin> gotcha
+22:35 <jeremyrubin> i thought it might be able to be
+22:35 <sipa> especially not without duplicating subexpressiosn
+22:35 <sipa> which would introduce malleabiltiy again
+22:35 <jeremyrubin> presumably in TR that's more OK since you'd be making unique branches
+22:35 <jeremyrubin> (i was only thinking of weighted multi for TR)
+22:35 <sipa> that's still an open question - it's not always optimal to map policy choices to separate scripts
+22:36 <sipa> but i guess if you restrict the compilation to always expanding fully, then yes, that's pretty easy
+22:39 <jeremyrubin> it does seem like there's not a tidy way to non malleably represent these weighted circuits that don't expand 
+22:40 <jeremyrubin> i don't know if that sentence made sense
+22:50 <_aj_> would it be better to spend time making the mempool able to just validate and accept (and potentially propogate) a better witness for an existing txid so that witness malleability is just less of an issue?
+22:53 <_aj_> (pr 19645 tries that)
+22:56 <jeremyrubin> _aj_ i think not personally, since witness malleability can cut multiple ways if not careful. E.g., suppose i have a script (stupid!!!) that's like OP_DROP <PK> CHECKSIG and you supply 0 byte sentinel to be dropped, then a malicious relayer could change it to 520 bytes and that would be bad. Further, a malcious relayer might also get a bunch of
+22:56 <jeremyrubin> 'free relay' by sending a bad txn first and then upgrading it repeatedly (e.g., start at 520 then 519 518...)
+22:56 <jeremyrubin> this is a contrived example of course
+23:02 <_aj_> jeremyrubin: "potentially propogate" ==> if it improves by the DEFAULT_INCREMENTAL_RELAY_FEE rate, so i don't think that's a big deal
+23:02 <_aj_> jeremyrubin: maybe you don't even update your mempool entry if it doesn't do that, so that you don't lose compact block relay benefits
+23:03 <_aj_> (i kind of think it'd be nifty if you could replace a script path witness with a key path witness if the missing signers showed up before your tx confirmed...)

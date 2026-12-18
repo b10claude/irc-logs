@@ -1,0 +1,349 @@
+01:17:35 <saivann> In the absence of critical feedback, public stats for bitcoin.org will be published tomorrow, October 13th. https://github.com/bitcoin/bitcoin.org/issues/605
+04:23:52 <netbit1> hello...room/group/devs
+04:24:05 <netbit1> and audience
+04:25:19 <arowser> Anybody can help to confirm if this is a getrawtransaction command issue https://github.com/arowser/bitcoin/compare/fix_getrawtransaction?diff=split&expand=1
+04:30:26 <phantomcircuit> arowser, what are you trying to fix?
+04:31:47 <arowser> when tx not in block, the confirmations should show 0, but its not show confirmations
+04:33:01 <phantomcircuit> arowser, i believe you're misinterpreting that code
+04:33:41 <phantomcircuit> if hashblock is not null
+04:33:57 <phantomcircuit> and that block is orphaned
+04:34:03 <phantomcircuit> then confirmations returns 0
+04:34:08 <phantomcircuit> otherwise it's simply not set
+04:34:14 <phantomcircuit> there's 3 states
+04:34:21 <phantomcircuit> im not sure it makes sense that there's 3 states
+04:34:23 <phantomcircuit> but still
+04:40:52 <arowser> yes, you are right, so the tx in orphaned block be indexd too when txindex=1?
+04:43:40 <phantomcircuit> i think so
+04:44:16 <arowser> ok, got it.
+04:44:23 <arowser> thanks
+05:49:15 <phantomcircuit> sipa, has anybody tried replacing leveldb for the utxo with a simple sequential file
+06:27:35 <BlueMatt> phantomcircuit: yes. its called the blockchain?
+06:27:59 <phantomcircuit> har
+06:28:04 <phantomcircuit> i meant a snapshot
+06:28:11 <phantomcircuit> like
+06:28:18 <phantomcircuit> at block x the utxo was y
+06:28:34 <BlueMatt> yes. its called utxo commitments
+06:30:22 <phantomcircuit> BlueMatt, actually implemented by anybody yet?
+06:30:40 <BlueMatt> I thought there was one or two, but I'd have to search to find it
+06:30:55 <BlueMatt> there were some designed to be effeciently updateable
+06:36:15 <sipa> phantomcircuit: i'm sure that a specifically designed database for the utxo set can be much simpler and more performant than leveldb now
+06:36:39 <sipa> but just a single flat file would be terribly inefficient if it doesn't fit in memory entirely
+06:36:49 <sipa> which currently requires like 3 GB
+06:40:06 <phantomcircuit> sipa, really?
+06:40:11 <phantomcircuit> didn't think it was that much
+07:16:03 <sipa> phantomcircuit: there's huge overhead from dynamic allocation
+07:16:18 <sipa> phantomcircuit: you can't just access ctransactiins in serialized form
+07:16:31 <sipa> you get like a 8x blowup by just deserialixing
+07:22:13 <phantomcircuit> sipa, right
+07:45:23 <wumpus> a more compact in-memory representation is likely possible
+07:46:14 <gmaxwell> sure, if its not mutable you preallocate the size of the whole thing, and just have lengths followed by the data. :)
+07:49:47 <sipa> wumpus: the extreme would be just not deserialize, but prefix an index structure with offsets
+07:50:15 <sipa> the hard part is CScript, as that woyld mean it cannot dervice from std::vector anymore
+07:52:11 <gmaxwell> could always keep that part 'seralized' and deseralize it on use... as there are relatively few places where a CScript is not opaque. (well not as few as there should be)
+07:56:55 <wumpus> gmaxwell: it's mutable (at least up to a degree) - outputs are marked spent and removed
+08:03:38 <phantomcircuit> strictly speaking the utxo just needs to be a set of unspent txid, n values
+08:03:54 <phantomcircuit> reorgs would be expensive, but that seems like a fair trade
+08:05:28 <sipa> you need the scriptpubkey in the utxo set
+08:05:33 <sipa> and amounts
+08:05:47 <wumpus> gmaxwell: there are some optimizations that are possible due to the current 'expanded' structure, like removing spent outputs of a transaction from memory, then again maybe it's worth giving those up if the whole structure can be represented w/ X times less memory
+08:06:19 <phantomcircuit> sipa, you need to be able to look those up, they dont necessarily have to be in the utxo set itself
+08:07:14 <wumpus> phantomcircuit: it's probably a lot faster if they are, though
+08:07:29 <sipa> phantomcircuit: they need to be quickly acceasible, however you do that
+08:08:04 <wumpus> there was talk here at some point about not storing those and having the client provide them, but that'd require huge changes to the protocol
+08:08:46 <sipa> and to the mode of operation
+08:09:06 <sipa> you're talking about insertion-ordered txo commitments
+08:09:34 <sipa> but those also require wallet clients to keep track of where 'their' coins are in the merkle tree
+08:09:42 <sipa> so they can construct spending proofs
+08:09:57 <wumpus> doesn't bitcoin core do that at the moment? :-)
+08:10:10 <sipa> there is not even a tzo tree...
+08:10:13 <sipa> *txo tree
+08:10:31 <sipa> wumpus: it's also incompatible with offline wallets
+08:10:36 <wumpus> right, it keeps track of where the transactions are in the *block* merkle tree
+08:10:47 <sipa> you need to know where your coins are *now* in the tree
+08:10:59 <sipa> to be able to spend them
+08:11:12 <wumpus> ... that's a big drawback indeed
+08:11:28 <sipa> it does mean you can have o(1) full nodes though
+08:12:08 <sipa> but transactiins and blocks on wire (not on disk) would become a lot bigger because they need to carry spending proofs
+08:12:14 <sipa> with higher bandwidth as a result
+08:13:02 <sipa> a spending proof for bitcoin now would be over a kilobyte per txin
+08:13:13 <wumpus> and bandwidth is going to be a problem with scaling
+08:13:21 <sipa> with such a txo commitment scheme
+08:13:48 <wumpus> given everything else is equal, it would be preferable to use more storage than use more bandwidth
+08:13:51 <sipa> sorry, a bit less than a kb
+08:14:00 <sipa> it's a compromise
+08:14:13 <sipa> and maybe both are interesting, as usage can adapt to where the costs lie
+08:15:02 <wumpus> I'm still surprised sometimes that we're able to send data over all the world that cheaply
+08:15:50 <sipa> a compromise is something that petertodd came up with: keep the most recently updated part of the txo tree guaranteed available by full nodes (like a utxo set), so spending anything from that would not require proofs
+08:16:05 <sipa> you'd only need them for spends of older coins
+08:17:01 <wumpus> sound like a decent compromise, on the other hand that'd mean that offline wallets would not be possible for older coins
+08:18:13 <sipa> the proof creation can be outsourced
+08:18:30 <sipa> you can have indezing services that add proofs to your transactions, perhaps for a cost
+08:20:04 <wumpus> right - the wallet (signing) itself could still be offline, you'd at most reveal what coins you own to the indexing service (which could be a local node)
+08:20:20 <phantomcircuit> sipa, hmm
+08:20:20 <wumpus> so it's not that bad
+08:20:42 <phantomcircuit> you're right it would cause significant performance issues for that to be a separate lookup
+08:21:35 <phantomcircuit> i assume the current leveldb layout is basically (txid, n) -> (scriptpubkey, amount)
+08:21:53 <wumpus> phantomcircuit: more like txid -> [(scriptpubkey, amount)]
+08:22:24 <phantomcircuit> no index?
+08:22:40 <wumpus> this saves space in repeated txids, but ofc has some other drawbacks like having to update entire "Coins"
+08:27:35 <sipa> yeah, i want to experiment with per-txout utxo indexing at some point rather than per-txid
+08:27:51 <sipa> duplicating version and height seems unnecessary
+08:28:00 <sipa> but it does mean a more flat structure
+08:30:26 <wumpus> I wouldn't be too concerned about the version and height, but wouldn't you have to store those 32 bytes of the txid for every output?
+08:30:38 <sipa> in memory, yes
+08:30:52 <sipa> not on disk, as leveldb deduplicates repeated key prefixes
+08:30:58 <wumpus> if you have a transaction with say 300 outputs, that's kind of a waste
+08:31:13 <wumpus> ok right, maybe the same is possible in memory
+08:31:29 <sipa> well, yes... by doing what we do now :D
+08:31:37 <wumpus> lol, yes
+08:31:45 <sipa> i don't know which one is better
+08:31:58 <sipa> but a vector has also.around 32 bytes of overhead in memory
+08:32:10 <wumpus> it has
+08:32:18 <sipa> and we currently need a vector per txid, to store the unspent txouts
+08:33:24 <wumpus> but those are peanuts, when you compute the overhead, by far most of the overhead is in the outputs themselves
+08:33:34 <sipa> oh sure
+08:34:01 <wumpus> the std::vector for the script, for example
+08:34:18 <sipa> yes, that's how this conversation started
+08:34:47 <sipa> now CTra saction is immutable, we could use indexed undeserialized single-malloced blocks for transactions
+08:34:54 <wumpus> at least the vector for the unspent txouts is one per transaction, so if you divide that by the average number of outputs per transaction (which is quite large), not much remains
+08:35:07 <sipa> if only CScript supported more than a simole stdvector as backend
+08:35:20 <wumpus> leveldb::slice :)
+08:35:35 <sipa> yeah, something like that
+08:35:46 <sipa> it's a bit silly though
+08:35:54 <sipa> a CScriot just *is* a byte vector
+08:36:29 <sipa> it could be rewritten to turn CScriot into jusy utility functions that operate on byte arrays
+08:36:34 <wumpus> maybe we shouldn't subclass at all, and just have function that take a memory slice that can be a vector or arbitrary (start,size) slice...
+08:36:36 <wumpus> right
+08:36:45 <sipa> rather than being methods of something that derives from one data structure
+08:36:53 <sipa> right
+08:38:20 <wumpus> indeed, we already concluded for other reasons that it makes sense to move in that direction for the core structures, to have data structures and separate utility functions
+08:38:36 <sipa> indeed
+08:47:30 <dabura667> With the headers first sync. I was able to sync from 0 to fully synched in 3 hours 34 minutes... amazing stuff...
+08:50:55 <phantomcircuit> receive version message: /BQS:0.0.1/: version 70001, blocks=0, us=127.0.0.1:8333, peer=2, peeraddr=
+08:50:59 <phantomcircuit> same peer
+08:50:59 <phantomcircuit> ERROR: CScriptCheck() : 058520b2b46ea7ec48a8efb764f8f526ce337ded801bbcbc584e0e1a3f09c88e:0 VerifySignature failed
+08:51:06 <phantomcircuit> any idea what's the deal there
+09:41:04 <wumpus> for better or worse, the headers-first "release" is treated as a sort of 0.10.0rc0
+09:41:24 <wumpus> phantomcircuit: peer sent a transaction with an invalid signature?
+09:43:23 <wumpus> it's pretty easy to get those errors when playing around w/ manual transaction signing, although you'd expect that to be rare on the main network
+09:46:40 <wumpus> you'd be a fool to test your experimental wallet with real coins
+09:47:16 <Phoebus> agreed
+09:49:19 <kinlo> at some point you do need to use real money in your code
+09:49:25 <kinlo> that's usually the scary part
+09:49:31 <kinlo> did I screw up or not :p
+09:50:56 <phantomcircuit> wumpus, yeah it's weird and has a pretty unique client signature
+10:08:14 <dabura667> wumpus: tell that to my clients... lol
+10:09:00 <dabura667> I have told them numerous times... and they keep putting it off...
+10:09:50 <dabura667> meanwhile, their debug staff makes little transactions with 0.00006 BTC outputs.
+10:10:01 <dabura667> *sigh*
+10:10:49 <dabura667> they were talking about testing on Monacoin... to which I *facepalmed* very very hard.
+10:11:06 <dabura667> how can you not afford testnet and yet afford an altcoin...
+10:11:29 <dabura667> </endrant>
+10:12:11 <dabura667> wumpus: I am really pumped for 0.10 tho... I will start recommending running full nodes to the semi-advanced bitcoin user friends of mine.
+10:24:18 <wumpus> dabura667: I wonder too. Maybe because testnet coins have no value they feel nothing is 'at stake' so it's not real testing?
+10:25:19 <dabura667> wumpus: That was one thing they said "where do you buy testnet coins? we don't have any and can't test." to which I said "I have like 200 tBTC, you can have them if you want. They're worthless.
+10:25:39 <dabura667> they just don't want to have to touch their backend
+10:25:48 <dabura667> their lead dev is lazy imo
+10:26:08 <wumpus> but that can't explain it: they have to touch it to use an altcoin as well
+10:26:46 <dabura667> wumpus: I know... my thought is maybe they are planning on copy+pasting from a previous Monacoin endeavour.
+10:26:53 <wumpus> right
+10:27:03 <dabura667> which comes back to = lazy
+10:27:54 <dabura667> *gah* luckily I'm not a member of their company. Just an "advisor" which I they have signed off that I am not responsible for anything they do, in return they don't have to listen to me.
+10:28:08 <dabura667> which makes me wonder what I'm doing with my time.
+10:28:28 <dabura667> oh well.
+12:41:09 <endlessdark> Hi, I would like to review the state of some of bitcoin related projects or startups. Is there any updated directory? Or should I crawl google and bitcointalk? Thanks!
+12:46:19 * Adlai keeps getting "Error: Invalid -rpcallowip subnet specification: 10.0.0.*" when running sipa:headfirst8, adding an -rpcallowip flag doesn't help
+12:54:10 * Adlai fixes his bitcoin.conf >_<
+13:12:51 * Adlai begins headfirst sync from 307206
+13:34:48 <dabura667> Adlai: you will be surprised how fast it is. I synced mine in 3 1/2 hours from 0 (fresh install)
+13:39:18 <Adlai> load average >3 (on a core2duo), now @ 308507 ∴ >500 blocks/min, eta 34 minutes!?
+14:32:45 <dabura667> Does anyone have a guesstimate of how large a fully pruned blockchain would be? I know headers only is like 26MB and the full chain is 23GB
+14:33:02 <dabura667> ie only txes with utxo are kept. the rest are pruned.
+14:34:43 <helo> dabura667: maybe gettxoutsetinfo
+14:35:19 <helo> so ~470MB
+14:44:01 <dabura667> thanks
+14:55:00 <earlz> Is there any estimate of when 0.10 will be released?
+15:23:42 <Adlai> dabura667: you built up my expectations, but it's only at 315250 now
+15:30:28 <dabura667> how many connections / what's your DL speeds like?
+15:31:14 <dabura667> I had about 22 connections DLing at a stable 5Megabytes/s spurts, slowing down when verifying.
+15:31:38 <dabura667> plus I have a 4.3 GHz 4-core CPU
+15:31:49 <dabura667> which might help.
+15:32:04 * dabura667 laughs uncomfortably
+15:56:16 <sipa> Adlai: master and headersfirst etc use subnet specification so you need rpcallowip=10.0.0.0/24
+15:58:07 <Adlai> 8 connections, rpcallowip=127.0.0.1
+15:58:53 <sipa> headersfirst only downloads from outgoing connections btw
+15:59:29 <Adlai> makes sense
+16:00:32 <Emcy> headersfirst is not spv mode right
+16:00:40 <Emcy> so you still cant use bitcoin until its finished
+16:00:53 <Emcy> but its a subset of spv functionality
+16:02:13 <sipa> no
+16:02:26 <sipa> it just changes how the client synchronizes
+16:02:33 <sipa> externally nothing changes
+16:03:12 <Emcy> right
+16:03:41 <Emcy> what is the main mechanism in which it makes the initial sync faster? Im derping about it a bit.
+16:03:55 <Emcy> its still like 3 hours or so according to reports right
+16:04:05 <sipa> downloading from all (outgoing) peers at once
+16:04:19 <sipa> because it knows what to download in advance
+16:04:52 <Emcy> so the headers d/l is linear and obv much faster
+16:05:01 <sipa> indeed
+16:05:01 <Emcy> then the block filling is parallelised
+16:05:15 <sipa> it's explained in my mail :)
+16:05:46 <Emcy> i read it just wanted to confirm
+16:06:01 <Emcy> good work sipa
+16:06:39 <sipa> it also does not get confused by other peers announcing blocks anymore
+16:07:39 <sipa> which before would trigger syncing from them, which, if you already were, would just confuse things and likely result in not downloading anything anymore for a while
+16:07:47 <Emcy> i guess this should also properly leverage the switch to leveldb
+16:08:45 <Emcy> i didint know about that behavior........no wonder so many people turn up complaining about stalled sync
+16:08:49 <sipa> ...?
+16:09:01 <sipa> we switched to leveldb in 0.8.0
+16:09:10 <Emcy> i know
+16:09:28 <Emcy> and now it can get fed blocks faster
+16:09:43 <sipa> no
+16:10:10 <sipa> it's very orthogonal to that
+16:10:34 <Emcy> hm ok
+16:11:09 <Emcy> so now with headersfirst where is the sync bottleneck? openssl dsa?
+16:14:08 <lechuga_> headers dont have any signatures
+16:15:35 <Emcy> the blocks contents do
+16:15:58 <kjj> sipa, you finally killed my ramdisk nodes.  Now they have no advantage over disks
+16:19:09 <fanquake> What’s the fastest headersfirst sync time anyones seen so far? Anything well under 3 hours?
+16:19:55 <sipa> from local nodes on a fast machine you may get under 3 hours
+16:20:25 <sipa> Emcy: yes, after the last checkpoint signature verification is certainly the bottleneck
+16:21:53 <Emcy> what is the norla sync time currently (before headersfirst). The chain is like 25gb now right
+16:22:29 <sipa> depends; if you are lucky with your download peer maybe a day
+16:22:37 <sipa> otherwise maybe a week
+16:22:51 <sipa> most of the time is just spent doing nothing
+16:23:20 <Emcy> indeed
+16:23:34 <Emcy> perhaps bootstrap.dat will be deprecated after this
+16:24:32 <kjj> ramdisk to ramdisk, I could do almost as good as headers first.
+16:26:34 <kjj> my fastest method was importing a blockchain.dat from a running pre-leveldb node and just reindexing.  I suspect that is still a hair or two faster, but not worth the upkeep any more
+16:42:27 <blast_> Wow never seen It take a week
+16:54:08 <sipa> blast_: neither have i, but i always reindexed or used a fast peer or bootstrap.dat
+16:54:21 <sipa> but i have seen people complain
+16:55:38 <BlueMatt> sipa: I'll have a blazing-fast headersfirst benchmark later today (assuming its not supermicro's fault)
+17:07:07 <psdn> Is this the place to ask about bitcoind, and the best way to get accepting bitcoin payments on website?
+17:17:46 <helo> psdn: probably #bitcoin for starters
+17:18:33 <psdn> Thank you helo.
+17:20:38 <jgarzik> I've seen reports of the current release client taking days to sync
+17:21:04 <jgarzik> I'm too impatient to test that ;p  I restart if it starts spewing orphans, a common sync behavior today
+17:22:16 <gmaxwell> the people reporting a week that I've talked to had been doing things like turning it off over night... or seeing it 'get stuck' (really just waiting for the next block) and deleting the blockchain and starting over. But >1 day is not unlikely, it's worse on slower links.
+17:23:23 * Adlai got stuck due to unrelated sillyness, now past 319000. we're syncing, we're syncing!
+17:59:17 <blast_> Its a Syncing ship, adlai!
+18:00:00 * Adlai doesn't know whether he can link that ad in here without getting kickbanned
+18:00:40 <blast_> most ad's are bad ads
+18:01:58 <Adlai> but vat are you sinking... abaut?
+18:11:30 <cfields> sipa: i'm not very helpful for headers-first code-review. are there any tests i can help out with?
+18:28:38 <dgenr8> jgarzik: few are that patient. so i expect headersfirst to reverse the downtrend in node count
+18:30:40 <jgarzik> Adlai, guffaw :)
+18:30:51 * Adlai stopped running his node for months because it took too long to sync after some downtime
+18:43:36 <earlz> I asked early. but is there any estimation of when bitcoin 0.10 will be released?
+18:46:31 <helo> none precise and accurate
+18:47:47 <earlz> Well, like 6 months? a year?
+18:48:14 <helo> yes, not unlike those
+19:06:04 <sipa> earlz: when it's ready :)
+19:06:11 <sipa> earlz: likely within a few months
+19:06:40 <earlz> work faster :)
+19:06:49 <Adlai> is it customary to see lots of "Error: inputs already spent" and "Non-canonical public key" log messages?
+19:06:50 <earlz> Is there a list of things on the roadmap?
+19:07:02 <sipa> earlz: headersfirst and bip62
+19:07:10 <sipa> are blockers for 0.10
+19:07:31 <sipa> Adlai: yeah
+19:07:32 <earlz> Nothing big beyond that?
+19:08:09 <sipa> well 0.10 already has a large number of changes compared to 0.9.2
+19:08:15 <sipa> i lost track
+19:08:35 <earlz> yea I've noticed teh code is crazy different. Lot more stuff in chainparams.cpp and all
+19:08:46 <earlz> That's just refactorings though
+19:08:47 <Luke-Jr> sipa: don't forget proposals? :p
+19:11:02 <sipa> Luke-Jr: we'll see where we get with that after headersfirst is in
+19:11:38 <earlz> What's the status on headersfirst?
+19:12:02 <Adlai> earlz: just got my 9th connection after headfirst finished syncing
+19:12:17 <sipa> earlz: it works, maybe
+19:12:27 <sipa> the code is safe, maybe
+19:18:30 <earlz> does it work, just need bugs and security review?
+19:18:54 <sipa> earlz: see my mail
+19:20:25 <earlz> your mail?
+19:20:45 <sipa> to the mailinglist
+19:21:10 <sipa> http://sourceforge.net/p/bitcoin/mailman/message/32921390/
+19:42:23 <BlueMatt> cfields: ping
+19:42:30 <cfields> pong
+19:42:47 <BlueMatt> it looks like you took out the mingwthrd dep?
+19:43:21 <cfields> it ends up being pulled in differently by the compiler driver anyway
+19:43:41 <BlueMatt> you sure it always does? we had lots of problems with that in the past
+19:44:03 <BlueMatt> recall https://bitcoin.org/en/alert/2012-03-16-critical-vulnerability
+19:44:20 <cfields> it should as long as -mthreads is used, and that's added by an autoconf check
+19:44:38 <cfields> ok, i'll read-up. thanks for letting me know!
+19:46:22 <cfields> BlueMatt: i suppose it has to do with properly catching exceptions in bitcoin-qt ?
+19:46:37 <BlueMatt> yes, without it exceptions lead to strange crash bugs
+19:47:05 <BlueMatt> (the one previously was a crash bug that could be triggered because our network handling has a lot of exception usage)
+19:48:17 <cfields> BlueMatt: i was going by this note in gcc man page:
+19:48:39 <cfields> http://pastebin.com/raw.php?i=vdX3BHnj
+19:49:29 <cfields> verifying now.
+19:49:36 <BlueMatt> cfields: ok, it may have been that that was broken on the old gcc we used at the time
+19:49:42 <BlueMatt> but yes, please double-check
+19:50:11 <BlueMatt> is there an easy way to do a double-check that it is linking mingwthrd at compile/run-time?
+19:50:18 <BlueMatt> s/compile/link/
+19:50:38 <cfields> yea, it definitely makes sense to try to sanity-check for that
+19:50:41 <cfields> i'll see if i can add one
+19:50:54 <cfields> we do similar for libc/libstdc++ sanity
+19:51:16 <cfields> any chance you can remember a type of exception that wasn't properly handled?
+19:51:23 <BlueMatt> all exceptions
+19:51:31 <BlueMatt> but its not reliable iirc
+19:51:35 <BlueMatt> its a rather strange crash
+19:51:38 <cfields> they were racy, i'm guessing?
+19:51:48 <BlueMatt> if you ran bitcoind and sent it random crap to the network port, it would crash at that time
+19:51:53 <BlueMatt> I dont recall, sorry
+19:52:00 <cfields> np, i'll research. thanks again.
+20:12:24 <cfields> BlueMatt: you're very right. there's some fishy stuff going on there.
+20:12:46 <cfields> looks like that would've broken things
+21:03:21 <sipa> cfields: travis failed (randomly?) on your pr
+21:03:55 <cfields> heh, i'm glad it seems to always fail on me, at least :)
+21:03:57 <cfields> looking
+21:06:04 <cfields> mm, odd.
+21:08:32 <cfields> sipa: not much to go on, maybe it took a half day for Columbus day...
+21:08:44 <cfields> i'll fixup your nits and push a new one
+21:29:37 <Luke-Jr> sipa: well, it's ready to merge now.. I'm okay with rebasing after headers first, but I'd rather not if it jeopardises getting it into 0.10 :/
+21:30:45 <sipa> Luke-Jr: does it work?
+21:30:57 <sipa> as in: does it report errors from block validation?
+21:31:15 <sipa> (sorry, haven't looked at the code now)
+21:32:13 <Luke-Jr> sipa: yes, it's been working since 0.6.x (though admittedly, I skipped testing the latest rebase since I was expecting to have to rebase again - but the last one was a trivial rebase…)
+21:32:49 <Luke-Jr> the only thing that doesn't quite "work" as expected is truly-orphan blocks, which we can't validate
+21:33:01 <Luke-Jr> but it has well-defined behaviour for that case
+21:33:04 <sipa> hmm, then i'll have to look again
+21:33:26 <sipa> i thought you never fixed the problem that ProcessBlock does not report validation errors anymore
+21:34:22 <Luke-Jr> sipa: I don't recall that ever being a problem (but I might not even if I had fixed it)
+21:35:49 <sipa> Luke-Jr: the code as-is cannot work
+21:36:06 <sipa> ProcessBlock does not return rejection reasons
+21:36:13 <sipa> i thought i mentioned that before?
+21:37:03 <sipa> you'd need to plug into InvalidBlockFound
+21:37:43 <Luke-Jr> sipa: I don't see where ProcessBlock fails to return rejection reasons
+21:38:09 <sipa> Luke-Jr: because all it does is add the block to the database, and then reorg until it reaches a stable point
+21:38:29 <sipa> but that reorg code already catches and deals with all invalidity, because it can result in more reorgs
+21:38:42 <Luke-Jr> sipa: it also calls CheckBlock etc
+21:38:51 <sipa> yes, i'm talking about the last step only
+21:38:56 <sipa> script validation
+21:39:00 <sipa> inputs checking
+21:39:11 <Luke-Jr> hm
+21:39:11 <sipa> not-more-outputs-than-inputs
+21:39:21 <sipa> those things are validated asynchronously
+21:39:25 <Luke-Jr> does that mean the counter-DoS logic is broken for such invalid blocks?
+21:39:30 <sipa> no
+21:39:38 <sipa> InvalidBlockFound deals with those
+21:39:42 <Luke-Jr> i c
+21:41:46 <Luke-Jr> sipa: and this stuff would be a waste to try to address now, since HF will force redoing it anyway, correct?
+21:43:38 <Luke-Jr> or is that part of the HF code that's already merged/not changing?
+21:46:43 <sipa> so either we use a more generic callback mechanism, where more than just a nodeid can be used to send reject notices to, and the proposal code could pass in its own callback
+21:47:24 <sipa> or you use ConnectBlock directly rather than ProcessBlock, but that requires duplicating a bunch of logic for now that is in Accept* rather than Connect* or Check*
+21:47:51 <sipa> and that is stuff that is touched by headersfirst, so why i suggested doing it afterwards
+21:49:09 <sipa> Ah, i made that comment on 3727, not on 1816
+21:49:12 <sipa> but it applies equally
+21:49:37 <Luke-Jr> wait, doesn't that mean submitblock is broken right now, even without changes?
+21:50:25 <Luke-Jr> (since it will accept invalid blocks)
+21:50:35 <sipa> seems like it, yes
+21:51:19 <Luke-Jr> seems like a bugfix for that fixes proposals too <.<
+21:51:24 <Luke-Jr> definitely should fix that in any case
+21:52:30 <Luke-Jr> sipa: please set Milestone 0.10 for at least this, so we don't forget: https://github.com/bitcoin/bitcoin/issues/5083
+22:51:14 <Luke-Jr> http://blog.pryds.eu/2014/06/compile-bitcoin-core-on-raspberry-pi.html <-- I thought we couldn't handle Pi anymore?
+22:51:21 <Luke-Jr> did headers first fix that or something?
+22:55:24 <gmaxwell> Luke-Jr: "couldn't handle" ... well if you're happy with it being barely usable then it can run on anything... pretty much.
+22:56:28 <Luke-Jr> gmaxwell: <512 MB RAM?
+22:59:37 <Luke-Jr> hm, thoughts on merging 1816 anyway, since the only issue with it is something that's already a bug regardless of it?
+23:00:14 <Luke-Jr> maybe better to just wait, but if the bug doesn't get fixed until RC, it'll have a hard time as a "new feature beyond freeze"

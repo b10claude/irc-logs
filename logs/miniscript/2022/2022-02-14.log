@@ -1,0 +1,104 @@
+20:31 <andytoshi> hi clewe 
+20:32 <andytoshi> clewe is an intern at blockstream working with me sanket1729 and roconnor on extensions to miniscript to support a simplicity backend
+21:48 <sanket1729> Hello clewe 
+21:58 <sanket1729> andytoshi: Does this comment still apply in light of the following review? https://github.com/rust-bitcoin/rust-miniscript/pull/297/files/6da402ac79a273952783aa02e0ec634d2ee24f3b..2fd4127c9b07493c6894ee6cf63accb13fc884ff#r806241705
+21:59 <andytoshi> sanket1729: you mean, should we still do the complicated macro, even without so many passthrough methods?
+21:59 <andytoshi> yes .. because i think there are a shitload of other passthrough methods already in the library, and i'd like to clean those up eventually
+22:00 <andytoshi> so i guess, if you can come up with a macro that would also work for e.g. passing through Miniscript methods to Descriptors, then we should do that
+22:00 <andytoshi> but if that isn't workable then i guess not
+22:01 <sanket1729> Would that not make calling the macro complicated? Because there are vastly different things we are impl Descriptor for Wsh/Sh etc 
+22:03 <sanket1729> I don't see how to avoid pass-through "ness"
+22:03 <sanket1729> It is an enum with some variants. We have to call the same method on all variants that is inherantly pass-through
+22:04 <sanket1729> Nvm, I was misunderstanding you comment I think. What you want is also to take a list of function name and function sig in macro so that is general 
+22:04 <sanket1729> I think that should be possible
+22:04 <andytoshi> yep
+22:05 <andytoshi> i still might be wrong because sometimes we do subtly different things on individual variants
+22:05 <andytoshi> but e.g. in descriptor/mod.rs
+22:05 <andytoshi>  381     fn sanity_check(&self) -> Result<(), Error> {
+22:05 <andytoshi>  382         match *self {
+22:05 <andytoshi>  383             Descriptor::Bare(ref bare) => bare.sanity_check(),
+22:05 <andytoshi>  384             Descriptor::Pkh(ref pkh) => pkh.sanity_check(),
+22:05 <andytoshi> ...
+22:06 <andytoshi> oh lol that is DescriptorTrait
+22:06 <andytoshi> but i think the story for the other descriptor traits will be the same
+22:06 <sanket1729> If all variants impl the same trait. I think we can do this cleanly
+22:07 <sanket1729> Which they do in our case. It is calling individual expressions
+22:07 <andytoshi> yeah
+22:07 <sanket1729> Calling the macro for impl DescriptorTrait on Desciprtor would be somewhat complicated because now we have to list 8 methods and signatures
+22:07 <andytoshi> i'm jumping through match expressions in the rest of the codebase and unfortunately i don't think any of them are this clear-cut though
+22:08 <andytoshi> sanket1729: i think that's ok, it'd be 8 lines of code
+22:08 <andytoshi> which is much less than the 50+ it'd be to impl these methods explicitly
+22:08 <sanket1729> I don't think we can avoid this impl DescriptorTrait for Pkh, Wpkh etc. 
+22:08 <sanket1729> Just for Descriptor, PreTaprootDescriptor
+22:09 <andytoshi> mm, yeah, i think you're right
+22:09 <andytoshi> ok, maybe the macro is more work that it's worth
+22:10 <andytoshi> i had an idea that we could compress huge parts of the library, which is mostly enum-matching code, but i think i was wrong
+22:11 <sanket1729> Are you suggesting to remove the new macros too? Or have the current have to Descriptor/PreTaprootDescriptor
+22:11 <andytoshi> i am suggestign to remove the new macros, yeah
+22:11 <sanket1729> Also, if you noted I removed the RawDescriptor enum. Descriptor now fails on address API and would contains raw descriptors too 
+22:12 <andytoshi> i didn't notice any change to RawDescriptor (and i didn't know that RawDescriptor was even in the lib already)
+22:12 <andytoshi> lemme re-read this :)
+22:12 <sanket1729> It was there in the initial version of the PR
+22:12 <sanket1729> But regardless
+22:13 <andytoshi> ah yeah i gotcha
+22:13 <sanket1729> <andytoshi> So we have RawDescriptor containing Bare, RawTr, Descriptor
+22:13 <andytoshi> thanks :) i was about to find/quote that
+22:13 <sanket1729> I think it is kinda odd to have Descriptor not parse raw things
+22:14 <andytoshi> yeah, i agree
+22:14 <andytoshi> ok, yeah, let's go with this strategy
+22:14 <andytoshi> the one where Descriptor includes raw stuff
+22:15 <andytoshi> including Bare
+22:16 <sanket1729> andytoshi: Also  see https://github.com/bitcoin/bitcoin/issues/24114#issuecomment-1039150866
+22:17 <andytoshi> sanket1729:  yeah, i saw that -- does it lead to anything actionable for us? we dan't support `addr` (should we? i guess not..)
+22:17 <andytoshi> but maybe we could support `raw` inside sh/wsh
+22:18 <sipa> anything you can do with addr, you can do with raw as well
+22:18 <sipa> but addr is a bit more readable
+22:18 <sipa> not sure what your opposition is to supporting addr
+22:19 <sipa> (i'd understand not wanting to support any kind of partial descriptors, including raw and addr, and all the other variants proposed there, but that doesn't seem to be the issue?)
+22:19 <andytoshi> sipa: almost none of the methods on our Descriptor trait (interface) would be supportible
+22:19 <andytoshi> no, that is my issue
+22:19 <andytoshi> ah
+22:19 <sipa> but you support raw()?
+22:19 <andytoshi> actually let me think
+22:19 <andytoshi> sipa: no, we don't support raw
+22:19 <sipa> ah, ok
+22:20 <sipa> then the entire discussion is moot, i think
+22:20 <sanket1729> Only raw "miniscripts"
+22:20 <andytoshi> but lemme organize my thoughts here
+22:20 <andytoshi> because i think we could maybe treat addr as a sort of partial descriptor
+22:20 <sipa> if you don't want partial descriptors, don't - but that means no rawtr, no rawnode, no rawpkh, ...
+22:20 <sanket1729> Those are really limited to pk, multi upto 3
+22:20 <andytoshi> so, i *do* think we want partial descriptors :)
+22:21 <sanket1729> We want partial descriptors because we want infer descriptor feature from witness/script sig/script pubkey
+22:21 <sipa> if you do want to support partial descriptors, i think it makes sense to go all the way... addr, raw, ... and whatever flavor of combinations we decide to settle on of those discussed in that issue
+22:21 <andytoshi> sipa: sanket and i are talking about something slightly different though -- we support the "bare" descriptor which lets you use raw script in scriptpubkeys .. but this descriptor is unique in not having any address format, which makes our API kinda messy
+22:22 <andytoshi> sipa: yeah, that makes conceptual sense to me
+22:22 <andytoshi> hopefully it doesn't make our API too messy
+22:23 <sipa> what are bare descriptors?
+22:23 <andytoshi> sanket1729: is this also your understanding/intention? that we support partial descriptors, and then also support all the raw descriptors since they're basically just extreme cases of partial descriptors?
+22:23 <andytoshi> sipa: literally miniscript code in a scriptpubkey
+22:23 <andytoshi> we use this to implement the pk() and multi() descriptors
+22:23 <andytoshi> iirc
+22:23 <sipa> is that how you handle pk/pkh (at the top level)?
+22:23 <sipa> i see
+22:23 <sanket1729> andytoshi: Our bare is really misleading, because it can be confused with raw. We don't support raw descriptors, but allow bare miniscripts descriptors for pk, mulit
+22:24 <sanket1729> Yup
+22:24 <andytoshi> sanket1729: cool. now, what if we dropped Bare and just made Multi/Pk be top-level descriptors
+22:24 <andytoshi> i guess there still wouldn't be any address format for those
+22:24 <andytoshi> so it wouldn't gain us much
+22:25 <sipa> in the c++ code, there are descriptors for raw,pk,pkh,sh,wsh,addr,wpkh, and then inside wsh miniscript it supported (which also has pk and pkh, but currently that functionality in duplicated somewhat)
+22:25 <sipa> not necessarily the best way of implementing things, but it is a possibility
+22:27 <sanket1729> Yup, does not gain us much. We are trying to combine many things into a descriptor, can we satisfy it(with necessary information), can we have an address for it, does it have script code or not. Might be worth taking a step back and re-designing the DescriptorTrait
+22:28 <andytoshi> sanket1729: agreed. we could make a tracking issue or a gist for this
+22:28 <andytoshi> but (a) we want to move some methods to (Pre)TaprootDescriptor, (b) we should rethink it with partial descriptors in mind
+22:30 <sanket1729> There are some partial descriptors like rawnode/rawleaf/ possibly rawtr/ that we can satisfy, but raw/addr we can never satisfy. 
+22:30 <sanket1729> Will make a gist
+22:31 <sipa> Well rawtr you may be able to satisfy in some cases.
+22:31 <sipa> (if you have the tweaked private key)
+22:32 <sipa> rawnode similar, if you happen to have a satisfaction in a leaf that is not covered
+22:35 <sanket_cell> sipa: The current workflow in rust-miniscript. Psbt -> infer descriptor -> satisfy descriptor. 
+22:35 <sanket_cell> This requires rawtr, rawnode. We can have support for raw/addr, but thought it was not useful because we can never satisfy it with psbt information.
+22:35 <sipa> Right, that's fair.
+22:36 <sipa> But there may be different workflows where raw/addr descriptors are useful.
+22:36 <sipa> And if you already accept the fact that satisfaction will not always be possible with the information present in a descriptor, maybe it's ok to also support some that are never satisfiable.
+22:39 <sanket1729> fair point. I think we can have it

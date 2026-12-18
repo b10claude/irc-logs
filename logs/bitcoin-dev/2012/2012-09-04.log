@@ -1,0 +1,931 @@
+00:48:49 <Luke-Jr> btctrader22: moving real coins is pretty safe to do with custom code; it's accepting coins that's risky
+00:50:12 <btctrader22> it looks like using the CWallet code directly, even if used on a tmp copy of wallet.dat actually corrupts the original wallet.dat file. ugh.
+00:50:26 <Luke-Jr> that being said, one of the biggest services (MtGox) uses completely custom code
+00:50:51 <btctrader22> I'm starting to understand why now that I look at the client codebase.
+01:06:08 <gmaxwell> btctrader22: you absolutely can not have multiple things concurrently accessing wallet.dat (e.g. your tool plus a running client). Or any of the other database files, but this is due to bdb, not bitcoin's code.
+01:07:50 <btctrader22> gmaxwell: All I do is create a CWallet("someotherfile.dat"). One would expect the original wallet.dat to be left alone. Wrong assumption. I'm going to specify a separate, blank datadir. Hopefully this'll behave.
+01:08:30 <gmaxwell> btctrader22: it has nothing to do with the wallet.dat file and everything to do with the shared datbase enviroment. Yes, it'll behave with a seperate datadir.
+01:09:03 <gmaxwell> you may have also corrupted your blockchain while doing that, so if your node gets stuck then that may be why.
+01:09:30 <btctrader22> gmaxwell: not true. I straced my min-program who does nothing except CWallet wallet("somefile.dat"). It opens wallet.dat (the original one) RDWR
+01:12:28 <sipa> i suppose either bdb opens it because the database env refers to it, or the code mentionds wallet.dat explicitly still somewhere
+01:13:05 <sipa> only init.cpp refers to it explicitly though
+01:13:15 <gmaxwell> btctrader22: Hm. Thats interesting; but if it was _just_ limited to wallet.dat that would just be an accident of which database files were currently flushed at the time. And if you did do any writing it would start opening database logs too and probably stomp on itself.
+01:13:26 <btctrader22> sipa: the former I expect. The code that explictly refers to wallet.dat is never called by my code (I checked).
+01:13:59 <btctrader22> Let me rewire my code to operate in a blank datadir. I expect it'll behave better. Still ... ouch.
+01:14:00 <sipa> well, seems very normal that it at least verifies that the state of the log corresponds to the state of the wallet file
+01:14:34 <sipa> ... except that we dissociate wallet.dat from the database environment at shutdown
+01:15:11 <btctrader22> sipa: mmmh. When I specify CWallet wallet("somefile.dat"), I naively assumed that this was not going to use other, shared files to work with it.
+01:15:31 <sipa> well there is no choice but to open the database environment
+01:15:40 <gmaxwell> btctrader22: yea, thats not how bdb works, unfortunately. Everything in a shared database enviroment is fair game.
+01:15:40 <sipa> if you're opening a database
+01:15:54 <gmaxwell> "Blame oracle"
+01:16:06 <btctrader22> blame choosing bdb
+01:16:07 <sipa> yup
+01:16:24 <sipa> heresy! one shall not blame Satoshi for poor coding decisions!
+01:16:33 <sipa> (btw, we're moving away from BDB)
+01:17:03 <gmaxwell> btctrader22: BDB is very well respected software, and anything we'd consider as an alternative didn't exist at the time. ::shrugs::
+01:17:11 <btctrader22> I keep doing that it seems :). yeah, I know about leveldb. But that uses a ton of log files as well, so I'm not sure how it'll sole this specific issue.
+01:17:35 <sipa> btctrader22: it doesn't have a shared environment though
+01:17:36 <btctrader22> gmaxwell: linking into that fat ugly thing just to serilaz a hashtable is plain old sad.
+01:17:41 <gmaxwell> btctrader22: well, we don't intend on using leveldb for the wallet.
+01:17:45 <btctrader22> *serialize
+01:18:08 <gmaxwell> btctrader22: eacept that bitcoin doesn't just use it to seralize a hash table, but whatever, it certantly doesn't use most of it.
+01:18:45 <sipa> a hashtable continuously being synchronized to disk in an atomic fashion without inconsistent state
+01:18:58 <sipa> i guess that's about what leveldb does
+01:19:00 <sipa> quickly
+01:19:22 <gmaxwell> Yea, the atomic transaction support w/ recovery is important.
+01:19:22 <btctrader22> the not-heavy data (wallet and the like) could have been serialized as plain old ASCII, to the joy of all. Heavy stuff (blockchain would have benefited from a smarter, simpler serialziation mechanism)
+01:19:47 <sipa> smarter+simpler? like what?
+01:19:49 <btctrader22> Yeah, leveldb is a great choice for the blockchain data.
+01:20:18 <gmaxwell> Getting atomic transactions with crash recovery can't really be done simply. I think leveldb is about as simple as you go for that.
+01:21:26 <btctrader22> I'd have gone custom personally, given the specifics of how the blockchain works. In particular, it's append only, and the atomicity it super simple to handle.But agreed, leveldb is probably what's best for this.
+01:21:39 <gmaxwell> It is _not_ append only.
+01:21:45 <btctrader22> the blockchain ?
+01:21:58 <btctrader22> I'm missing something here.
+01:21:59 <gmaxwell> The chainfiles themselves are, yes, but those are just directly seralized already. It does not use BDB for them.
+01:22:30 <btctrader22> Oh, you mean the TX index ?
+01:22:40 <sipa> the tx index is the problem
+01:22:51 <btctrader22> Why is that not append only ?
+01:23:00 <sipa> because txouts are getting spent
+01:23:06 <gmaxwell> (the blockchain files itself is just seralized as [capture][length][blockdata] in files that are appened only. No bdb or whatever.
+01:23:07 <sipa> you have to mark them spent
+01:23:16 <sipa> so they don't get spent again :)
+01:23:42 <sipa> also, blkindex.dat is horribly inefficient at that
+01:24:02 <gmaxwell> And you have to do so in a way that allows you to consistently apply all or none changes, so you don't get txn spent on a fork, but reorg to a fork where they aren't spent and end up stuck when you refuse to let them get spent later.
+01:24:16 <btctrader22> Yeah ... my gut feeling is that this specific bit can be cheaply recomputed on the fly from the blockchain, and all you need in the tx index is an offset, but then ... I don't understand how the satoshi client works, so I'm probly talking outof my ass.
+01:24:32 <gmaxwell> haha
+01:24:45 <sipa> recomputing on the fly would basically mean rescanning the whole blockchain again
+01:24:48 <sipa> if you don't store it
+01:25:21 <sipa> right now, blkindex.dat uses 12 bytes per transaction output, to remember where it got spent
+01:25:26 <sipa> 1 bit would have sufficed
+01:27:08 <btctrader22> bitcoin-qt -checklevel=6 =checkblock=0 -debug ... any idea how many days before I'm sure by blockchain is whole ?
+01:27:26 <sipa> syncing from scratch from the network?
+01:27:41 <gmaxwell> he's asking about a checkblock run.
+01:27:43 <sipa> checklevel is just for checking the already-existing database at startup
+01:27:51 <btctrader22> sipa:nope. All chain is here. Just checking my shennaningans haven't corrupted it.
+01:28:01 <sipa> less than an hour
+01:28:07 <gmaxwell> depends on your computer... assuming you're not one of the poor sobs with truecrypt on a usb stick it'll take under an hour.
+01:28:07 <btctrader22> kay.
+01:28:33 <btctrader22> lol. nope. SSD, no encryption.
+01:29:01 <gmaxwell> (encryption itself isn't a problem, but it appears that truecrypt in particular slays random io performance)
+01:29:44 <btctrader22> back to that "we need to mark the TX as spent" business. That doesn't seem to change the structure of the file itself .. it's just flipping a bit in a file ... a seek an a write. Again, not convinced that using a full DB layer for this makes nay sense.
+01:29:46 <sipa> i think leveldb really never does random I/O
+01:30:23 <gmaxwell> sipa: perhaps it'll help there too.. certantly reducing the sheer volume will help.
+01:30:42 <btctrader22> anyways, I'll just shut up about this until I understand better how the whole thing works
+01:30:54 <gmaxwell> btctrader22: it needs to be possible to do a whole bunch of these operations scattered about randomly in an atomic manner, in the presence of the risk of unclean shutdowns.
+01:31:27 <sipa> btctrader22: applying a block means reading the state of the previous outputs, marking them spent, adding the new transaction oututs to the database, and changing the last connected block
+01:31:46 <sipa> at many points that can fail, and you must be sure that it either applies entirely or not at all
+01:32:03 <midnightmagic> block reverify corrects any falsely marked spends?
+01:32:22 <btctrader22> i'll take you guys word for it (for now <grin>)
+01:32:28 <sipa> midnightmagic: what is block reverify?
+01:33:15 <midnightmagic> -checkblocks=0
+01:33:19 <btctrader22> block check run just completed. less than 10mn.
+01:33:32 <sipa> midnightmagic: oh, not at all
+01:33:38 <sipa> it just does some consistency checks
+01:33:53 <sipa> even level 6 doesn't verify signatures, for example
+01:34:02 <midnightmagic> sipa: What happens if a tx is marked spent erroneously (assuming there is actually something in there which is marked so and not calclated on-the-fly)
+01:34:08 <gmaxwell> midnightmagic: if you want to correct a corrupted index you need to delete them and loadblock your block files.
+01:34:18 <sipa> if it finds an error, it tries to reorg away from it
+01:34:19 <midnightmagic> whoahhh
+01:34:24 <sipa> but if the block is corrupted, forget it
+01:34:32 <sipa> it's really stupid actually
+01:35:01 <midnightmagic> so all this crazy corruption I've been seeing could potentially have marked stuff spent which was not?
+01:35:15 <sipa> it may very well be
+01:35:18 <midnightmagic> and there's no way to reverify this without rebuilding the entire block chain?
+01:35:30 <sipa> not in the current codebase
+01:36:15 <gmaxwell> midnightmagic: pretty sure the first time you posted those corruption logs I said that you were missing a transaction and needed to blow away and rebuild.
+01:36:17 <btctrader22> ahah. and now I am in GetDataDir, and lo! there ain't no SetDataDir. darn, darn, darn
+01:36:42 <midnightmagic> gmaxwell: Yes and I did. But I'd thought that spent tx were recalculated each time a new block came in.
+01:36:52 <midnightmagic> gmaxwell: Not marked independently..!
+01:37:41 <midnightmagic> gmaxwell: So I'd believed that a merkle tree was broken somehow or corrupted, not that there was extra storage space allocated just to help tx spends along. :)
+01:37:43 <btctrader22> ahah. mapArgs. we have a global.
+01:38:02 <midnightmagic> i seem to recall i knew this once.
+01:38:07 * midnightmagic puts down the whisky
+01:38:36 <gmaxwell> midnightmagic: ah, no, er it would be very very slow if it didn't have a tranasction index to consult to validate incoming blocks. :)
+01:39:04 <midnightmagic> I grok a tx index to help dive into the blockchain.
+01:39:17 <midnightmagic> I just thought it was cryptographically validated right back to beneration each time.
+01:39:23 <midnightmagic> er..  generation.
+01:39:32 <sipa> oh hell no
+01:39:51 <midnightmagic> lol I thought that's why it was so damned slow.
+01:39:56 <sipa> only amiller would come up with something like that
+01:40:07 <gmaxwell> 0_o, no, your own client has precomputed that result, effectively. Otherwise bitcoin validation workload would tend to exptime.
+01:40:50 <midnightmagic> lol well I appreciate your correcting a huge misconception of mine. I no longer have any trepidation of a utxo working set. We're already basically doing that anyway.
+01:40:50 <gmaxwell> if you like, you can imagine that it is doing that; but its implementation uses memoization to turn it to log(n) timeish instaead of exptime.
+01:42:10 <midnightmagic> onward and upward.
+01:42:29 <sipa> wow, batch block connection doesn't help shit on leveldb
+01:43:02 <sipa> it is 6s slower...
+01:43:08 <sipa> *faster
+01:44:46 <btctrader22> here's another thought about blockchain corruption : as it grows (much) large, corruption *will* occur. unavoidable past a certain size. instead of relying on atomicity property of the db layer, I think a properly engineered client should leverage the p2p nature of bitcoin to ensure integrity. it'd be more efficient, more robust and more scalable. like some sort of distributed raid.
+01:44:52 <btctrader22> *larger
+01:45:22 <sipa> btctrader22: you want to talk to amiller
+01:45:47 <btctrader22> never heard of him. what's he up to ?
+01:46:10 <sipa> he's thinking about schemes were all data necessary to do verification is authenticated in a merkle-tree like way, allowing nodes without any storage to still fully validate
+01:46:23 <sipa> (by requesting data from untrusted but cheap storage)
+01:46:56 <btctrader22> not a bad idea ... are you guys not believers ?
+01:47:16 <sipa> i think it may have some performance issues :)
+01:47:29 <sipa> that said, it sounds very interesting and i'm looking forward to see it evolve
+01:47:46 <sipa> but that doesn't mean i'm convinced it's the most viable future
+01:52:29 <btctrader22> ok. dumpwallet works. I got all my TX's hash out and looks like my original files haven't been molested. It is possible !
+01:52:54 <sipa> hmm, leveldb offers built-in checksums
+01:53:25 <sipa> i wonder whether they are just used per key/value pair, or are used protect the structure too
+01:53:26 <btctrader22> sipa: that is good, but then, what do you do when the checksum fails ?
+01:54:45 <sipa> tell the user the database is corrupted, and he may want to start over, offer a yes/no button, and if pressed no, sarcastically tell the user that that is not really an option
+01:56:06 <btctrader22> sipa: start over is always possible, modulo re-downloading everything.
+01:56:11 <btctrader22> so, my findings are that it seems to be possible to use *some* functionality of the bitcoin codebase as a library, provided you are very careful.
+01:57:10 <btctrader22> also, there does indeed seem to be some init stuff needed. On exit, I get a crash in _run_exit_handlers -> CDBEnv::Shutdown -> some boost mutex thingie
+01:58:03 <btctrader22> _exit ftw
+01:59:08 <btctrader22> yay! it works. now onto makewallet
+02:12:40 <arij> iw ill pay for a satoshi dice clone
+02:12:47 <arij> pm me
+02:13:05 <arij> it just needs two addresses
+02:14:57 <sipa> btctrader22: yes, but not starting over is often not an option
+02:16:49 * Luke-Jr glares at arij
+02:17:57 <Luke-Jr> woohoo, I get about 8 kH/s using libgcrypt for CPU mining
+02:18:38 <arij> its just for me
+02:19:05 <arij> :/
+02:22:09 <sipa> arij: i don't think many developers here are fan of satoshiDICE; if you want to pay someone to create a clone for you, you can ask of course, but try #bitcoin-otc or the forums, not here
+02:22:56 <Luke-Jr> (of course, you might get better reception anywhere if it doesn't need to be a SD clone, but can be an equivalent gambling site without the DDoS)
+02:31:38 <sipa> Luke-Jr: also libgcrypt CPU mining... what CPU?
+02:32:39 <Luke-Jr> sipa: i5-2400
+02:33:14 <sipa> sounds mildly unimpressive
+02:33:20 <Luke-Jr> :p
+02:33:30 <Luke-Jr> sipa: trying to build a *simple* test case for libblkmaker
+02:34:10 <sipa> there we go, 9m53s for importing 193k blocks, with database checksum checking enabled
+02:45:56 <btctrader22> sounds mildly unimpressive :p
+02:46:15 <sipa> haha
+02:46:51 <arij> sipa: what do you mean an eqivalent without the ddos
+02:47:44 <sipa> arij: Luke-Jr said that; and he is referring to the fact that there are ways to have a gambling service like SD which doesn't put as much load on the blockchain as SD does
+02:47:59 <arij> oh
+02:48:33 <Luke-Jr> arij: Bitcoin doesn't work well with unbalanced load right now; better to have deposits and withdrawls
+02:48:44 <arij> i see
+02:49:17 <Luke-Jr> unbalanced with reference to transaction volume vs real human users
+02:49:45 <Luke-Jr> (iow, while it's much less than VISA in raw transaction counts, it's HUGE in percentages)
+06:57:45 <Diablo-D3> http://www.isidewith.com/presidential-election-quiz
+06:58:03 <Diablo-D3> this is how I did: http://imgs.isidewith.com/results-image/85031537.jpg
+08:01:24 <sturles> Jill Stein for president!
+08:01:32 <sturles> How come I never heard of her?
+08:02:37 <Diablo-D3> shes the green candidate this year
+08:04:08 <freewil> http://therealnews.com/t2/index.php?option=com_content&task=view&id=31&Itemid=74&jumival=8102
+08:05:39 <ThomasV> Dr. Jill Stein
+08:28:59 <edcba> so why does she deserve that ?
+08:30:18 <Diablo-D3> deserve what?
+08:30:27 <edcba> to be president
+08:35:45 <sturles> edcba: Try the quiz Diablo-D3 linked to.
+08:37:31 <edcba> i don't have the right to vote in usa...
+08:41:18 <Diablo-D3> edcba: okay lemme screw your head on straight
+08:41:23 <Diablo-D3> a) the quiz is anonymous
+08:41:34 <Diablo-D3> b) no one deserves to be president, but we deserve a better one
+08:42:21 <_dr> do you really think a new president can still save your country?
+08:42:43 <_dr> without meaining to be offensive, i think it's just better to let it fail
+08:43:02 <Diablo-D3> _dr: if its a president who will charge congress for gross violation of every crime we have laws for? yes
+08:44:21 <_dr> i really hope such a thing would be an option, but honestly i think the structures in place will prevent that from ever happening
+08:47:05 <_dr> but then again, i'm probably biased by the extrinsic media view of your country. in the last X years there hasn't been any good news in the press about america in europe (certainly not 100% true, but the trend)
+08:47:19 <_dr> of your -> on your
+08:48:07 <edcba> i don't see how america affected positively europe recently
+08:48:33 <edcba> i mean more positively than before
+08:49:27 <_dr> not about affecting something, the news in general. any news about the usa we get around here is: mass shooting, corporate crimes, guy shot because we was trying to video-tape a cop, etc.
+08:50:05 <edcba> obama taking down reddit
+08:50:11 <_dr> :-)
+08:54:27 <Luke-Jr> [08:40:12] <CIA-45> bitcoin: Michael Gronager * ra1a0fe779654 libcoin/ (19 files in 10 dirs): Added SQLite dependency - libcoin is moving towards exclusive use of SQLite instead of various key value pair databases like bdb and leveldb http://tinyurl.com/c2p7s96 <-- fail
+08:54:44 <sturles> How many got shot in New York because the Police couldn't aim at that guy?
+08:55:04 <sturles> In Norway the police has fired one shot in 2012.
+08:55:06 <sturles> Total.
+08:55:21 <sturles> (Training excluded.)
+08:55:54 <sturles> They don't need to fire sixteen times to shoot someone.
+08:58:54 <_dr> hardly a fair comparison
+08:59:47 <_dr> if citizens in the us were not allowed to carry a firearm, police wouldn't have to be so trigger-happy i guess
+09:00:13 <edcba> that's not the problem i guess
+09:04:43 <Luke-Jr> _dr: how silly, crime is far lower when citizens are armed
+09:05:56 <Luke-Jr> _dr: thankfully, the US (in theory) doesn't have the same kind of "super-class" where police are considered above citizens (in fact, any citizen has the authority to make arrests)
+09:06:41 <_dr> i believe you, it's just what the media reports over here in the last years has become very biased against the us
+09:07:09 <Luke-Jr> _dr: even the US media nonsense is biased against the US
+09:07:20 <Luke-Jr> but media is worthless, so..
+11:23:43 <doublec> getmemorypool is gone in v0.7?
+11:28:48 <sturles> Luke-Jr: By what statistics?  The USA comes out pretty bad e.g. on this: http://en.wikipedia.org/wiki/List_of_countries_by_intentional_homicide_rate#By_country
+11:32:00 <sturles> And here: http://www.nationmaster.com/graph/cri_rob-crime-robberies
+11:33:28 <Luke-Jr> doublec: https://en.bitcoin.it/wiki/BIP_0022
+11:34:01 <doublec> Luke-Jr: thanks. has the major pool software update to that?
+11:34:27 <doublec> I'm just testing 0.7 on my pool and noticed it was gone
+11:34:55 <Luke-Jr> doublec: Eloipool has, IIRC p2k said he was going to update ecoinpool
+11:37:11 <sturles> Perhaps the ultimate crime statistics: http://www.nationmaster.com/graph/cri_pri_per_cap-crime-prisoners-per-capita
+11:37:15 <Luke-Jr> doublec: I think it should mostly be backward compatible if you just rename the call, maybe need to add an empty params Object
+11:40:51 <doublec> I think getmemorypool had a field with the value of the number of generated coins but I didn't see that in the new call from a quick scan
+11:41:21 <sturles> Of course a problem with U.S. police is their inability to aim.  Recently they had to fire 16(!) times to kill someone pulling up a gun in New York.  Close up.  And by their inability to aim properly and finish him in one or two shots, they hurt a lot of innocent bystanders.
+11:41:33 <_dr> sturles: table of freedom by country, put together by the department of we know best
+11:41:36 <_dr> usa 100%
+11:41:37 <_dr> rest 0%
+11:41:56 <sturles> Table of freedom per country?
+11:41:58 <sturles> Where?
+11:43:39 <sipa> doublec: coinbasevalue
+11:44:59 <doublec> sipa: ah, I must have missed it, thanks
+11:58:04 <wao> oh hai.
+11:58:29 <wao> is there list of some irc bots supporting bitcoin functions?
+11:58:33 <wao> like watch on some wallet
+12:05:32 <wao> bbe
+12:05:39 <wao> !bbe
+12:05:39 <BCBot2`> wao: Error: "bbe" is not a valid command.
+12:05:39 <gribble> http://blockexplorer.com
+12:10:55 <Luke-Jr> _dr: US 100%? must be relative - I don't think anything is 100%
+12:16:32 <_dr> i better use a sarcasm xml-tag next time :)
+12:41:24 <sipa> TD: benchmarks yesterday: git head: 41m, ultraprune: 19m, leveldb+ultraprune: 10m; batch block connection makes almost no difference
+12:41:31 <sipa> (for 193k blocks)
+15:10:53 <TD> sipa: a 5x speed increase is definitely worth celebrating!
+15:11:08 <edcba> depends
+15:11:22 <TD> although this is artificial of course. 41m is still way faster than most people see. the bottleneck is now surely the network and the randomness of whether you pick a good peer to sync from
+15:11:25 <edcba> if 5x speed on a 1ms operation happening every century...
+15:11:32 <TD> 5x faster block chain sync vs git head
+15:11:52 <sipa> TD: on my VPS it's much more (even just ultraprune it took close to a day on BDB), now it's finished in less than an hour...
+15:12:10 <TD> hmm
+15:12:20 <sipa> it horribly slow I/
+15:12:21 <TD> yeah when i benchmarked leveldb originally i was seeing more like 90mins for git head+bdb
+15:12:22 <sipa> I/O
+15:12:32 <jgarzik> FWIW, I noted in IRC the other day that I prefer to merge leveldb first, then ultraprune second
+15:12:40 <TD> bdb was 45 mins with no sig checking
+15:12:48 <jgarzik> makes for better comparisons and sanity checks, in that order, IMO
+15:13:36 <sipa> well, the leveldb code import is identical, but apart from that and a few implementations, the integration in current head and ultraprune are quite independent
+15:13:48 <BlueMatt> TD: its only somewhat artificial, keep in mind the block download is entirely sequential, so it would still help the speed people see anyway
+15:14:09 <sipa> so if leveldb gets merged first, i'd add a patch to ultraprune that first reverted all changes to core anyway
+15:15:39 <TD> presumably at least some of the code is the same (to load the block headers, initialize leveldb, etc)
+15:16:32 <sipa> i wrote most of it from scratch, but used your code as a guideline (you're mentioned in the commit)
+15:18:08 <sipa> jgarzik: so i don't mind doing leveldb first (in fact, if ultraprune would be deemed too experimental for the next release, i still hope leveldb gets in), but for sanity checking... the database changes anyway
+15:19:04 <gmaxwell> at least at the moment I would prefer to not release-stage leveldb and ulraprune; I think the have a lot of shared risk and I'd rather take it once rather than twice. They also both have migration cost I'd rather take once rather than twice.
+15:19:25 <jgarzik> agreed; I simply feel it is one fewer variables, to compare behavior between vanilla and +leveldb, as the structure of the indexes themselves does not matter.
+15:19:51 <jgarzik> gmaxwell: sounds like a strawman; no one AFAIK has proposed separating leveldb and ultraprune by a full release
+15:20:49 <gmaxwell> jgarzik: er. Sure; I only commented because sipa just mentioned doing that.
+15:22:26 <TD> it's really up to whoever reviews the code
+15:22:56 * BlueMatt jumps up and down screaming unit tests repeatedly for 10 minutes
+15:23:13 <BlueMatt> :)
+15:23:20 <sipa> BlueMatt: every commit in my ultraprune branch has succeeding unit tests here
+15:23:34 <BlueMatt> I still want more unit tests...
+15:23:54 <sipa> (which is far from enough; whole-program tests like your bitcoinj-based tests does are obviously very welcome)
+15:25:12 * BlueMatt sees no/few leveldb-specific unit tests anywhere...
+15:25:35 <TD> do there need to be any?
+15:25:43 <TD> leveldb is basically a big hashmap
+15:25:50 <gmaxwell> So, whats the plan if we find that leveldb gets corrupted by crashes?
+15:25:52 <BlueMatt> not for leveldb itself, but around bitcoin's leveldb api
+15:26:19 <TD> yeah i don't think there's any internal leveldb wrapping api that isn't tested after sipas work. there was indeed that problem in my branch
+15:26:52 <TD> gmaxwell: good question. there is a function you can call that tries to repair the db but i don't know what it does - with the migration code i wrote (guess sipa rewrote it), blowing away the txdb directory would cause it to be recreated
+15:27:31 <BlueMatt> is the ultraprune+leveldb stuff in the ultraprune pull? I see no test-cases which are really testing the db
+15:27:35 <jgarzik> that's indeed the standard question for switching "preferred filesystems" in the kernel as well.  the long term plan is to switch away from ext* (currently ext4) to btrfs in distros...  but recoverability after crash must be rock solid, including disaster recovery tools
+15:27:38 <jgarzik> i.e. fsck
+15:27:54 <jgarzik> BDB analogue 'db_recover'
+15:28:15 <TD> there's no explicit tool to recover a leveldb. it simply isn't supposed to get corrupted by crashes
+15:28:29 <TD> given that it's basically the same design bigtable uses and bigtable servers are forcibly terminated in flight all the time, i guess whatever it does works
+15:28:46 <jgarzik> <TD> leveldb is basically a big hashmap  <<-- are you sure?  I thought it was a big sorted, chunked data structure
+15:28:49 <TD> i recall no cases of db corruption in bigtable that could be traced to crashes
+15:28:53 <TD> jgarzik: well yes. i meant in terms of API
+15:28:57 <jgarzik> where sorted keys are adjacent
+15:29:47 <jgarzik> TD: does leveldb verify checksums on data read from disk?
+15:29:47 <TD> right
+15:30:10 <jgarzik> TD: i.e. does it do metadata checksumming, data checksumming, or none of the above?
+15:30:37 <TD> there is a unit test in the leveldb tree called corruption_test.cc
+15:31:17 <TD> it does all of the above, as far as i know
+15:31:25 <TD> the corruption test randomly scrambles some bytes
+15:31:29 <gavinandresen> RE: crash recovery:  I think I agree with the paper somebody linked to here a few months ago, arguing that applications should always do a quick&dirty shutdown and always perform recovery at startup.
+15:31:38 <TD> and then it checks that the affected records are skipped
+15:32:06 <devrandom> hi TD
+15:32:08 <jgarzik> gavinandresen: I've seen some early Google papers saying they often do just that
+15:32:15 <TD> ok
+15:32:20 <TD> so there's a db option called paranoid_checks
+15:32:24 <TD> hey devrandom
+15:32:25 <gavinandresen> It's a good way to make sure your crash recovery code actually works.
+15:32:30 <TD>   // If true, the implementation will do aggressive checking of the
+15:32:31 <TD>   // data it is processing and will stop early if it detects any
+15:32:31 <TD>   // errors.  This may have unforeseen ramifications: for example, a
+15:32:31 <TD>   // corruption of one DB entry may cause a large number of entries to
+15:32:31 <TD>   // become unreadable or for the entire DB to become unopenable.
+15:32:32 <TD>   // Default: false
+15:32:54 <TD> struct ReadOptions {
+15:32:54 <TD>   // If true, all data read from underlying storage will be
+15:32:54 <TD>   // verified against corresponding checksums.
+15:32:54 <TD>   // Default: false
+15:32:54 <TD>   bool verify_checksums;
+15:32:57 <TD> so there is the answer
+15:33:04 <jgarzik> gavinandresen: that's what pagedb does, in fact: https://github.com/jgarzik/pagedb    (I mention this only for academic interest... not suggesting pagedb for bitcoin)
+15:33:06 <TD> by default, no. i don't know what kind of performance impact it'd have to enable it
+15:33:23 <jgarzik> TD: mainly CPU impact, I would presume?
+15:33:36 <TD> yes
+15:35:02 <TD> i think "random bytes get scrambled" is not a particularly common failure mode for hard disks unless they're about to die totally
+15:35:16 <TD> the process being zapped in the middle of writing seems more common
+15:35:38 <TD> and ~all google software is built on the assumption that it can be killed at any time, because that's exactly what our datacenter control system does
+15:35:41 <TD> (very regularly)
+15:36:47 <jgarzik> yeah, I think I read that in the Chubby paper
+15:36:59 <jgarzik> TD: does Google still use Chubby, or something quite like it?
+15:37:02 <TD> yes
+15:37:08 <jgarzik> cool
+15:37:13 <TD> we still use chubby. it has some scalability changes these days
+15:37:18 <jgarzik> TD: I have a shitty Chubby clone ;-)
+15:37:20 <TD> but it's still the same idea
+15:37:23 <TD> heh
+15:37:38 <jgarzik> TD: core is still multi-paxos?
+15:38:34 <TD> yes. these days there are a lot of proxies in front of it
+15:38:40 <sipa> BlueMatt: it's in a separate branch, leveldb+ultraprune, for now
+15:38:43 <TD> otherwise the single master would get overloaded
+15:38:50 <jgarzik> right
+15:39:52 <sipa> TD: i've enabled verify_checksums; no significant impact on IBD speed
+15:40:03 <jgarzik> the cache coherence was a surprising property, when I first read the paper.  many of us kernel vfs hackers wished that there existed a POSIX-compliant, cache coherence remote network filesystem.
+15:40:22 <sipa> TD: it was 2 seconds slower, iirc, which is probably less than the random noise on the measurement anyway
+15:40:28 <jgarzik> (obviously chubby's mission is quite different than such a filesystem, just noting...)
+15:40:45 <jgarzik> *coherent
+15:41:06 <jgarzik> anyway... has anyone done fuzz testing with bitcoin+leveldb?
+15:41:19 <jgarzik> or even simple truncate-the-file testing?
+15:41:48 <sipa> BlueMatt: suggestions for a leveldb-specific unit test?
+15:41:57 <sipa> BlueMatt: apart from the tests leveldb itself already has
+15:42:03 <BlueMatt> jgarzik: feel free: https://github.com/TheBlueMatt/test-scripts
+15:42:44 <BlueMatt> sipa: I was thinking largely simple tests just to put things like the commit/abort stuff through its paces
+15:42:56 <sipa> BlueMatt: leveldb has no commit or abort
+15:43:00 <sipa> just batch writes
+15:43:24 <sipa> TD's code put a layer for transactions on top of it, but ultraprune doesn't need that
+15:43:25 <BlueMatt> sipa: yes, but I was under the impression CDB for leveldb wrapped batch writes into such, so it could use testing ;)
+15:43:30 <BlueMatt> ah
+15:44:24 <TD> i think just killing the process at random times and restarting it might be useful
+15:44:43 <sipa> let's see!
+15:44:55 <TD> that said, i expect it to reveal no problems unless there is code that does non-batched writes that expects them to be batched (application level issue)
+15:46:21 <TD> jgarzik: yeah chubby isn't really a filesystem despite the API it exposes
+15:46:29 <jgarzik> indeed
+15:46:31 <TD> jgarzik: when I was an SRE this fact was reliably the cause of a few outages per year
+15:46:33 <TD> :)
+15:46:40 <TD> (cluster-level outages only, fortunately)
+15:47:46 <TD> i managed to nuke the entire Google Earth service once by doing a "fileutil touch" on a file in chubby. i just wanted to update the modification time. the command worked ... but it turned out to be implemented by simply erasing the contents of the file.
+15:48:16 <sipa> outch :)
+15:48:18 <jgarzik> rofl
+15:49:00 <jgarzik> TD: I've been meaning to experiment with a scalable design, where bits of the namespace are leased to downstream masters, to distribute the load
+15:49:28 <TD> yeah. i think that's a pretty sensible design. it often wished chubby actually worked like that.
+15:49:30 <jgarzik> the 'master master' cluster doesnt do much but refer, unless '/' changes
+15:49:59 <jgarzik> use some metrics / hueristics to decide when a new downstream master is needed, based on load
+15:50:45 <jgarzik> over time, 99% of clients simply 'know' what master/cluster is needed for any given portion of the namespace + their app-specific usage pattern
+15:50:55 <TD> yes. that is much like bigtable.
+15:51:55 <BlueMatt> god...seems like the chrome guys have never tested chrome's battery performance with rc6...it nearly doubles my battery rate...
+15:52:04 <TD> did anyone investigate why there are so many duplicate blocks flying around? i see "ERROR: ProcessBlock() : already have block" pretty often in my logs
+15:52:26 <BlueMatt> TD: its probably two nodes announcing at nearly the same time
+15:52:36 <BlueMatt> (we dont bother to deduplicate requests for blocks when that happens)
+15:52:45 <TD> yeah maybe
+15:52:54 <sipa> i kinda decided not to touch the IBD sync mechanism again until we implemente reverse-header sync
+15:52:59 <BlueMatt> s/nearly the same time/in the same period during which we were processing some message from another node"
+15:53:18 <BlueMatt> sipa: heh, oops...
+15:53:47 <sipa> BlueMatt: i don't mind others touching it, if there are improvements possible
+15:54:32 <sipa> but the only real solution is downloading headers first, and then syncing a known long chain through the block tree
+15:54:54 <BlueMatt> that is true
+15:55:46 <sipa> ultraprune's database design already allows that, by the way, but header sync is not implemented yet obviously
+15:58:10 <MC-Eeepc> oh wow this ultraprune is now synched
+15:58:19 <MC-Eeepc> id say that was about 3 days total
+15:59:27 <TD> it took you 3 days to sync a block chain with sipas branch?
+15:59:46 <sipa> TD: on an EEE pc with datadir on a usb stick, iirc :)
+15:59:47 <gmaxwell> WRT: crash recover, the paper gavinandresen mentioned is linked from here: https://lwn.net/Articles/191059/
+16:01:13 <MC-Eeepc> still a lot faster than normal
+16:01:28 <TD> oh
+16:03:04 <sipa> MC-Eeepc: i'll soon have a branch that should be even faster (a lot faster in your setting, probably)
+16:03:18 <TD> what branch is that?
+16:03:35 <BlueMatt> ultraprune+leveldb, Id guess
+16:03:40 <sipa> TD: he's currently using ultraprune without leveldb
+16:04:19 <TD> oh
+16:05:14 <MC-Eeepc> sipa hit me up when its ready
+16:05:36 <MC-Eeepc> is there any way to get a total download time out of logfiles on this or what
+16:06:02 <BlueMatt> use -logtimestamps
+16:07:40 <MC-Eeepc> this is stuck on 1 block remaining now hmmmm
+16:08:25 <TD> gavinandresen: the bitcoin price has clearly gone over some kind of threshold. maybe payouts should be lower? or a function of exchange rate?
+16:08:49 <copumpkin> TD: the network doesn't know about price
+16:09:20 <sipa> edcba: regarding 5x speed increase; we're talking 41min vs 10 min for syncing the blockchain up to 193k
+16:11:16 <MC-Eeepc> yep pretty well stuck on 1 block remaining
+16:11:19 <MC-Eeepc> strange
+16:11:22 <MC-Eeepc> it ws synced
+16:11:49 <MC-Eeepc> choked on the next produced block?
+16:11:54 <sipa> doubtful
+16:12:36 <denisx> sipa: can I test it on freebsd with zfs?
+16:14:06 <MC-Eeepc> why has it stopped then
+16:14:14 <MC-Eeepc> also i keep losing my peer connections
+16:14:38 <sipa> i suspect timeouts?
+16:15:04 <sipa> because your node is so slow for processing things, the network threads blocks so long that connections timeout?
+16:15:53 <MC-Eeepc> maybe
+16:16:07 <MC-Eeepc> getting a lot of misbehaving IPs in the log
+16:16:28 <gmaxwell> 0_o
+16:16:39 <gmaxwell> Uh oh.
+16:16:46 <gmaxwell> MC-Eeepc: pastebin log please.
+16:16:50 <sipa> oooh i get it
+16:16:55 <MC-Eeepc> Misbehaving: 176.212.16.27:8333 (0 -> 100) DISCONNECTING
+16:16:55 <MC-Eeepc> disconnecting node 176.212.16.27:8333
+16:17:05 <TD> that's not very helpful ...
+16:17:06 <gmaxwell> MC-Eeepc: I need to know what happens before that.
+16:17:12 <sipa> you're using an older ultraprune build that had canonical sig checking enabled
+16:17:16 <gmaxwell> oh.
+16:17:17 <gmaxwell> hah
+16:17:27 <MC-Eeepc> how much do you want this is a 7mb logfile
+16:17:37 <sipa> the last 50 lines
+16:19:23 <MC-Eeepc> http://pastebin.com/f8YptJNw
+16:19:26 <jgarzik> dammit
+16:19:35 * jgarzik broke the build... fixing
+16:19:45 <MC-Eeepc> well there are 2 misbehaving things in there but ive seen more
+16:20:25 <sipa> MC-Eeepc: yes, what i expected; my fault and already fixed in later code
+16:20:46 <MC-Eeepc> alrighty
+16:22:54 <jgarzik> uh oh
+16:23:01 <jgarzik> us4's public node crashed: http://pastebin.com/PZXWfZ3A
+16:23:01 <sipa> jgarzik: what did you do?
+16:23:26 <sipa> jgarzik: i see that message often, but it doesn't crash
+16:24:56 <jgarzik> sipa: it crashed here.  I worry about remote peers triggering uncaught exceptions :/
+16:25:01 <jgarzik> that's ThreadMessageHandler
+16:25:46 <jgarzik> ProcessMessages(ping, 0 bytes) : Exception 'CDataStream::read() : end of data' caught, normally caused by a message being shorter than its stated length
+16:25:46 <jgarzik> ProcessMessage(ping, 0 bytes) FAILED
+16:25:55 <jgarzik> ^^ obviously _some_ problems are caught
+16:26:07 <sipa> strange
+16:26:13 <TD> i've seen that. it must be due to the ping nonce change
+16:26:22 <jgarzik> TD: yep, and a bug in the reference impl
+16:26:23 <TD> somehow
+16:26:29 <jgarzik> known bug
+16:26:42 <TD> is that the one that got fixed to do with 0 being uint32 instead of uint64 or something?
+16:26:43 <BlueMatt> jgarzik: sorry...jenkins should be back up in a few hours...
+16:27:45 <Diapolo> BlueMatt: Good news, indeed!
+16:28:11 <sipa> jgarzik: can you let me know when the build is fixed? seems i rebased against master at exactly the wrong time
+16:28:27 <jgarzik> sipa: RSN
+16:28:42 <jgarzik> building test_bitcoin takes forever for some reason
+16:28:59 <BlueMatt> its bitcoind+test stuff, so its just longer bitcoind...
+16:29:32 <BlueMatt> someone wanna finally take a hatchet to bitcoinrpc.cpp?
+16:29:47 <Diapolo> sipa: Could you take a look at my network-init pulls at least the fixing-stuff one(s) ;)?
+16:29:59 <sipa> Diapolo: soon
+16:30:32 <Diapolo> Thanks, getting zero feedback is a tad ... counter motivating in the end ^^. Which is no personal critic.
+16:31:01 <jgarzik> sipa: ok
+16:31:22 <jgarzik> BlueMatt: bitcoinrpc.cpp already hatcheted quite a bit...
+16:31:31 <jgarzik> BlueMatt: did you have something specific in mind?
+16:32:03 <BlueMatt> oh, hey, it is now...how did I miss that?
+16:32:19 * BlueMatt needs to pay more attention
+16:32:37 <gmaxwell> BlueMatt: jeff slipped in that breaks-all-pull-request change when no one was looking. :P
+16:32:53 <Diapolo> Which one was that btw.?
+16:33:17 <BlueMatt> gmaxwell: heh
+16:33:34 <BlueMatt> well done jgarzik
+16:34:58 <jgarzik> HTTP server and client still need separating ;p
+16:42:59 <jgarzik> CTxMemPool::accept() : accepted 0b80e93e7d (poolsz 3689)
+16:43:04 <jgarzik> tx pool is quite large
+16:44:09 <sipa> denisx: please do! (branch leveldb+ultraprune on sipa/bitcoin.git)
+16:44:17 <BlueMatt> wasnt it >9k at one point?
+16:45:23 <sipa> MC-Eeepc: ok, building
+16:52:20 <sipa> hmm, leveldb needs snappy
+16:52:46 <sipa> any gitian-builder expert that knows how to get that available in gitian?
+16:53:18 <sipa> especially for windows i suppose that's an extra dependency
+16:53:45 <gavinandresen> what is snappy?
+16:54:10 <sipa> google's very fast compression library
+16:54:21 <BlueMatt> usually: just build with faketime, sometimes also need -j1 forced, sometimes need to do more debugging
+16:54:38 <sipa> here i just did apt-get install libsnappy-dev :)
+16:54:48 <BlueMatt> well that works for linux...
+16:54:50 <gmaxwell> sipa: I assume snappy does ~nothing useful for us? Can we just disable it?
+16:55:34 <sipa> gmaxwell: maybe, but that will make our leveldb instance incompatible with maybe other programs that exist for interacting with leveldb, and do use compression
+16:57:03 <BlueMatt> we are already static linking...
+16:57:16 <sipa> exactly because of that
+16:57:29 <BlueMatt> oh, you mean the db itself
+16:57:32 <BlueMatt> file
+16:57:35 <sipa> yes
+16:57:37 <TD> i don't think there are any programs that access leveldb directly
+16:57:41 <BlueMatt> meh
+16:57:44 <sipa> hmm, ok
+16:57:50 <TD> given that the db consists almost entirely of random numbers .... i'd simplify by removing it
+16:57:53 <TD> though i don't remember this issue
+16:58:05 <TD> why do you say it needs snappy?
+16:58:39 <sipa> because i get link errors against symbols from libsnappy otherwise
+17:00:44 <sipa> hmm, that build script autodetects whether snappy is available
+17:05:21 <Diapolo> jgarzik: Can you have a look at your last merge in the Github comments.
+17:06:44 <BlueMatt> heh, was going to kernel.org for other reasons and saw jgarzik's branch titled "FUSE fs w/ Berkeley DB backend."
+17:07:48 <sipa> oh dear
+17:14:22 <Diapolo> reminds me of Half-life 1 sipa ^^
+17:17:53 <BlueMattBot> Project Bitcoin build #55: ABORTED in 1 hr 21 min: http://jenkins.bluematt.me/job/Bitcoin/55/
+18:54:55 <BlueMatt> TD: adding a few test-cases to fullverif stuff now: looks like mostly all thats missing is Transaction.verify (aka CheckTransaction) tx.IsFinal and all the MoneyRange stuff
+18:54:59 <BlueMatt> ?
+18:55:18 <TD> ok
+18:55:59 <BlueMatt> do you have any objections to adding those as block test-cases for bitcoindcomparisontool instead of standard test-cases?
+18:56:12 <BlueMatt> (they are still run as a part of junit)
+18:59:11 <sipa> TD: mind if i'd just comment the code for detecting snappy out?
+18:59:23 <sipa> in build_detect_platform
+18:59:26 <TD> why doesn't it work for you ?
+18:59:51 <sipa> it works; i have snappy installed, so it builds and links against it
+19:00:01 <sipa> but building bitcoin then requires a -lsnappy too
+19:00:13 <TD> oh, i see
+19:00:27 <TD> i think there is a linker flag that lets you do optional linking
+19:00:34 <TD> it's been years since i did this kind of stuff
+19:00:37 <TD> sure comment it out for now
+19:00:40 <sipa> there is --as-needed
+19:00:46 <sipa> or something like that
+19:00:59 <sipa> but i'm sure it'll be some work before it works on all platforms
+19:01:24 <sipa> so if we decide not to use snappy anyway (it doesn't help), we may as well disable it entirely (for now)
+19:01:50 <sipa> though i don't like messing with the leveldb code
+19:02:00 <sipa> s/code/source tree/
+19:04:59 <TD> ok
+19:05:04 <TD> it's already patched for windows anyway
+19:52:35 <Diapolo> Do you guys also gett a message of frigg when login in? That thing spams me everytime I login... with a version message or sth. like that.
+19:58:45 <shhh> does the rpc interface allow multiple clients, and, is that safe ?
+19:59:44 <shhh> i mean as long as one would read only the other one doing commands which modify state ?
+20:00:10 <sipa> commands are still only processed one at a time
+20:00:37 <shhh> ok, no matter how much clients they get queued up and executed in the order they came in ?
+20:00:51 <shhh> and if one takes time, the other client hangs there waiting i guess
+20:01:28 <sipa> yes
+20:01:39 <sipa> there are efforts to gradually reduce that constraint
+20:01:59 <sipa> at least the RPC processing happens multithreaded now
+20:02:11 <sipa> but the actual execution still needs a global lock for almost all commands
+20:02:22 <jgarzik> each RPC connection runs in a separate thread.  however, the threads all take a global lock, as sipa notes.
+20:02:44 <jgarzik> the lock is only held during RPC execution, and not during network I/O
+20:05:32 <shhh> sounds good for me
+20:06:13 <shhh> i am using the rawtransaction stuff permanently with a lot of statechanges and need to update a website too, which will ocassionally read balance
+20:12:07 <shhh> i would like to export selectcoins over rpc, maybe it could be useful, shoud i clone it in git so you could maybe merge it back if you want ?
+20:12:37 <shhh> i do not want to do the coinselection most of the time ;) and the fee calculation ...
+20:19:11 <gmaxwell> shhh: then why are you using the raw transaction API at all?
+20:20:06 <shhh> because the higherlevel api does not let me select the exact coins
+20:20:41 <shhh> i would patch selectcoins to be able to specify "a coin from this transaction must be included"
+20:20:55 <kjj_> I think he is asking why you need to select them in the first place
+20:20:59 <shhh> so it will be safe to work 0-confirms
+20:21:16 <gmaxwell> shhh: That doesn't make it 'safe' to work with 0-confirms.
+20:21:40 <kjj_> he wasnt to make an outgoing green address
+20:21:47 <kjj_> er, wants
+20:21:51 <sipa> he wants to do what SD does
+20:21:56 <gmaxwell> shhh: it just shifts the risk of a dead transaction onto the recipents of your funds.
+20:21:59 <shhh> right sipa ;)
+20:21:59 <sipa> payouts taken from the inputs sent
+20:22:30 <gmaxwell> shhh: you shouldn't do that, it's bad for bitcoin because it creates a bunch of unnecessary traffic, and also leave your customers exposed to attack.
+20:22:51 <shhh> if i include the bet in the output it will be safe as if it was fake/doublespend it would not be included in the blockchain, and therefore my answer would not be included too
+20:23:13 <sipa> why oh who does suddenly everyone want to create a betting site?
+20:23:35 <gmaxwell> shhh: yea, fantastic, but then you use a child output from that transaction to supply coins for another user's output and they get screwed if some other user produces a conflicing transaction.
+20:23:38 <Eliel> it's the new fad :P
+20:23:39 <jgarzik> <Diapolo> jgarzik: Can you have a look at your last merge in the Github comments.  <<-- can you be more specific?
+20:24:09 <gmaxwell> sipa: because existing betting sites displaing (read: potentially fabricating) evidence of enormous income.
+20:24:35 <shhh> gmaxwell, no i wont, i put those childoutputs in my "bank", and wait for them to be confirmed
+20:24:44 <btctrader22> devs against market forces
+20:24:58 <gmaxwell> btctrader22: don't be an idiot.
+20:25:10 <gmaxwell> btctrader22: if there wasn't technology there would be no market at all.
+20:25:30 <sipa> still, he has a point
+20:25:45 <gmaxwell> No, I don't agree that he does.
+20:25:48 <Diapolo> jgarzik: Yes, we now have 2x StartupTime printfs
+20:26:03 <gmaxwell> Go ahead, happily remove the anti-dos code; and bitcoin can just be inoperable for everyone.
+20:26:11 <Diapolo> jgarzik: https://github.com/bitcoin/bitcoin/commit/dcb14198bb2b55a673aa27bc5fa036d809556dbe#L0L472
+20:26:33 <gmaxwell> The exact boundary at which the anti-dos behavior activates isn't some golden rule handed down by the flawless hand of the free market; it's a complicated compromise.
+20:27:43 <gmaxwell> If someone advocated free market then they should also be demanding that users pick which transactions their nodes process... and a bunch of inconsistent processing rules would make the network much less secure and reliable.
+20:28:51 <shhh> gmaxwell, any point agains putting childoutput in a bank and waiting for it to be confirmed before being put in another output for a differnt user ?
+20:28:59 <shhh> should be safe i guess...
+20:29:03 <btctrader22> you're missing my point. satoshi dice success is a clear indicator of what bitcoin users want to do with the system.
+20:29:20 <btctrader22> devs not being happy about it seems kinda counterproductive to me
+20:29:23 <has_many> "get rich quick"
+20:29:44 <shhh> wont get rich, its an experiment here and will be a low user site
+20:29:48 <shhh> but
+20:29:54 <btctrader22> and devs beinggrumpy about satoshi dice gets in the way of bitcoin getting bigger.
+20:30:00 <gmaxwell> btctrader22: As far as I know the 'success' is just BS traffic created to pump the IPO.  And regardless, it's activity that consumes enormous transaction load for a tiny number of users; it's not viable.
+20:30:02 <shhh> 0 confirm is just more usable
+20:30:16 <shhh> i hate to wait if i want to play and so do a lot of people
+20:30:17 <btctrader22> we should work out a solution to allow dice-like solution to be feasible without hurting usage.
+20:30:19 <gmaxwell> shhh: well it means your bank can be robbed.
+20:30:28 <amiller> satoshi dice is eating up some of our "startup fund"
+20:30:40 <gmaxwell> ^ that.
+20:30:53 <sipa> btctrader22: that's the point; without intervention, what SD does will cause bitcoin to become less usable for everyone
+20:30:55 <shhh> gmaxwell, my bank could be robbed ? as in if my server was broken into ?
+20:31:08 <gmaxwell> It's basically increasing the cost of running a bitcoin node _enormously_; while the actual usage of bitcoin is not growing enough to support that cost.
+20:31:23 <sipa> btctrader22: of course we'll do what we can, but being grumpy is hopefully because we have a bit better view of the consequences
+20:32:07 <btctrader22> maybe, but I'm not convinced that throttling something like that is necessarily the optimal response.
+20:32:20 <gmaxwell> shhh: no, it means that people can take back funds they'd lose to you— selectively only when they lose.
+20:33:02 <gmaxwell> shhh: the risk can't eliminated without waiting for confirmations before taking _any_ action; all you could hope to do is externalize it by hotpotatoing those inputs off to someone else.
+20:33:02 <sipa> btctrader22: and throttling is also not what is being done
+20:33:59 <Luke-Jr> btctrader22: educating people to not fund DDoS attacks like SD would help
+20:34:23 <shhh> gmaxwell, but if they send an invalid transaction at first it will never be confirmed, how would they stop a valid transaction from being confirmed ?
+20:34:24 <Luke-Jr> btctrader22: as would more developers or paid bounties to get the problems ironed out
+20:34:39 <gmaxwell> And, of course, encouraging people to operate normal sites that don't create tremendous transaction bloat is helpful.
+20:35:05 <gmaxwell> shhh: via a finney attack, or simply broadcasting conflicting transactions directly to many nodes.
+20:35:40 <Vinnie_win> Can someone point me in the direction of understanding what a "share" is in the mining context?
+20:36:00 <sipa> ;;google share site:bitcoin.it
+20:36:01 <gribble> Pooled mining - Bitcoin: <https://en.bitcoin.it/wiki/Pooled_mining>; Comparison of mining pools - Bitcoin: <https://en.bitcoin.it/wiki/Comparison_of_mining_pools>; Mining pool reward FAQ - Bitcoin: <https://en.bitcoin.it/wiki/Mining_pool_reward_FAQ>
+20:36:18 <Vinnie_win> thanks
+20:36:44 <shhh> gmaxwell, as my bank will have funds closely adjusted i could live with a finney attack
+20:36:55 <Luke-Jr> Vinnie_win: a "block" mined at a higher target
+20:37:09 <gmaxwell> shhh: I don't thikn I understood what you were saying there.
+20:37:09 <shhh> if they put that effort into it, and get a miner involved, congrats, take the coins ;)
+20:37:31 <gmaxwell> shhh: people can just purchase mining via gpumax.
+20:37:33 <Vinnie_win> Luke-Jr: I dont really understand. You mean a found hash collision at a higher difficulty?
+20:37:46 <gmaxwell> shhh: and they don't need a miner involved to just broadcast multiple conflicting versions.
+20:37:48 <sipa> Vinnie_win: we don't look for collisions; we look for a preimage
+20:37:56 <shhh> gmaxwell, would not make much sense for 0.1BTC max bets ... :)
+20:37:59 <sipa> Vinnie_win: and higher target means lower difficulty
+20:38:25 * Vinnie_win googles
+20:38:45 <gmaxwell> shhh: It's O(1) effort to reverse any number of unconfirmed transactions (well, up to the size of the block you generate)
+20:38:49 <sipa> Vinnie_win: a collision is looking for two different inputs with the same hash
+20:38:59 <sipa> Vinnie_win: a preimage is looing for one input that has a given hash
+20:39:13 <Vinnie_win> sipa: So a share is a piece of data which, when hashed, has a certain number of zeroes in the result (defined by the difficulty)
+20:39:21 <sipa> Vinnie_win: yes
+20:39:23 <gmaxwell> shhh: Why not a regular deposit/withdraw site?  If you want instant payments you could still do that— and you could also accept mtgox codes.
+20:39:33 <sipa> Vinnie_win: it's an almost-valid block
+20:39:42 <Vinnie_win> sipa: How much lower than the difficulty does it go? Is it always 32 bits of zeroes?
+20:39:56 <sipa> Vinnie_win: shares are typically +- difficulty 1
+20:40:07 <sipa> which means 32 bits of zeroes
+20:40:14 <shhh>  gmaxwell
+20:40:19 <gmaxwell> Vinnie_win: some miners can't do less than difficulty 1.
+20:40:24 <sipa> (not exactly though, as difficulty 1 is 0x00000000FFFF0000....)
+20:40:31 <shhh> so one should rob satoshi dice ? ;)
+20:40:55 <Vinnie_win> sipa: I see. So along the way to trying to solve a block, shares are produced according to the distribution of the hash function and they serve as proof that you did work
+20:41:04 <sipa> Vinnie_win: exactly
+20:41:26 <Vinnie_win> sipa: I thought that pool servers kept the block contents secret, and only transmitted a partial hash to miners
+20:41:32 <sipa> Vinnie_win: and pools use different formulas to use those shares to determine the distribution of income from shares that match the actual target, and thus result in real income
+20:41:46 <Vinnie_win> sipa: i.e. there's no way for a miner in a pool to produce the solved block when they find a preimage
+20:41:54 <Vinnie_win> sipa: Yes, I"m reading the paper from Meni
+20:42:06 <sipa> Vinnie_win: indeed, most pools only send the header info, and not the transactions used to create it
+20:42:11 <gmaxwell> Vinnie_win: No. thats not how pool security works. (it might be true in some cases that the miner can't; but thats not what makes it secure)
+20:42:22 <sipa> what gmaxwell says
+20:42:24 <Vinnie_win> What stops a miner from submitting the block themselves, if they solve it
+20:42:39 <sipa> they can
+20:42:42 <kjj_> uh, the coinbase isn't for their wallet, so there is no point
+20:42:44 <sipa> if they had the data
+20:42:44 <Vinnie_win> the address in the header pays the pool operator?
+20:42:53 <sipa> Vinnie_win: not the header, but the coinbase
+20:43:11 <sipa> but indeed, you need to decide the destination of the subsidy before starting to mine
+20:43:23 <sipa> as that is encoded in the block itself, and influences the hash
+20:43:25 <Vinnie_win> I see
+20:43:50 <Vinnie_win> how does p2pool work? Doesn't there need to be a central authority to handle the payouts?
+20:44:07 <sipa> no, it uses a coinbase that pays out everyone
+20:44:14 <sipa> and everyone agrees how that payout should happen
+20:44:28 <sipa> so they can see shares by others that have the correct payouts
+20:44:30 <Luke-Jr> Vinnie_win: it uses PPLNS while adjusting share target to make an effective minimum payout
+20:44:58 <Vinnie_win> How does everyone agree on the same set of transactions to include
+20:45:03 <kjj_> they don't
+20:45:05 <Luke-Jr> they don't need to
+20:45:12 <kjj_> each node has full autonomy except on the coinbase
+20:45:16 <gmaxwell> p2pool uses basically the same consensus algorithim to agree on what the payouts are, and miners then build blocks according to that. Attempted blocks that paid out correctly are accepted by peers as evidence of work, which gets them included in the consensus payout.
+20:45:31 <gmaxwell> er. same consensus algorithim as bitcoin.
+20:45:46 <sipa> meh. gitian build of leveldb failed
+20:45:52 <Vinnie_win> Thanks for enlightening me
+20:45:58 <gmaxwell> The shares form a chain, each extending the last, and the longest valid sharechain is the agreed one.
+20:47:19 <Vinnie_win> is there a doc that explains how p2pool works
+20:48:03 <gmaxwell> https://en.bitcoin.it/wiki/P2Pool
+20:48:18 <Vinnie_win> oh...p2pool has its own blockchain ??
+20:48:29 <sipa> yup
+20:48:43 <gmaxwell> 'sharechain' really, but whatever you want to call it. :P
+20:49:07 <Vinnie_win> And all participants see the chain so they can validate the contents of the coinbase of a solved block
+20:51:25 <MC-Eeepc> https://en.bitcoin.it/wiki/Scalability is this page been updated anytime recently
+20:52:13 <gmaxwell> There were a bunch of things added to it that TD fobbed off onto the talk page.
+20:52:28 <gmaxwell> (perhaps I shouldn't complain, I'm certantly guilty of that myself :P )
+20:52:50 <sipa> last change seems to be at july 28
+20:55:49 <MC-Eeepc> fairly recent
+20:56:10 <sipa> TD wanted to update the page, afaik
+20:56:28 <TD> yes
+20:56:42 <sipa> leveldb's makefile insists on using -std=c++0x for windows
+20:56:53 <sipa> i wonder why
+20:57:10 <sipa> (gitian's gcc doesn't support that yet, ancient beast)
+20:58:13 <Luke-Jr> (future gccs probably won't support that either, since it's c++11 :p)
+20:59:01 <shhh> why does bitcoins makefile.unix have -ldl ?
+20:59:30 <shhh> libdl == linux only
+21:00:13 <sipa> patches welcome, but linux is currently the only maintained platform for which makefile.unix is used
+21:01:15 <shhh> oh i see, i can do solaris and free/openbsd have it running there
+21:01:22 <MC-Eeepc> Vector76 attack
+21:01:22 <MC-Eeepc> Also referred to as a one-confirmation attack, is a combination of the race attack and the Finney attack such that a transaction that even has one confirmation can still be dobule-spent.
+21:01:27 <MC-Eeepc> FUCK
+21:02:18 <sipa> shhh: afaik 0.7.0rc1 compiles without problems on some bsd at least
+21:02:45 <gmaxwell> shhh: libdl is not 'linux only', e.g. it's how you get dlopen in solaris oo.
+21:02:46 <shhh> sipa, does not on freebsd and openbsd, had to remove -ldl :)
+21:08:53 <Luke-Jr> shhh: you can be the new BSD maintainer! :P
+21:09:03 <Luke-Jr> shhh: hint: there's some code commented because it needs testing on BSD first
+21:10:39 <shhh> Luke-Jr, there is a macosx maintainer already ? i could do that too ;)
+21:11:16 <Luke-Jr> shhh: Mac != BSD
+21:11:33 <shhh> luke, got osx here, and earn my money on it
+21:11:42 <shhh> osx is closer to freebsd as you might think ;)
+21:11:52 <sipa> gavin is OSX maintainer currently
+21:12:18 <shhh> i see, maybe i can look into the osx stuff which was done, some things should be recycleable for freebsd
+21:13:06 <Luke-Jr> shhh: I'm aware of the myth that OSX and FreeBSD are closely related.
+21:13:52 <sipa> well OSX and BSD are definitely more closely related than any other combination of two platforms from the list (Windows,Linux,OSX,BSD)
+21:14:30 <sipa> let's keep it at that
+21:15:29 * Luke-Jr thinks Linux and BSD are closer, but meh
+21:31:16 <shhh> actually OSX is more closely related to older versions of freebsd
+21:31:51 <shhh> atleast from the unixish side of things , the mach side is a different story
+21:33:01 <Luke-Jr> shhh: older versions, as in before it was FreeBSD at all ;)
+21:33:21 <shhh> no, as in FreeBSD 4
+21:33:22 <Luke-Jr> you could just as well say FreeBSD is based on OSX
+21:33:30 <shhh> but they retrofitted a lot of things
+21:33:57 <shhh> OSX is not based on FreeBSD , its mach and FreeBSD used for its unix compatibility layer
+21:34:28 <shhh> the BSD part runs as task inside the mach kernel
+21:37:21 <shhh> one can even patch the bsd part runtime by using mach_write on the bsd task to modify its memory ;)
+21:54:52 <gmaxwell> BlueMatt: https://github.com/blog/1227-commit-status-api
+21:55:57 <BlueMatt> gmaxwell: nice, does gavinandresen wanna hook BitcoinPullTester up with whatever permissions are required to set that flag?
+21:56:53 <BlueMatt> or can you do that?
+22:01:39 <gmaxwell> BlueMatt: I _think_ anyone who can commit can create an auth.
+22:02:02 <BlueMatt> well, BitcoinPullTester cant ;)
+22:02:54 <gmaxwell> Right, I'm looking.
+22:04:11 <sipa> \o/ leveldb windows gitian build
+22:04:44 <sipa> BlueMatt: how hard would it be to make the gitian windows build start using that more recent g++?
+22:05:01 <sipa> wumpus said something about a more recent one being available in another packages
+22:05:26 <BlueMatt> not very, would have to s/i586-mingw32msvc-/w64-something.../ and upgrade to 12.04, but that shouldnt be bad
+22:05:55 <BlueMatt> i686-w64-mingw32- is what it is on my system
+22:06:04 <sipa> right, moving to 12.04 is not a problem for the windows builds
+22:06:08 <BlueMatt> yep
+22:06:34 <sipa> right now i had to manually hack some leveldb-win code, as it relied on -std=c++0x
+22:08:15 <BlueMatt> gmaxwell: hmm...it may only be possible to limit it further with oath...which Im much too lazy to set up for pull tester...you are welcome to do that part if you want (Ill send you the script)
+22:08:52 <gmaxwell> it looks like the oauth stuff is required to use the api at all.
+22:09:03 <BlueMatt> its not (but they want you to think it is)
+22:09:11 <BlueMatt> you can use regular http auth if you are lazy
+22:10:17 <gmaxwell> BlueMatt: hm. bleh. I'd prefer to not leave my own authentication keys online for it to run either. Kinda annoying.
+22:11:44 <BlueMatt> yea...
+22:15:06 <gmaxwell> maybe it's possible to authorize an account with only that? I don't have permissions to see those setting on the bitcoin repo, I think.
+22:15:27 <BlueMatt> yea, that would be best, I think...have to ask gavinandresen
+22:37:18 <sipa> MC-Eeepc: http://bitcoin.sipa.be/builds/ultraprune/0.7.0rc1-81-g33a92bf/
+22:37:29 <sipa> (no guarantees)
+22:37:54 <MC-Eeepc> whats different in this one
+22:38:11 <sipa> leveldb instead of bdb, mostly
+22:38:15 <sipa> and some bugfixes
+22:38:34 <MC-Eeepc> so this is ldb and ultraprune?
+22:38:39 <sipa> yes
+22:42:36 <MC-Eeepc> welp its downloading
+22:46:54 <MC-Eeepc> seems like this database work is going faster than expected
+22:49:37 <shhh> how is the txid generated ?
+22:49:58 <sipa> it's the double-SHA256 of the tx data
+22:52:12 <shhh> so if one would want his txid to have a specific criteria he could just do slight variations of txdata
+22:52:29 <sipa> what criteria?
+22:52:40 <gmaxwell> sipa: stop helping the spammer.
+22:52:41 <gmaxwell> :P
+22:53:01 <gmaxwell> https://github.com/bitcoin/bitcoin/issues/1783 < bleh
+22:53:08 <shhh> i just thought that dice site might cheat
+22:53:25 <sipa> shhh: they use a secret that's revealed afterwards
+22:53:45 <shhh> yeah they have it
+22:53:52 <shhh> so the know if a txid would win or loose
+22:54:05 <sipa> yes
+22:54:09 <sipa> of course
+22:54:25 <sipa> gmaxwell: yes, i'm afraid of that when people go mass-upgrading to 0.7.0
+22:54:26 <shhh> therefore they could have a box with a client sitting somewere generating tx hashes until one "wins", and only if it wins send it off
+22:54:28 <shhh> ;)
+22:54:41 <sipa> shhh: i don't see how that helps
+22:54:44 <gmaxwell> shhh: sure, or loses.
+22:55:06 <sipa> shhh: it's those that do not have the secret that need to create a transaction that wins
+22:55:10 <sipa> and they don't know the secret
+22:55:29 <sipa> so they can't try multiple tx's
+22:55:51 <shhh> sipa, the satoshi guy have the secret, so they could cheat their own site ? ;)
+22:55:57 <shhh> thus maximize their winnings
+22:56:00 <sipa> what would be the point?
+22:56:09 <sipa> they'd have to pay to gains or losses to themself
+22:56:30 <shhh> they wont loose if they have the secret ?!
+22:56:47 <sipa> i have no idea what you're getting at
+22:57:01 <sipa> you're saying that the quizmaster can always win his own game
+22:57:03 <sipa> Duhh.
+22:57:24 * gmaxwell imagines shhh sitting alone in a padded room, with a penny.. muttering HEADS I WIN, TAILS I WIN. and flipping the coin while laughing manically.
+22:57:24 <shhh> they claim its proveable that they do not cheat their users
+22:57:37 <amiller> they also try to steer people to a particular item
+22:57:41 <sipa> shhh: afterwards, yes
+22:57:44 <amiller> the biggest payoff one
+22:57:49 <sipa> shhh: they could cheat for one day
+22:57:52 <amiller> that would be the only one to try to win at
+22:57:59 <sipa> and i guess that afterwards they'd be out of business
+22:58:04 <shhh> sipa, they could cheat forever ...
+22:58:12 <sipa> how so?
+22:58:33 <sipa> yes they can create as many winning bets as they want against their own system
+22:58:36 <sipa> who cares?
+22:58:54 <sipa> that is in no way cheating its users
+22:59:05 <gmaxwell> Or losing, for that matter.
+22:59:14 <gmaxwell> Which might be cheating their investors but not the users.
+22:59:21 <sipa> (except nicer statistics to show, but they might already be doing that now)
+22:59:47 <shhh> Guest73506:50 versus 51:49 can be a lot of money
+22:59:55 <shhh> argh
+22:59:56 <gmaxwell> There are some fun things; e.g. they could use the malleability of transactions to convert winners to losers.
+23:00:05 <gmaxwell> but that would leave evidence.
+23:00:24 <gmaxwell> they could also simply guess which users won't notice and then simply not pay some of those.
+23:03:38 <shhh> looks like someone is already trying to trick them , they just had a lot of 0.001 bets on "less than 1" , still unconfirmed ...
+23:03:45 <shhh> ;)
+23:05:24 <sipa> why is that an attack?
+23:05:30 <sipa> sounds more like a fool...
+23:06:11 <shhh> because its an hour ago and all those 50 something transactions are not included in the blockchain
+23:06:15 <shhh> 4 of them are
+23:06:16 <shhh> hehe
+23:06:19 <sipa> so?
+23:07:06 <gmaxwell> shhh: a number (who knows how many?) miners and nodes won't relay or mine those transactions.
+23:07:32 <gmaxwell> There are patches floating around to block them, and some people run them. Some who aren't blocking them entirely deprioritize them.
+23:08:05 <shhh> i see
+23:08:47 <shhh> is that really a good solution ? filtering or depriorzing selected payments ?
+23:08:57 <gmaxwell> No, its not.
+23:09:09 <gmaxwell> But, the world is full of adhoc solutions.
+23:09:38 <gmaxwell> It doesn't have to be completely effective to help improve transaction processing time for the bulk of regular transactions that actually _care_ about their processing time.
+23:10:30 <gmaxwell> My personal preference is to depriortize based on repeated address use, so that implicitly standing relationships that repeat addresses are treated with the lower priority they probably need.
+23:10:39 <gmaxwell> But I think I'm roughly alone on that one.
+23:10:45 <doublec> why is repeated address use bad?
+23:11:02 <doublec> I'm surprised they don't do a deal with a friendly miner and just relay their transactions through them
+23:11:24 <gmaxwell> doublec: hm, it's not _bad_
+23:11:38 <gmaxwell> You don't understand me at all if you're thinking in terms of good and bad.
+23:11:44 <gmaxwell> :(
+23:12:07 <doublec> well by "depriortize" I'm assuming those are "less good"
+23:12:17 <doublec> or less important
+23:12:23 <sipa> no, rather "less interested in priority"
+23:12:25 <doublec> I'm wondering why repeated address use is an indicator of that
+23:12:50 <sipa> also, i do think repeated address use should be discouraged, but that's quite independent from this issue
+23:13:01 <doublec> or is it just that the services your interested in de-prioritzing do that
+23:13:01 <gmaxwell> Repeated address reuse generally indicates that either there is a standing relationship (fast confirmations aren't needed), OR that the communications between parties are one-way (again, fast confirmations are not needed)
+23:13:24 <doublec> ok, thanks
+23:15:00 <shhh> gmaxwell, will still be just a workaround, they could just generate a new address for every pageview of the website ?
+23:15:11 <fiesh> isnt's satoshi dice susceptible to a Finney attack?  It immedaitely tells if an, even unconfirmed, transaction has won or lost, no?
+23:15:20 <gmaxwell> Another way of looking at it is that, absent meaningful fees— we'd like to give all the currently active users equal access to the available capacity.  You normally can't tell if two txn are the same person or not, but when there is address reuse people are voluntarily telling you that they're the same partys.
+23:15:45 <sipa> makes sense
+23:15:48 <gmaxwell> shhh: sure but I don't think they would? why would they? They'd still get confirmed, it would just tend to take a bit longer, filling in slack space in the capacity.
+23:16:50 <sipa> MC-Eeepc: by the way, what was your hardware again, and how fast is it going?
+23:16:56 <shhh> gmaxwell, if they still get confirmed it makes sense, if they wont get confirmed at all ...
+23:17:09 <doublec> gmaxwell: that's a good explanation, thanks
+23:17:34 <fiesh> hmm no that doesn't help actually, don't think it is
+23:17:37 <gmaxwell> I don't propose it as a way to "fight dice"— I don't care to fight it, I don't dislike it fundimentally or anything like that— I just want to mitigate the harm on all the other users. And I expect that the operator would support that too.
+23:17:58 <sipa> fiesh: since they use the coins sent to them in payouts, a finney attack would also invalidate the payouts you got
+23:18:11 <fiesh> sipa: yes, just realized that myself, thanks
+23:18:11 <sipa> (and probably payouts of others too...)
+23:18:13 <shhh> gmaxwell, actually dice might improve things midterm ...
+23:18:36 <gmaxwell> shhh: it does not.
+23:18:56 <MC-Eeepc> atom 1.6 2gb rams
+23:19:08 <shhh> then something is fundamently flawed if it cant cope with it
+23:19:18 <MC-Eeepc> its going about 25k blocks since you posted the link
+23:19:20 <gmaxwell> shhh: nonsense.
+23:19:40 <sipa> MC-Eeepc: and storage is on a USB stick?
+23:19:52 <MC-Eeepc> yes, slow as shit usb stick
+23:20:36 <sipa> MC-Eeepc: to minimize impact of network delays, you can try to -addnode or -connect to a known fast node
+23:20:40 <gmaxwell> shhh: is democracy fundimentally flawed if it can't surivive every voter being assassinated by ninjas?  Why not? No amount of smart ballot design can stop ninja stars.  A system is more than its most simple technical rules.
+23:21:16 <amiller> what's the largest size payout that satoshi dice has ever made?
+23:21:36 <gmaxwell> amiller: who knows?
+23:21:37 <sipa> shhh: i assume you're referring to "the load SD generates forces the software to be improved" ?
+23:22:21 <MC-Eeepc> i dont think network delays are slowing me down
+23:22:41 <sipa> MC-Eeepc: maybe not
+23:22:45 <gmaxwell> MC-Eeepc: hows it going now? Faster than the prior attempt?
+23:23:04 <midnightmagic> +1 ninjas and pirates
+23:23:08 * midnightmagic is sorry for that one
+23:23:14 <MC-Eeepc> seems to be i think
+23:23:23 <MC-Eeepc> cant really remember what it was doing last time
+23:23:30 <gmaxwell> amiller: I should clarify my who-knows. That stats thread probably has the largest transaction... but it's not clear what it means: as shhh pointed out before, they could just have been playing themselves.
+23:23:32 <MC-Eeepc> seems to be about 20 blox second atm
+23:24:05 <sipa> I just synced 193k blocks from the internet (from a fixed fast node, though) in 23 minutes
+23:24:19 <amiller> they're probably putting most of their effort into playing against themselves at the highest value
+23:24:26 <sipa> so even in that setting, the network delay *outweighs* importing time
+23:24:40 <sipa> (as doing the same from a local disk took 10 minutes)
+23:25:06 <gmaxwell> amiller: there was a very odd statistical difference in the payoff rates of large vs small bets previously.. that appeared to go away after people pointed it out and said wtf.
+23:25:51 <gmaxwell> amiller: dooglus said he was wondering at one point if they weren't intentionally losing against themselves to make the service look more attractive.
+23:26:10 <amiller> then why don't they lose to themselves at the highest level
+23:27:12 <MC-Eeepc> you shouldnt beckmark it to 193k
+23:27:28 <MC-Eeepc> that relies on the checkpoint doesnt it
+23:27:39 <MC-Eeepc> checkpoints are merely a necessary evil
+23:27:54 <sipa> yes, but afterwards the speed is dominated by sig checking
+23:28:07 <gmaxwell> which is interesting and all, but not the stuff being changed here.
+23:28:08 <sipa> so there isn't much the benchmark anymore
+23:28:29 <MC-Eeepc> so cpu bound instead of i/o bound?
+23:28:42 <gmaxwell> (and plus sigchecking is artifically slow at the moment because it's single threaded and synchronous with other activity)
+23:29:05 <MC-Eeepc> my cpu usage was about zero for the last 50k blox last time
+23:29:06 <sipa> indeed, parallel sigchecking may make things a lot more interesting
+23:29:25 <sipa> MC-Eeepc: in your case it's most certainly IO bound
+23:29:43 <MC-Eeepc> for sure
+23:30:06 <sipa> gmaxwell: i wonder whether we'll even need the no-sig-check-before-checkpoint rule when all CPUs are fully quadcore and we add Hal's improved ECDSA code
+23:30:26 <sipa> the sig check time would be very close to raw import time without sigchecking
+23:30:53 <MC-Eeepc> theres no way to use the crypto logic on newer chips for ecdsa right
+23:30:56 <gmaxwell> I don't think we will.. dunno. My impression was that we mostly got it because we were sort of grasping at why it was slow and it was all gavin found at first that helped at all.
+23:31:07 <gavinandresen> RE: sigchecking: I bet it'd be easy to write a -spotchecksigs=n argument, to only check (probabilistically) 1-out-of-n accepted-in-the-blockchain signatures.  I might even use that myself....
+23:32:10 <gmaxwell> gavinandresen: yea, thats really what I think we should do. And really we could default it to something like 1:1000 and not make any visible impact but have the certificational strength that all particiants are really checking with high probablity.
+23:32:12 <gavinandresen> actually, -spotchecktransactions is what we want, just assume the whole transaction is valid
+23:33:02 <gavinandresen> 1:10 would give 10x speedup, that would be a good place to start.  Might want some special cases, like always check the coinbase
+23:33:03 <sipa> well, if you accept transactions, you probably want sigchecks a few levels deep in the ancestry of incoming transactions
+23:33:30 <sipa> and if you mine, you probably want to check everything
+23:33:38 <gmaxwell> ah, you mean for recent blocks too. meh. I'd rather go in the direction of provisional acceptance in that case.
+23:33:55 <gmaxwell> E.g. you accept right away, but check in the background, then retrospectively reject the block if it fails.
+23:34:08 <gavinandresen> I meant in the case of catching up from the last checkpoint.  Transactions on the wire aught to be checked before relaying
+23:34:08 <gmaxwell> So long as you can catch up eventually then they all get checked.
+23:34:28 <gavinandresen> Smarter relaying code aught to be written, though...
+23:34:54 * sipa has long since wondered whether 'aught' is english, and whether it means the same thing as 'ought'
+23:34:56 <gavinandresen> e.g. use transaction priority and fees to throttle transaction relaying
+23:35:39 <gavinandresen> hey, wow, it is ought....
+23:35:46 <gavinandresen> aught is something completely different!
+23:36:06 <gavinandresen> I ought to have known that
+23:36:09 <ErnestoJuarell> How would I got about getting this kind of data? http://blockchain.info/address/1BD1BFcK3tuA48u7Bu2CAdCm8acfAubbQY?format=json
+23:36:11 <MC-Eeepc> aught means nothing
+23:36:18 <MC-Eeepc> zero
+23:36:21 <ErnestoJuarell> directly from the chain
+23:36:35 <midnightmagic> MC-Eeepc: Or "anything".
+23:36:50 <MC-Eeepc> sipa whats your expected benefit from adding leveldb
+23:36:55 <gmaxwell> ErnestoJuarell: getrawtransaction <txid> 1
+23:37:01 <sipa> MC-Eeepc: in your case: a lot
+23:37:19 <gavinandresen> ErnestoJuarell: ... but you'll need an index of <address> to <txid>
+23:37:34 <gavinandresen> ErnestoJuarell: or you'll need to iterate over every transaction in every block.
+23:37:44 <ErnestoJuarell> so those sites analyzed the blockchain and built a db?
+23:37:49 <gavinandresen> yup
+23:38:07 <sipa> gavinandresen: after ultraprune/leveldb are out of the way, i want to split off a coins.* and blktree.* (and potentially) mempool.* from main, and then do reverse-headers sync (sync blocktree instead of blocks, and then have a process fetch blocks along the best known chain through the tree)
+23:38:18 <gavinandresen> sipa: excellent!
+23:38:58 <midnightmagic> ErnestoJuarell: The "relayed by" is something which requires universal connectivity, or a nearly-perfect map of the network.
+23:39:24 <sipa> gavinandresen: i think that will simplify a lot (like preview relaying, and parallel sigchecking)
+23:39:27 <midnightmagic> .. which of course is going to piss some people off who will then work hard to frustrate your efforts. :)
+23:39:36 <sipa> as processing of blocks can happen in stages in separate threads
+23:39:39 <gavinandresen> I have been eavesdropping on gmaxwell's concerns about blockchain stability, though. I think ideally we'd have a "for miners" fork and a "for users" fork.  And a library in between.
+23:40:26 <sipa> i like the "turbo edition" nomenclature
+23:40:28 <gavinandresen> (when I say miners I really mean solo miners and pools)
+23:41:28 <gmaxwell> we could, if we wanted to be paternalistic enough, disable getwork and getblocktemplate... though I don't know that it would be required.
+23:41:46 <MC-Eeepc> sipa what is it about my case that should benefit so much?
+23:41:57 <sipa> MC-Eeepc: you have horrible I/O
+23:42:17 <MC-Eeepc> ldb is good for shit storage?
+23:42:17 <sipa> (which I guess in this setting is a compliment, because it makes you a very interesting test case)
+23:42:36 <sipa> quite good; but BDB is terrible at I/O whatsoever :)
+23:42:38 <gmaxwell> It seems to perform a lot less IO for a given amount of work, compared to BDB.
+23:43:02 <eian> can somone hit me with jgarzik's py node github project?
+23:43:06 <MC-Eeepc> this usb benchmarked at like 3mbs sequential and like 0.1mbs 4k random
+23:43:12 <gmaxwell> https://github.com/jgarzik/pynode
+23:43:15 <eian> thanks
+23:44:06 <MC-Eeepc> oh incase youre interested ive accidentally knockd the drive out of the port about 3 times now, and it didnt corrupt the db
+23:44:07 <sipa> MC-Eeepc: is that 3 megabyte per second, 3 megabit per second, 3 mebibyte per second, 3 millibitsecond?
+23:44:20 <MC-Eeepc> MB
+23:44:20 <sipa> MC-Eeepc: that's indeed very interesting to know!
+23:44:47 <sipa> MC-Eeepc: it seems LevelDB does a lot more sequential writing than BDB
+23:45:10 <sipa> ;;bc,blocks
+23:45:11 <gribble> 197247
+23:45:33 <MC-Eeepc> 50k blox now
+23:46:43 <sipa> i did a full sync from network here in 45 minutes now
+23:47:23 <MC-Eeepc> are there efficiencies to gain on the network side
+23:47:32 <BlueMattBot> Yippie, build fixed!
+23:47:33 <BlueMattBot> Project Bitcoin build #56: FIXED in 6 hr 28 min: http://jenkins.bluematt.me/job/Bitcoin/56/
+23:47:37 <sipa> mostly parallellizing things
+23:47:45 <gmaxwell> MC-Eeepc: yup, — though mostly not for you.
+23:48:09 <gmaxwell> your problems sound purely IO related, but people with sane storage need network improvements next.
+23:48:50 <MC-Eeepc> im only running it on this for shits and giggles
+23:49:03 <gmaxwell> not getting stuck until the next block would help everyone though... and better load balancing would allow us to add rate limiting, which would make some people much happier.
+23:49:13 <MC-Eeepc> useful to have some edge cases for testing eh
+23:50:22 <sipa> MC-Eeepc: i really like you ripping out the USB stick from the computer :)
+23:51:17 <MC-Eeepc> lol im just bumping it with my hand and shit is disconnecting
+23:51:23 <MC-Eeepc> shitty port
+23:53:49 <MC-Eeepc> when it gets to 100k ill do it again

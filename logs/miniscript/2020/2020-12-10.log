@@ -1,0 +1,182 @@
+01:00 <sanket1729> darosior: you are right, that was some legacy code which we had earlier. There should be no conditional sighash check. 
+01:00 <sanket1729> in the first part, because the same check is done later
+01:03 <sanket1729> I have a PR for integration tests which tests satisfier against bitcoin core consensus and standard rules. The issue that we cannot check again libbitcoinconsensus because it does not expose standardness rule
+01:03 <sanket1729> Maybe, there is no harm to check only consensus rules there. andytoshi how do you feel about adding libbitcoinconsensus dependancy
+01:05 <andytoshi> we can add it as a dev-dependency
+01:06 <andytoshi> i'm surprised that libbitcoinconsensus does not expose standardness flags
+01:06 <andytoshi> it would almost be extra effort for it to not..
+01:06 <sipa> it's intentional
+01:06 <andytoshi> ah hmm
+01:06 <sipa> but there has been discussion about exposing standardness as well
+01:07 <sipa> the problem is that it's inherently incomplete
+01:07 <sipa> it can't observe mempool condtions etc
+01:07 <andytoshi> yeah fair enough
+01:18 <sipa> or rather, standardness on its own is only relevant to the extent it's an approximation of relayability... and that is inherently incomplete without actually asking a network-connected node
+01:24 <sanket1729> andytoshi: I think darosior was suggesting doing the actual check in while do the interpreter check and not a test/dev-dependancy.
+01:34 <andytoshi> lol absolutely not
+01:35 <andytoshi> the point of rust miniscript is that we can work with script without linking into core's script interpreter
+02:12 <sanket1729> I also pushed 204 when can be included in the patch release
+02:35 <andytoshi> nice
+02:36 <andytoshi> can you use tree.args.is_empty() rather than tree.args.len() == 9
+02:36 <andytoshi> == 0 rather :P
+02:37 <sanket1729> cool
+02:38 <sanket1729> done.waiting CI
+02:39 <andytoshi> cool. i also need to run some checks locally ... just reading the psbt commit now
+02:39 <andytoshi> having trouble seeing what you did here
+02:39 <andytoshi> oh, it looks like the old logic didn't default to sighash_all?
+02:41 <andytoshi> lol weird that you can have a sighash flag on the sig itself, and that there's also a psbt field for it
+02:41 <sipa> the psbt field is a suggestion for signers what sighash flag to use
+02:42 <andytoshi> ah!
+02:42 <sipa> it's kind of pointless i think
+02:42 <andytoshi> yeah, ok, but that makes sense as a purpose
+02:42 <andytoshi> even if it's unclear that it's useful for any real protocol
+02:42 <andytoshi> and bip174 does indeed say that you should refuse to use sigs that don't match the psbt field
+02:42 <andytoshi> so it's a bit more than a suggestion
+02:44 <andytoshi> and i think you can jam a psbt by putting bogus sighash flags for everyone's signatures, then getting a Combiner to combine it with the psbt
+02:44 <andytoshi> this is out of scope for this particular rust-miniscript PR, which i think is correct
+02:44 <andytoshi> but it mildly concerns me
+04:03 <sanket1729> yeah, I also found it a bit restricting because you cannot different sigs with different sighash flags for the same input. I don't know why one would do it, but it does not much sense in rejecting those
+05:01 <andytoshi> i suspect this came from a workflow andy was thinking about before psbt had real-world usage
+09:55 <darosior> Agree that it's weird: for example if it's set for HTLC transactions in Lightning (signed with ACP | SINGLE by your peer) you would not be able to attach your ALL sig with a spec-compliant PSBT finalizer
+10:35 <darosior> We had a regression with the bounds checks.... I could just compile succesfully a 170-of-170 multisig..
+10:36 <darosior> So that's a bug in the max_witness_elements computation, it's "73" for 170 pubkeys .. 
+10:36 <darosior> Oh and 3 for 100 lol
+10:37 <darosior> At 99 it comes back to 100 
+11:02 <darosior> Bisected to 60edd01374651c54e973db072c8436cc8a51271b
+11:56 <darosior> sanket1729: do you have an input on the above ? Been debugging for some time but can't make sense out of it. Starting from https://github.com/rust-bitcoin/rust-miniscript/commit/60edd01374651c54e973db072c8436cc8a51271b satisfaction cost tests are voided as it seems to restart at 0 once it reaches the limit....
+11:56 <darosior> Can provide a testcase
+11:57 <darosior> Actually i should upstream all my limitations testing to avoid this..
+11:58 <sanket1729> > <darosior> So that's a bug in the max_witness_elements computation, it's "73" for 170 pubkeys .. 
+11:59 <sanket1729> huh interesting
+12:03 <sanket1729> Which ScriptContext are you are operating in?
+12:06 <darosior> Segwit
+12:06 <darosior> Working on a test case for you to reproduce
+12:07 <darosior> I don't get how this commit broke it. First thought it was because of check_frag_validity() removal, but it's not
+12:08 <darosior> afaict
+12:08 <sanket1729> this commit does rearrange some thing
+12:19 <sanket1729> I am confused, how could you compile a 170 of 170. Won't you need a initial stack of atleast 170 elements?
+12:19 <sanket1729> Ah. you were not able to compile that before and now you are able to
+12:20 <sanket1729> darosior, I can reproduce it locally
+12:20 <sanket1729> looking into debuggin it
+12:22 <darosior> Yeah, my "bisect good" is eb5e04b025008da0844f96741a0b16e1fd60d93d
+12:22 <darosior> I'm doing a new bisect with my new testcase..
+12:28 <darosior> Ok, still bisected to 60edd01374651c54e973db072c8436cc8a51271b
+12:28 <sanket1729> figured it out. This is indeed a bug from that commit
+12:28 <darosior> https://github.com/darosior/rust-miniscript/commit/f817405a92cd8b388fd0d437d108beec41b2542b
+12:28 <darosior> Oh what was it ?
+12:28 <sanket1729> check_local_policy_validity() returns Ok() when max_satisfaction_witness_elements is None
+12:28 <sanket1729> It should return Err
+12:28 <darosior> Arrrr
+12:28 <darosior> It slipped through my eyes :'(
+12:30 <sanket1729> I will need to re-review some of other things.
+12:30 <sanket1729> We changed our APIs to return None and documented it
+12:30 <sanket1729> But we did not update our internal code to reflect it
+12:30 <darosior> Ok. Do you want me to make a commit or are you on it? Otherwise you can cherry-pick my test but i'll add more later
+12:31 <sanket1729> Do you more tests that test resource limits?
+12:33 <darosior> Yeah, i have a bunch in my lib: https://github.com/re-vault/revault_tx/blob/ef87fe9182ebda0047001e839beec011cbde1aa3/src/scripts.rs#L453-L631
+12:33 <darosior> Will upstream them :)
+12:33 <sanket1729> Awesome :)
+12:34 <sanket1729> So, all the APIs have that bug :O 
+12:34 <sanket1729> if let Some(x) = ms.func() 
+12:34 <sanket1729> if func() reutrns None, our check succeeds!
+12:35 <sanket1729> I will add a commit fixing all of those
+12:39 <sanket1729> note to self: This would not have happened if we used Result of Option. 
+12:40 <darosior> Right
+12:40 * darosior grabs the note for himself too
+13:06 <sanket1729> reviewed the codebase for all "if let" short circuits :) and pushed a new commit fixing all incorrect ones(there were 4!) 
+13:13 <darosior> sanket1729: Thanks, still working on the tests and unfortunately.. Your commit does not fix all the bugs
+13:15 <sanket1729> woah!
+13:17 <darosior> https://github.com/darosior/rust-miniscript/commit/2bc9af1d0dc39f65c62ed8bc16ae9d6c6ec9caa3
+13:17 <sanket1729> right
+13:17 <darosior> Oh my comment is wrong
+13:18 <sanket1729> looking into the test
+13:18 <darosior> Actually the number of elements computation was even wrong in https://github.com/darosior/rust-miniscript/commit/eb5e04b025008da0844f96741a0b16e1fd60d93d
+13:19 <darosior> Compilation succeeded with a witscript size of 'Ok(3508)' and 'Ok(Some(3))' elements', src/policy/compiler.rs:1485:9
+13:20 <sanket1729> yikes! I thought the previous commit fixed this. 
+13:20 <darosior> It fixed the max size though
+13:23 <sanket1729> it is using and_n for k=100
+13:23 <sanket1729> probably some bug in and_or
+13:51 <sanket1729> fixed it. Some bug in andor where we swapped out b and c
+13:51 <sanket1729> it's meant to (a and b) or c 
+13:53 <darosior> Nice :D
+13:53 <darosior> So we have the test case for this one, but i'm still struggling to produce a Miniscript where the witscript size > 3600 but number of sat wit elements is < 100
+14:00 <darosior> Got one :tada: thresh(49, vec![pubkey; 98])
+14:01 <sanket1729> it may exceed opcodes :P
+14:01 <darosior> 😭
+14:04 <sanket1729> I think it is possible to it with thresh(2, thresh(75, vec![p;, 75]), thresh(75, vec![pk, 75]))
+14:04 <sanket1729> or(thresh(75, vec![p;, 75]), thresh(75, vec![pk, 75]))
+14:05 <sanket1729> The idea is thresh(75, vec![pk; 75]) to be chain of and_v
+14:06 <darosior> Yeah because i was breaking the number of opcodes .. But it was compiling lolg
+14:06 <darosior> Ttying your suggestion now
+14:07 <darosior> Hmmm but thresh(2, [75 keys], [75 keys]) breaks n of wit elements
+14:07 <darosior> Oh you proposed "Or"
+14:13 <darosior> Oh nice, that was quite a nice suggestion: 5252 bytes for 77 stack elems
+14:15 <sanket1729> perfect. If andytoshi is up we can do yet another patch release :P
+14:23 <andytoshi> lol i'm up
+14:23 <andytoshi> lemme read the scrollback here
+14:25 <andytoshi> lol gross
+14:26 <andytoshi> +1 on "we should've used Result" :P oh well
+14:26 <andytoshi> sanket1729: is this actually a patch release?
+14:27 <andytoshi> does it touch public apis?
+14:27 <darosior> Rebasing my branch on your last fixes, let's see :)
+14:28 <sanket1729> it does not touch any APIs. changes the locality rules which were incorrect previously. 
+14:29 <sanket1729> also andytoshi: maybe you are a better person to answer this question https://github.com/ElementsProject/elements/pull/949#issuecomment-742550864
+14:32 <andytoshi> yeah, i'll write a reply
+14:38 <andytoshi> i'll write that, then review this PR, then do a patch release
+14:44 <darosior> sanket1729: wait actually now i can't compile an 8-of-9 anymore 😭
+14:46 <darosior> Oh my bad..
+15:20 <andytoshi> replied to dmitry
+15:20 <andytoshi> darosior: lol is this PR good or not?
+15:21 <darosior> andytoshi: Yes it is :)
+15:21 <darosior> See https://github.com/rust-bitcoin/rust-miniscript/pull/207 that tests it
+15:22 <andytoshi> alright, reviewing both now
+15:29 <andytoshi> lolol that our checks had duplicated lines in them
+15:29 <andytoshi> idk how i didn't see that
+15:30 <andytoshi> good catch on the andor thing. ugh this is hard to verify with a human brain
+15:31 <andytoshi> musing on the non-canonical andor dissat though
+15:32 <andytoshi> it may be cheaper to sat a and dissat b, rather than dissat a and c
+15:32 <andytoshi> but i think we have a design rule in miniscrpit that dissats are always non-hassig
+15:35 <andytoshi> oh!, so i guess this code change (estimating the max dissat size) this is fine
+15:36 <andytoshi> there is definitely no reason to look at the max of these two dissatisfactions. we know the "dissat a dissat c" one is always available and will be taken if it's cheapest
+15:36 <andytoshi> and "sat a dissat b" may not be available, so we can't reduce our dissat cost estimation based on it
+16:09 <andytoshi> lol holy shit i cannot keep up with dmitry, just seeing his alloy-generated test vectors now
+16:09 <andytoshi> and i still haven't looked at his alloy ML post
+16:17 <andytoshi> darosior: can you rebase 207
+16:17 <darosior> yup
+16:17 <andytoshi> oh thanks
+16:17 <andytoshi> not a big deal, github is just showing sanket's commits as well which is a bit annoying
+16:18 <andytoshi> and i thought for a moment i'd have to verify they were the same ... but they literally have the same commit IDs. so idk why github is being dumb
+16:21 <andytoshi> cool til that assert_eq! can take a parameterized failure message
+16:21 <darosior> I think you can do a clean merge since the tree is the same ?
+16:22 <darosior> Or a you using the Github UI to merge ?
+16:22 <darosior> Anyways, done
+16:22 <andytoshi> yeah sorry, i was just being dumb
+16:22 <andytoshi> it was a clean merge, my worry was that i'd have to do a tiny bit of extra work to make sure the version of sanket's PR i merged was the same as what you built on
+16:23 <andytoshi> which was lazy of me
+16:24 <darosior> Are you going to do a release today ?
+16:24 <andytoshi> yeah
+16:24 <andytoshi> actually if you could add a commit which bumps the patch version
+16:24 <darosior> Oh i could add a version bump btw..
+16:24 <andytoshi> yeah :)
+16:24 <darosior> :)
+16:25 <darosior> Done
+16:26 <andytoshi> hopefully this weekend i'll be able to write a smarter merge script BTW (or rather, take the one bitcoin core uses)
+16:26 <andytoshi> it's blocked on me generating a new GPG key
+16:26 <andytoshi> which is blocked on me finishing my deterministic rsa key generator to do self-signing
+16:29 <andytoshi> ok, just waiting on CI (on github and my local check-every-commit script)
+16:40 <andytoshi> publishing
+16:41 <andytoshi> done
+16:43 <darosior> Thanks!
+16:44 * darosior is back to finding new bugs downstream
+16:53 <andytoshi> hehe
+23:49 <darosior> SortedMulti is bugged too..
+23:50 <darosior> Wanted to migrate (i still don't really get the rationale, but hey compatibility) so i quickly tested it
+23:50 <darosior> Here is the patch https://0bin.net/paste/gbhNn1nc#JieFsLE0hJ3Uyaxds3WeENBjXlURWk5Olc443TgkjUz
+23:51 <darosior> Here is the output https://0bin.net/paste/0jm+uPpR#Zf063-CHP6hum7XMEJNvTvaoW5mTX+toqDEAb1KQFvz 😭
+23:52 <darosior> It's broken in (at least) two ways:
+23:52 <darosior> - For 98 keys i get a CHECKMULTISIG of 62 (wtf)
+23:52 <darosior> - It compiles to a non-standard (>15) CHECKMULTISIG
+23:53 <darosior> andytoshi, sanket1729: ^
+23:53 <darosior> Looking into it now...
+23:59 <darosior> Sorry, it's just the second point actually.
+23:59 * darosior feels bad for not having checked hex

@@ -1,0 +1,138 @@
+17:50 <elichai2> Hi, I'm working on doing a batch ecdsa recover. currently just batching the `ge->gej` operation using `secp256k1_ge_set_all_gej_var`, can you think of any way to do this *without* requiring scratch space? I think I'
+17:51 <elichai2> *I think it's needed because I can't know how many `secp256k1_gej` I'll need
+17:51 <elichai2> (and we don't have any `secp256k1_gej` in the public API for the user to supply something like that)
+17:51 <elichai2> * `gej->ge`
+17:55 <andytoshi> ISTR there's a way if you're willing to trash your input points
+17:56 <andytoshi> which usually you are, but we have a `const` on it, and there's no other functions that do this
+17:57 <andytoshi> actually i think i did this in my context-cleanup PR? like, i thought i removed `secp256k1_ge_set_all_gej_var` and inlined it so that i'd be able to do this? maybe not..
+18:01 <sipa> you still need scratch space
+18:02 <sipa> your inputs are N inputs and N sigs, your output is N pubkeys
+18:02 <sipa> i don't think you can repurpose any of the input space to store N gejs
+18:02 <elichai2> hmm maybe I could somehow use the output array of `secp256k1_pubkey` as a scratch space?
+18:03 <sipa> pubkey objects are 64 bytes
+18:03 <sipa> gejs are 120 bytes
+18:03 <sipa> (at least)
+18:04 <sipa> oh plus the infinity flag
+18:04 <elichai2> how big can `z` be in reallity? it should be pretty low. is it crazy to use some X bytes on the stack to save the z data?
+18:04 <elichai2> but it will be too hacky
+18:04 <sipa> Z will be a uniformly random field element in practice
+18:05 <sipa> really, just use scratch space
+18:05 <sipa> it's the right tool for the job
+18:05 <elichai2> oh really? ha. ok, than there's no good solution except scratch space
+18:08 <sipa> z3 = x2*z2 - x1*z2^3
+18:08 <sipa> in jacobian addition of (x1,y1) with (x2,y2,z2)
+18:09 <elichai2> sipa: even with scratch space I need to write a new `secp256k1_ge_set_all_gej_var` that writes into a secp256k1_pubkey not a ge, otherwise i'll need ~twice the scratch space
+18:09 <sipa> please don't do that
+18:09 <sipa> if you're going to need scratch space anyway, just use it
+18:10 <sipa> secp256k1_pubkey is only for communication with the outside world, and shouldn't be used anywhere internally
+18:10 <sipa> for the use case of making CMS cheaper, you won't ever have more than 20 keys
+18:11 <sipa> memory usage is not a problem
+18:11 <elichai2> I can have it as a helper function that wraps around the internals of `secp256k1_ge_set_all_gej_var`. But I get your point. I'll just use the scratch space
+18:29 <andytoshi> sipa: the point is that your input and output possibly come from the user so you don't have to worry about how those get allocated
+18:29 <andytoshi> so if you're allowed to trash the input you can store some temp values there
+18:29 <andytoshi> not the whole gej, just some z multiples
+18:29 <andytoshi> we do essentially this during context creation
+18:30 <andytoshi> (it may nonetheless be inappropriate for whatever elichai2 is doing, but it is possible)
+18:30 <andytoshi> oh, no, maybe i'm wrong https://github.com/bitcoin-core/secp256k1/blob/master/src/ecmult_gen_impl.h#L90
+18:31 <andytoshi> oh lol https://github.com/bitcoin-core/secp256k1/blob/master/src/group_impl.h#L136 I was able to repurpose the *output* to avoid the use of temp space
+18:31 <elichai2> andytoshi: in theory if I could trash inputs and use outputs for temp data It might be enough to use no scratch space at all but that's violating the current API (all inputs are const) and it's really weird and overcomplicated
+18:31 <andytoshi> elichai2: now i'm confused as to what you're trying to do
+18:31 <andytoshi> the existing `secp256k1_ge_set_all_gej_var` does not allocate any memory
+18:32 <elichai2> andytoshi: have a function that accepts a list of secp256k1_ecdsa_recoverable_signature and a list of messages as inputs. and a list of secp256k1_pubkey as outputs
+18:32 <elichai2> so I need scratch to allocate the inputs for `secp256k1_ge_set_all_gej_var` (ges and gejs)
+18:33 <andytoshi> oh i see
+18:33 <andytoshi> yeah the scratch space is what you want
+18:34 <andytoshi> (if i was expecting to have millions of keys or something i might do something ugly and layer-violating to avoid this, but i can't imagine you will)
+18:35 <elichai2> is doing `sizeof(*points)` safe for an unintialized `secp256k1_ge *points`? it seems like it shouldn't be safe but maybe sizeof is a special case
+18:35 <andytoshi> yes, the sizeof operator does not evaluate its argument
+18:35 <andytoshi> so that is not actually a pointer dereference
+18:35 <elichai2> ha
+18:36 <andytoshi> so it's safe (but bear in mind it will *not* give you an array length!)
+18:36 <sipa> you can also write sizeof(secp256k1_ge), but both are legal
+18:36 <andytoshi> sizeof(value) is more robust to changes in types, but it's also less idiomatic
+18:36 <andytoshi> you also don't need the parens, but that's really unidiomatic :P
+18:36 <sipa> https://en.cppreference.com/w/c/language/sizeof
+18:37 <sipa> andytoshi: wow, i didn't know that
+18:37 <sipa> and it's even on the page i just linked to
+18:38 <andytoshi> :P i think i read about it on usenet, but I got told off when i tried to use it in a real project
+18:38 <sipa> oh, you do need the parentheses if you're passing a type name
+18:38 <sipa> but don't need them when it's a value
+18:38 <elichai2> I don't like that it looks like a dereference lol, but it is more robust
+18:39 <sipa> elichai2: in any case, the memory needed for an array of N elements of type T is exactly N*sizeof(T)
+18:39 <elichai2> yeah, that's what I did
+18:39 <elichai2> thanks
+20:36 <elichai2> nickler: I see that in your batching tests you do a lot of stuff just to pass the compiler anger about trying to pass non const stuff. is there a way to bypass it, It's really frustrating :/ (doing similiar stuff in my code)
+20:45 <sipa> elichai2: if you have a non-cons5 object of type X, and a const pointer to it, you can aoways access it using (X*)x
+20:48 <sipa> (i don't know the actual code you're referring to)
+20:50 <elichai2> sipa: refering to this: https://github.com/bitcoin-core/secp256k1/pull/558/files#diff-4ad2dd2b8b6840915f8f0e99d18e1dc8R657
+20:50 <elichai2> constructing a `const unsigned char *const *msg32` is not fun.
+20:50 <sipa> cdecl ia your friend
+22:35 <elichai2> hmmm right now it seems to only be 2-3 ums increase per signature
+22:36 <elichai2> (by increase I actually mean decrese lol, it's 2-3 ums faster)
+22:38 <andytoshi> 2-3 µs?
+22:39 <andytoshi> by avoiding some memcpys?
+22:39 <elichai2> yeah heh altough for the max it can sometimes can be big difference, not sure why `ecdsa_recover: min 54.2us / avg 56.6us / max 68.7us            ecdsa_recover_batch: 10: min 50.8us / avg 51.9us / max 53.0us`
+22:39 <elichai2> andytoshi: no, by using `secp256k1_ge_set_all_gej_var`
+22:40 <sipa> that's 50.8us per key?
+22:40 <elichai2> to verify a bunch together
+22:40 <elichai2> sipa: yes. still trying to play with it to make sure i'm not missing anything obvious but yeah
+22:41 <sipa> that sounds far too slow
+22:41 <andytoshi> it should be roughly equal to a sig verification, no
+22:41 <andytoshi> ?
+22:41 <sipa> oh, of course
+22:41 <andytoshi> also a 5µs drop is around what i'd expect for losing a field inversion
+22:41 <elichai2> well it also includes parsing and serializing
+22:41 <sipa> i'm wrong; that sounds perfectly reasonable
+22:42 <sipa> it's still two EC multiplications per key
+22:42 <sipa> it should btw output all recoveries, not just one (up to 4 per sig)
+22:42 <sipa> which will add an extra slowdown
+22:42 <elichai2> yeah, the only low hanging thing is having a condition for if the messages are the same (which I assume is the usual case) then I can optimize a bit
+22:43 <sipa> but what this means is that if you have a 1-of-20 multisig, you only do one recovery, not 20
+22:43 <sipa> but what this means is that if you have a 1-of-20 multisig, you only do one recovery, not 20 sig verifications
+22:45 <elichai2> sipa: hmm we need all four because we don't have the recid?
+22:45 <sipa> indeed
+22:45 <sipa> we have the actual public keys though
+22:46 <elichai2> we could output only two and check the oddness/evenness on the original key
+22:46 <sipa> that's not correct
+22:47 <sipa> the two recoveries are (m/r)G + (s/r)R and (m/r)G - (s/r)R
+22:47 <sipa> they're not each others negations
+22:48 <elichai2> right we negate before we add sorry. hmmm
+22:48 <sipa> but this is not much of a slowdown i think; you compute the G component and the R component separately (instead of using a multi-mult), and then return their sum and difference
+22:48 <elichai2> could this somehow introduce more mellability?
+22:48 <sipa> no, because the result has to exactly match one of the provided public keys
+22:49 <sipa> the only requirement is that we find all possible keys
+22:49 <sipa> and "more malleability"... if the new verification algorithm is in even the slightest way different from the existing one, it's a consensus bug; malleability would be the least of our issues
+22:50 <elichai2> yeah of course, but then every signature is valid with 4 different public keys
+22:50 <elichai2> or 2 for that matter
+22:50 <sipa> it already is.
+22:51 <sipa> that's the reason why recovery needs to return all keys
+22:51 <elichai2> isn't regular ecdsa valid only for 2 keys?
+22:52 <sipa> 2 or 4
+22:52 <sipa> (4 only happens in pathologically constructed cases, it's astronomically unlikely otherwise)
+22:52 <sipa> only when there are two X coordinates that equal r modulo n
+22:54 <sipa> which implies r must be between 0 and p-n (~ 1.27*2^128)
+23:00 <elichai2> hmm
+23:00 <sipa> that's because for idiotic reasons r in ECDSA is a number modulo the group order rather than a field element
+23:01 <sipa> and as the field size is slightly larger than the group order, there can be 2 X coordinates with the same r
+23:02 <elichai2> btw, I can add another condition to the api that if the messages list is length 1 then I reuse eG. curious if that can give a bigger increase
+23:03 <sipa> that sounds like an optimization for later
+23:03 <sipa> it doesn't improve the worst case performance
+23:03 <elichai2> yeah
+23:07 <elichai2> we'll probably lose a precent by not using `secp256k1_ecmult`, but i'll change it to output the whole 4 or just the two quads of (s/r)G?
+23:08 <roconnor> elichai2: are you implementing https://github.com/bitcoin/bitcoin/issues/15621 ?
+23:08 <elichai2> roconnor: yes
+23:09 <sipa> "two quads" ?
+23:09 <roconnor> horray!
+23:09 <elichai2> sipa: I meant the odd+even
+23:09 <elichai2> roconnor: :)
+23:09 <sipa> elichai2: i don't know what you mean, but imho it should return lists of 2 or 4 secp256k1_pubkey objects
+23:10 <elichai2> roconnor: a bit disappointed in the performance increase so far in my tests, (for raw verifying without taking into account the k checks instead of n (in k-of-n))
+23:11 <elichai2> sipa: ok. so I need to ask for 4X list and i'll return a size. I think i'll commit now and continue tomorrow
+23:11 <sipa> elichai2: cool
+23:12 <sipa> elichai2: actually
+23:12 <elichai2> yeah?
+23:12 <sipa> nvm
+23:13 <sipa> elichai2: in any case, #15621 predicts that for n-of-n it won't be a performance win
+23:16 <roconnor> Indeed I expected key recovery for n-of-n to be slightly slower, and I'd consider only using key recovery for k < n.  Of course, these things would need to be benchmarked.
+23:22 <elichai2> roconnor: right now it's ~2-3% faster but I gave a recid, i'll try changing it to input all 4 keys and see the performance
+23:23 <sipa> if it's faster even for n-of-n multisig, we have the problem that we should replace the normal ECDSA verifier with your code :p

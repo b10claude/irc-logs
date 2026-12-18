@@ -1,0 +1,33 @@
+11:56 <roconnor> If congestion control has multiple stages, i.e. multiple paths to realize the same funds, where does bare CTV fit in, as bare CTV has no branches?
+13:53 <jeremyrubin> congestion control doesn't necessarily require that
+13:54 <jeremyrubin> my reasoning was that at the point where you have >1 path, then bare ctv doesn't really matter as much since the segwitv0/v1 overheads are marginally fewer
+21:44 <roconnor> Is this really how threading works in bitcoind?  Don't you end up with a race condition for simply trying to set the m_bip119_cache_synchronizer?
+21:44 <roconnor> maybe this is the wrong channel.
+22:19 <jeremyrubin> roconnor: heh, the code is pretty subtle
+22:19 <jeremyrubin> it's not my first choice on how to implement it, but it was a part of addressing jamesob's feedback on a slight slowdown as well as a bitcoind library barrier preventing using synchro nizers directly
+22:19 <jeremyrubin> to be clear, i'm not super happy with that code, but I do believe it to be correct and safe
+22:20 <jeremyrubin> the thing to recall is there are two modes: single threaded and multithreaded
+22:20 <jeremyrubin> to be safe multithreaded, you *must* pass a multithread safe initialization synchronizer
+22:20 <jeremyrubin> if it's single threaded, then threading is irrelevant 
+22:21 <jeremyrubin> the only place we are multi-threaded is in validation.cpp
+22:22 <jeremyrubin> so the code to look at is https://github.com/bitcoin/bitcoin/blob/2c3f8994c1a5fc97a82f1863ae1161b28b29e0f5/src/validation.cpp#L1664
+22:22 <jeremyrubin> the call once blocks all other calls to call once until the first one finishes, and guarantees all writes are observed when the blocked ones are released
+22:23 <jeremyrubin> https://en.cppreference.com/w/cpp/thread/call_once
+22:24 <jeremyrubin> PrecomputedTransactionData::Init always happens single-threaded before any data is released for multi-threading
+22:25 <jeremyrubin> the code has a single threaded version that emulates call once behavior by deleting the synchronizer after use
+22:25 <jeremyrubin> but that code *should* only be reached from single threaded code, and is therefore safe
+22:25 <jeremyrubin> is this ideal? No
+22:26 <jeremyrubin> However, it should be safe
+22:26 <jeremyrubin> and we have a <author's opinion: stupid> build system rule that prevents use of certain sync primitives like call_once from being used from the interpreter
+22:27 <jeremyrubin> i can't justify the rule, but i also can't really change it either as it would break some targets that it's not clear what the users of them are
+22:27 <jeremyrubin> roconnor: fin
+22:28 <jeremyrubin> tl;dr: run the code in your head in single threaded mode, then run it in your head in multi-threaded mode. it should work in either, but single threaded mode will not be safe in a multi threaded context
+22:44 <roconnor> [18:24] <jeremyrubin> PrecomputedTransactionData::Init always happens single-threaded before any data is released for multi-threading
+22:44 <roconnor> I see.
+22:54 <jeremyrubin> yeah so it's a bit subtle for that reason, but the only multithread context is currently in validation.cpp during block validation
+22:55 <jeremyrubin> so where we do that, the multithreaded part of the code hands the data off under a mutex, so the PrecomputedData::Init must be fully written before that, but with the dependency injection of the BIP119LazyInit, we make the BIP119 fields synchronized externally and lazily
+22:55 <jeremyrubin> it's way more clever than what i had before
+22:56 <jeremyrubin> but it saves ~3% validation overhead to just always precompute
+22:56 <jeremyrubin> very possible to drop those patches and do them later, since it just matters we could get the savings later 
+23:05 <jeremyrubin> roconnor: but overall yes, that is the most yikes-inducing code in CTV probably, and the least reviewed since it was only added a few months ago. so very glad to have you double check it over, and if you find a bug would definitely be in bounty scope :)
+23:07 <jeremyrubin> would be cool to see a good valgrind test case with like.... thousands of CTV inputs to test it? i'm not sure how valgrind works exactly, but there could probably be a strong unit test that one could write to hammer that paradigm hard.

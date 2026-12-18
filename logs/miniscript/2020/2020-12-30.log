@@ -1,0 +1,83 @@
+20:48 <andytoshi> why is hardened derivation not supported?
+20:48 <sipa> in?
+20:48 <andytoshi> err, in rust-miniscript for wildcard descriptors
+20:48 <andytoshi> we specifically disallow *' right now with the error "currently not supported"
+20:48 <andytoshi> and i wonder what was difficult about this
+20:49 <sipa> ah
+20:49 <andytoshi> i think i remember some complicated API reason, which is unfortunate because i need these to use my icboc wallet..
+20:51 <andytoshi> oh it may just be that we have a boolean right now to store wildcardness, and we'd need a three-valued thing instead
+20:57 <andytoshi> also we fail to parse *h at all
+22:38 <sanket1729> andytoshi: I think someone pointed out that we didn't want to implement MiniscriptKey bounds like Ord on privatekeys etc. 
+22:45 <sanket1729> I don't really know how to evaluate such side channel attacks. Worst case, we can impl Ord with everything being equal
+22:46 <sipa> a descriptor with private keys is just syntactic sugar for the equivalent with public keys, while also relaying the relevant private keys
+22:46 <sipa> so i'd say sorting/equality testing should be equivalent to just using the pubkeys?
+22:48 <andytoshi> right, i'm not sure what this would have to do with hardened derivations
+22:48 <sanket1729> using 0 for * in wildcards
+22:48 <sanket1729> ?
+22:48 <sipa> ?
+22:48 <sipa> what does that have to do with it?
+22:49 <sanket1729> How to derive a public key for comparison with when don't the derivation path?
+22:49 <sipa> why would you need to derive anything?
+22:49 <andytoshi> i don't understand what you're asking, and i'm most of the way through implementing *h..
+22:50 <sanket1729> What is your impl for Ord?
+22:50 <andytoshi> i haven't touched that, i assume i won't have to
+22:50 <andytoshi> but i guess * would sort before *h
+22:50 <andytoshi> if i had to think about that explicityl
+22:51 <sanket1729> one sec. reviewing bip32. Maybe what I am saying makes no sense. 
+22:52 <sipa> sorting of descriptor keys should just sorting (xpub, derivation path, flag at the end) or so
+22:52 <sipa> where the xpub internally consists of a pubkey and a chaincode, or whatever
+22:52 <sipa> you shouldn't need to do any derivation to compare descriptors
+22:52 <sipa> (or subexpressions thereof)
+22:55 <andytoshi> ah ok, so i think the API reason we didn't do this is that it would make pubkey derivation fallible
+22:56 <andytoshi> if you provided a hardned childnumfor *, or a normal one for *h
+22:56 <andytoshi> although our existing code panics if you provide a hardened key for * ..... and does nothing if you provide a normal key without a wildcard ... neither of which are ideal
+22:56 <sipa> what is a "hardened childnum" ?
+22:57 <andytoshi> one that's encoded with the high bit set to 1
+22:57 <sipa> i think you're confused :)
+22:58 <andytoshi> and which, when passed to the bip32 derivation functions, doe sa hardened derivation
+22:58 <sipa> if you have xpubX/1/*h, then its first derived is xpubX/1/0h, the next one is xpubX/1/1h, ...
+22:58 <andytoshi> yes
+22:58 <sipa> where "h" just means "add 2^31"
+22:58 <sipa> how could things fail?
+22:58 <andytoshi> the rust-bitcoin API is more strongly typed than that
+22:58 <sipa> ok, i don't see how that's related
+22:58 <andytoshi> if you provide a ChildNumber::Hardened { anything }
+22:59 <sipa> for what?
+22:59 <andytoshi> for the number that * is replaced by
+22:59 <sipa> that's not how descriptors work
+23:00 <sipa> they expand to a list of scripts, not something where the caller needs to know if hardened or unhardened derivation will be used
+23:00 <sipa> you pass a descriptor and an integer, and you get a scriptPubKey
+23:00 <andytoshi> ok, so suppose that you pass an integer greater than 2^31
+23:00 <sipa> that'll always fail
+23:01 <sipa> you can have a descriptor sh(multi(xpubA/*,xpubB/*h)) if you want
+23:01 <sipa> which expands to sh(multi(xpubA/0, xpubB/0h)), sh(multi(xpubA/1, xpubB/1h)), ...
+23:01 <andytoshi> ahh good catch, in the API that i'm writing that'd barf
+23:01 <andytoshi> yep i gotcha
+23:02 <andytoshi> ok, cool, so the API actually does need to take integers, not ChildNums
+23:02 <sipa> ah, cool
+23:02 <andytoshi> and internally it would convert to a ChildNUm, following the wildcard
+23:02 <sipa> right
+23:02 <andytoshi> so, no falirue except if the user provides a number > 2^31, which is easy enough for the caller to check so i'll just leave that as a panic..
+23:03 <sipa> you could have a descriptor with no xpubs, which should probably fail for any index != 0
+23:04 <sipa> or rather, with no /* in its key expressions
+23:04 <andytoshi> yeah, what we currently do is just always return the unmodified descriptor
+23:04 <andytoshi> i think it _should_ fail, but the resulting API is more annoying to use
+23:05 <sipa> i think in bitcoin core descriptors have a boolean property "ranged", but other than that the index is just ignored for unranged descriptors
+23:05 <sipa> this lets callers know that there is no point evaluating at index>0
+23:06 <andytoshi> ok, cool, that's also what we do
+23:06 <andytoshi> we call ours "is_wildcard" but we should maybe rename that to match core
+23:08 <sipa> a better interface (which i just made up on the spot...) is exposing a max_index for descriptors, which is just the maximum of all the maxima of the key expressions
+23:08 <sipa> but if we ever want to have combinators for concatenating or interleaving key expressions, that'd let things keep working
+23:09 <andytoshi> that's not a bad idea...in Core can you set the maximum explicitly?
+23:09 <andytoshi> i think in our descriptors the max is always 2^31
+23:09 <sipa> (one reason why you'd want that is for representing a wallet that just consists of 1000 pregenerated keys or so)
+23:09 <sipa> so you'd do sh(wpkh([key1,key2,key3,...])) or so
+23:09 <sipa> as a descriptor
+23:11 <sipa> i think currently the range used depends on the caller code; for some cases (scantxoutset e.g.) the range is just provided by the RPC user, for others (the wallet, since 0.21, if you use descriptor wallets) it'd derived automatically based on gap limit
+23:13 <andytoshi> ok, makes sense ... so it might cause confusion if we tried to make that a property of the descriptor
+23:36 <andytoshi> ah, ok, now i see the actual API issue ... we currently have an infallible "convertible to EC pubkey" trait on our wallet pubkeys
+23:36 <andytoshi> which we should not have
+23:46 <andytoshi> sanket1729: so....we can make ToPublicKey fallible, which would suck because it would make basically every single descriptor method fallible
+23:46 <andytoshi> or we could make DescriptorPublicKey no longer implement ToPublicKey
+23:47 <andytoshi> but given that this was the sole reason for our elaborate ToPkCtx infrastructure (well, that and pegins, which we've discovered also don't work..)
+23:47 <andytoshi> maybe we should drop ToPkCtx :P

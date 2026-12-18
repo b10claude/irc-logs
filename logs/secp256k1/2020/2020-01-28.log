@@ -1,0 +1,316 @@
+00:31 <gmaxwell> elichai2: do what?
+00:32 <gmaxwell> Take the public key as an argument?
+00:32 <sipa> gmaxwell: i suspect he's referring to https://github.com/bitcoin-core/secp256k1/pull/558#discussion_r371533366
+00:33 <gmaxwell> yeah, well you have an additional complication of the sign flipping.
+00:33 <elichai2> gmaxwell: yes.
+00:35 <elichai2> I'm talking about the problem of untrusted pubkey used to generate 2 equations with 2 variables
+00:35 <sipa> it'd be nice to have a proof that signing-with-untrusted-pubkey (where this untrusted pubkey is fed to the nonce derivation function) was secure
+00:36 <gmaxwell> but it's not really a problem in ed25519 because the only thing it does with the public key is stuffs it into the e hash, and presumably it stuffs the same data into the nonce hash?  (if it doesn't they're pants on head stupid and should be shot)
+00:36 <sipa> then we could just standardize that, and have an API that implement that modified signing algorithm; getting the flip bit wrong will just result in invalid signatures
+00:36 <gmaxwell> in bip-schnorr you have the added problem in that you can get it to sign with -1*x if you lie to it.
+00:37 <sipa> gmaxwell: pretty sure ed25519 nonce derivation is fixed by the protocol, and does not include the public key
+00:37 <gmaxwell> okay the ed25519 people should be shot, it's an input to e and not an input to their nonce function
+00:38 <gmaxwell> (I just checked)
+00:38 <gmaxwell> I would make a singificant bet that this is exploitable in some software/protocol.
+00:38 <gmaxwell> it's like sibling of msft not making the generator (an implicit) part of the pubkey.
+00:39 <gmaxwell> at least it's fixable without breaking compatibility for them.
+00:39 <gmaxwell> in our case, the flipping x based on the PK value is problematic.
+00:40 <gmaxwell> Because there is no computationally efficient fix.
+00:40 <gmaxwell> (that handled PK being untrusted)
+00:41 <gmaxwell> it's a non-issue if keygen were changed so that x never needs to be flipped, but I understand the reasons you didn't want to do that.
+00:41 <sipa> feeding the negation bit to the nonce derivation function fixes it, no?
+00:41 <gmaxwell> maybe the solution is to have a secp256k1_secret_key object that has x and a flipping flag?
+00:41 <gmaxwell> hm!
+00:41 <sipa> (we have no proof that that fixes it, but i think that fixes the known attack)
+00:41 <gmaxwell> okay, yes it does.
+00:42 <sipa> this is my dilemma
+00:42 <gmaxwell> the public key should be fed in too. any input to e (except the nonce itself) should be.
+00:42 <gmaxwell> what ed25519 is doing is dangerous and wrong.
+00:42 <sipa> if we had a proof, we'd just standardize an alternative signing with known public key, which feeds that data into the nonce derivation function
+00:43 <sipa> but we don't, so i'm worried about doing that
+00:43 <gmaxwell> well we already have a problem with proof techniques used for this, because apparently no one has noticed the exploitable ed25519 interfaces before.
+00:44 <sipa> my preference right now is to not have any standardized signing algorithm with known pubkey, because we don't know if it can be done securely at all, if the pubkey is untrusted
+00:44 <sipa> and if we find a proof for that, add one
+00:45 <sipa> (which would then be distinct from the normal signing-with-just-privkey one)
+00:45 <gmaxwell> sipa: ignore for a minute that QR keys are required by the verifier.
+00:46 <sipa> sure
+00:46 <gmaxwell> e is a random oracle. If pubkey,sign are inputs to e and either k is random or k also has pubkey,sign... then having you sign with these is equiviently to me having you sign different unrelated messages with x and -x.
+00:47 <gmaxwell> which I don't think looks frighteningly different from signing chosen messages with two distinct armory HD wallet keys. (or tor onion HSv3 derrived keys)
+00:48 <gmaxwell> the latter of which I believe there is a security proof for.
+00:49 <gmaxwell> I think, in fact, you can make a black box reduction if a -x/x breaker to make a tor HSv3 breaker.
+00:49 <sipa> gmaxwell: the concern isn't just lying about the sign
+00:50 <sipa> you could lie about the public key entirely, though i certainly believe that is unexploitable... having a proof that actually incorporates this would be nice
+00:50 <sipa> i mean... the claimed pubkey goes directly into the signature hash, no way that someone is going to make that signature pass if the pubkey is wrong
+00:51 <gmaxwell> but lying about the public key entirely is like not lying about the public key having extra random data that goes into the message.  They're isomorphic because random oracle.
+00:52 <gmaxwell> (IF and ONLY IF pubkey goes into the nonce function, of course, otherwise it's trivially exploitable like in the ed25519 implementations)
+03:10 <roconnor> I've only half been paying attention to this thread, but if the pubkeys got an oddness tiebreaker, wouldn't that slow down verification, because we'd have to do a full field normalization of the recovered y coordinate in the lift_x function?
+03:12 <roconnor> Though perhaps that price is too small to even bring up.
+03:12 <sipa> roconnor: yes, an additiinal multiplication and normalization
+03:13 <sipa> but also you lose the need to compute a jacobi symbol
+03:14 <gmaxwell> huh? there is no jacobi needed for the pubkey in verrification.
+03:14 <gmaxwell> the value that comes out of the sqrt is the right one.
+03:15 <gmaxwell> roconnor: you're right but I think it's too small to worry about. /me checks
+03:15 <gmaxwell> (the relevant ratio is the ratio of the normalize_var to the sqrt)
+03:18 <gmaxwell> hmph there is no benchmark for field_normalize_var right now, lol
+03:20 <gmaxwell> roconnor: the normalize_var is 0.09% of the time the sqrt takes here, so thats the best case speedup. It's pretty small.
+03:21 <gmaxwell> the reason there are multiple normalize functions isn't because normalization is expensive, but rather because there are a whole bunch of them in an ecmult.
+03:26 <sipa> oh, nvm, i'm confusing signing with verification
+03:29 <roconnor> ok
+03:35 <sipa> yeah, it adds a normalization + optional negation to verification
+03:35 <gmaxwell> negation isn't needed in this case, since the 'sign' would be fixed.
+03:39 <sipa> P is used in the verification algorithm, so its full X/Y coordinates need to be down
+03:39 <sipa> *known
+03:39 <sipa> if its Y coord is wrong, it needs to be flipped
+03:39 <gmaxwell> sipa: I think the standard nonce function really needs to be changed to include the pubkey. It should also be changed to include the jacobi flag.
+03:40 <gmaxwell> sipa: oh right if oddness is the tiebreaker.
+03:40 <gmaxwell> redoing math
+03:41 <gmaxwell> ... no field negate in the benchmark either.
+03:41 <sipa> gmaxwell: do you think that's really necessary in case the signing algo takes in a private keys only?
+03:42 <sipa> i agree that if we specify a signing algo with privkey+pubkey, we should...
+03:42 <gmaxwell> sipa: I think that it's harmless in that case, adding almost no cost (plz arrange so it can be precomputed and midstate cached)...  and it helps avoid being broken like apparently every ed25519 implementation out there.
+03:43 <sipa> it's really annoying that privkey + pubkey + negation flag is >64 bytes
+03:46 <sipa> i guess, not really
+03:46 <gmaxwell> at least that could be precomputed if you care about the highest possible performance. (at least if you zero extend to a multiple of 64)
+03:46 <sipa> oh, it's not increasing the number of sha256 compression calls!
+03:47 <gmaxwell> ah, sure enough, if you don't pad anything it fits.
+03:59 <gmaxwell> heh..  if nonce function is H(p || m || flag || x) and  the challenge hash were H(p || m || r),  they could share computation. (not worth it, r first is better, but I thought it was a cute observation)
+04:07 <gmaxwell> the nonce generation function really should have G commited to into it, too.  Say you had two programs, One that signed over G and the other that signed over H.  I ask you to sign the same message in both... k is the same in each case because G is not an input to the nonce function. But the image of k in the EC group is not the same, and your key is leaked.
+04:07 <gmaxwell> you could wave this away saying that the G is a property of the 'system' and that if G changed the tag should change...
+04:08 <sipa> the adding G will increase the number of compression calls
+04:09 <gmaxwell> no, because it can be entirely precomputed as part of the tag.
+04:10 <gmaxwell> already you pad up the tag for that reason.
+04:10 <gmaxwell> just put it inside the tag.  H(bip-schnorr||G) || H(bip-schnorr||G)
+04:14 <gmaxwell> what are people calling derandomized nonces that take a random input?
+04:18 <sipa> synthetic nonces
+04:18 <sipa> is the term trevor introduced i think
+04:19 <gmaxwell> thanks.
+04:28 <gmaxwell> Does this post sound reasonable (for modern crypto curves list)  https://0bin.net/paste/axO1c1wbTm5XaxFT#9Z0k6Z2X0yvDzPkBa62RR5a95KXp3Nu7kQ32MJ1gu53
+04:44 <gmaxwell> sipa: including the generator is maybe generally overkill but we do have people in bitcoin land using alternative generators a bit.
+04:44 <gmaxwell> of course, even if it was included, some genius will manage to use the wrong nonce function anyways. :)
+04:44 <gmaxwell> but including it is a way to document the fact that you can't just switch it around without security considerations.
+04:51 <roconnor> obviously the bip-schnorr tag should be the Merkle-root of a Simplicity program that implements the verifier. :P
+04:59 <sipa> roconnor: or the signer?
+04:59 <sipa> using the same tag for distinct but individually valid signers may be a problem
+05:18 <gmaxwell> really the tag needs to be distinct if e is distinct.
+05:18 <gmaxwell> otherwise I think it doesn't matter too much.
+05:28 <gmaxwell> if no one thinks that post is awful, I'm going to send it.
+05:55 <sipa> are we absolutely sure the implementations are vulnerable?
+05:59 <gmaxwell> I'm absolutely sure DJB's python one is and ed25519 donna.
+05:59 <gmaxwell> (and trevor's pseudocode)
+05:59 <gmaxwell> If I'm somehow mistaken, I'm sure I'll get yelled at. :)
+06:00 <gmaxwell> I'm not quite sure I should call it a vulnerablity. It's not a vulnerablity until its embedded in an implementation that accepts an incorrect pubkey.
+06:00 <gmaxwell> It's a fragility.
+06:00 <sipa> yeah
+06:01 <gmaxwell> "Ed25519 / EdDSA key leakage due to fragility in recommended nonce procedure" is my revised subject line.
+06:12 <sipa> sounds fair
+06:14 <gmaxwell> After thinking more about fault attacks, damn, it really makes me want to always use a synthetic nonce, cycle counter or something in its input.
+06:15 <gmaxwell> it would be exceptually easy to track nonce generation vs challenge generation based on timing and or power consumption then drop out the power (or blast with RF) to corrupt the challenge hash.
+06:16 <gmaxwell> I hope hardware wallets verify their signatures before outputting them.
+06:17 <gmaxwell> the thing I don't think I previously realized is that the fault doesn't have to be at all controlled.. ANY fault durring the challenge hash will work, so long as the processor doesn't crash completely.
+06:21 <gmaxwell> aside, this kind of nonce reuse vuln works across different groups. if I can get you to use rfc6979 as specified to sign using the same key in P256 and some secp256k1 thing, I also can recover your key... even though the group orders are different. (we're hardened in libsecp256k1 by the 'algo' input)
+06:25 <sipa> yup, with fault injection in the keygen you don't even need to know what the fault was
+06:25 <sipa> eh, nonce derivation
+06:28 <gmaxwell> yeah, hitting either the kG ecmult step (which is the longest in terms of cpu time) OR the challenge hash is sufficient.
+07:44 <sipa>  gmaxwell: so you get the weird (but harmless) effect that signing with key x and -x, which have the same public key, will give distinct signatures
+07:45 <gmaxwell> seems harmless to me.
+07:46 <gmaxwell> after all 'synthetic nonces'.
+07:51 <sipa> yeah
+08:13 <sipa> adding more data to the nonce derivation should never hurt, if the assumptions on the input hold
+08:13 <sipa> so clearly adding pubkey data to the derivation never hurts when that pubkey data is correct
+08:14 <sipa> and whether we standardize/expose a way to use it with pubkey passed in can depend on
+08:14 <sipa> how much confidence we have in that
+08:17 <real_or_random> hm, my bnc is broken, so I couldn't read your responses here (if any)
+08:17 <real_or_random> anyway, I'll post to the github issue, seems easier
+08:18 <real_or_random> sipa: ah now you posted there... that's my point basically
+08:25 <sipa> real_or_random: i've left a bunch more comments
+08:26 <real_or_random> yep, I see :D
+08:26 <real_or_random> all your three comments popped up while I was typing mine
+08:41 <elichai2> Was asleep but FWIW for all the 4-5 implementations I've checked yesterday *none* of them inputted the pubkey into the nonce function, they just inputted the second half of H512(x) and the message
+08:42 <gmaxwell> FWIW, https://moderncrypto.org/mail-archive/curves/2020/001012.html
+08:42 <real_or_random> elichai2: did they all store the public key along with the secret key?
+08:42 <gmaxwell> I got an offlist reply from https://github.com/w3f/schnorrkel/issues/53
+08:43 <elichai2> Real_or_random Nope. Got it as input
+08:43 <elichai2> Although dalek *has the option* to store them together
+08:43 <real_or_random> ter
+08:44 <real_or_random> *there's also https://github.com/jedisct1/libsodium/issues/170
+08:45 <real_or_random> which says that NaCl and libsodium stores the public key as part of the secret key
+08:47 <gmaxwell> I didn't look at nacl or libsodium but nothing I looked at did that. In particular, ed25519-donna doesn't and I think it's by far the most commonly used code.
+08:47 <gmaxwell> https://github.com/floodyberry/ed25519-donna/blob/master/test.c#L150
+08:48 <real_or_random> re synthetic nonces: yes, I think everybody should use this
+08:51 <elichai2> real_or_random: the NaCl mirror I found in github didn't hash the pubkey into the challange at all :O
+08:52 <elichai2> That's not ed25519 compatible, probably old code or something, I'll download from djb website
+08:52 <sipa> elichai2: none do
+08:52 <sipa> elichai2: the question is whether the pubkey fed to the signing code can come from untrusted sources
+08:52 <elichai2> sipa: challange, not nonce
+08:53 <sipa> elichai2: wut
+08:53 <sipa> ah, non-keyprefixed eddsa
+08:53 <sipa> that sounds very old
+08:53 <elichai2> Probably, it's some random mirror on github (still on my phone lol)
+08:54 * sipa zZzZ
+08:54 <sipa> sorry
+08:54 * sipa Schnorrs
+08:54 <real_or_random> >.>
+09:00 <elichai2> I think libsosium is the same?! :O https://github.com/jedisct1/libsodium/blob/master/src/libsodium/crypto_sign/ed25519/ref10/sign.c#L93 I don't see any mention of pubkey. Maybe I'm in the wrong place?! I'll grep it in half an hour
+09:01 <gmaxwell> elichai2: the libsodium stuff is not compatible with the published ed25519 stuff.
+09:01 <elichai2> gmaxwell: so they just don't prefix the pubkey?
+09:04 <gmaxwell> elichai2: it doesn't.
+09:09 <gmaxwell> I see no warning about this in RFC 8032, and the python library stuck in the RFC has the pubkey as a seperate argument.
+09:10 <gmaxwell> more interesting challenge is going to find something thats actually vulnerable due to this.
+09:11 <gmaxwell> likely target would be something that logically only signs with one key, but would recieve a pubkey over the network as part of its signing request.
+09:11 <gmaxwell> and uses any conformant ed25519 implementation (not libsodium).
+09:14 <real_or_random> gmaxwell: did you see my comment on github that explains why it potentially affects our use more than the normal signatures?
+09:16 <gmaxwell> yes. though thats fixed easily by adding the flip boolean to the nonce input.
+09:16 <gmaxwell> there is a lot less reason someone would send that over the network normally though.
+09:19 <real_or_random> I'm talking about https://github.com/sipa/bips/issues/190#issuecomment-579133223
+09:22 <gmaxwell> oh sweet. well at least there the key your signature is valid for is explicit right there.
+09:23 <gmaxwell> that isn't just us, however.  there are other places where tweaked keys are used. e.g. thats how tor v3 hidden services work.
+09:23 <gmaxwell> though because there is essentially just one implementation of that written by people who actually understand cryptography, I doubt it'll have issues.
+09:31 <gmaxwell> aside, googling around for bip32 ed25519 turns up a fair amount of stuff.
+09:31 <gmaxwell> most of it is awful.
+09:36 <gmaxwell> okay, I found a demo app that appears to have both vulnerabilities. basically it takes a signing request as a json object and deserializes it. and the derrivation code works by checking if each field (like child public key) is present before computing it.
+09:37 <gmaxwell> and its nonce function is a standard ed25519 one.
+09:37 <gmaxwell> though it's just a stupid demo app.
+09:56 * gmaxwell makes a mental note to never use security software written in rust, these people are all crazy.
+10:07 <real_or_random> sample size 1? :P
+10:11 <gmaxwell> no, I've sent emails for four vulnerablities unrelated to stuff we're discussing in here, as a side effect of googling to try to find examples of stuff with the vulnerablities we've been discussing here. I was particuarly horrified by a bunch of the rust crates I bumped into, which looked like bad machine generated C code fed into a food processor before being machine transformed into rust.
+10:13 <gmaxwell> I give up, it's too hard to find examples of _this_ vulnerablity because I keep finding other ones that I need to report.
+10:13 <gmaxwell> I no longer believe derandomized signing is safer than random numbers. :P
+10:18 <real_or_random> lol
+11:57 <elichai2> gmaxwell: I'm curious about the rust crates :) there's a bunch of non-cryptographers writing shitty cryptography code (see https://github.com/paritytech/libsecp256k1 which failed to translate libsecp and even sometimes translated bitwise AND into logical AND).
+12:22 <gmaxwell> I especially like where they make their internal types visible to the outside, and then callers end up getting wrong values from dealing with unnormalized field elements. (not that the callers have any way to normalize them, mind you)
+12:23 <gmaxwell> I can just imagine the authors going around and telling people that libsecp256k1 code is broken... except they seem to be concealing that they're apeing it entirely, even though they're going as far as copying out the comments verbatim.
+12:25 <gmaxwell> the 4.5MB of constants dumped into the source files are amusing too.
+18:10 <sipa> gmaxwell: i assume you saw djb's response
+18:11 <sipa> verifying the signature that comes out is a good suggestion, and maybe we should mention explicitly too
+18:11 <sipa> as it not only protects against invalid pubkeys, but also against fault attacks
+18:12 <sipa> of course... i don't think any of the ed25519 apis do that either
+18:14 <sipa> his tagging argument... i think is confused
+18:14 <sipa> it also seems unrelated (and i don't really agree with it anyway)
+18:32 <roconnor> Isn't verifying the signature at least as expensive than computing the pubkey from the secret key?
+18:37 <sipa> yes
+18:37 <sipa> well, variable time algorithms
+18:38 <sipa> but also a multi-mult
+18:38 <sipa> i wonder if you can't share part of the computation
+18:42 <sipa> roconnor: to be clear, i'm not suggesting verifying signatures instead of including pubkey data in the nonce derivation; just as an independent point
+18:58 <roconnor> Right.  I'm just noting that the argument seems to be to add a pubkey argument to the signing function to safe time, but to make the API safe, lets run a verify step on the resulting signature.
+18:59 <roconnor> Though I admit that not quiet the argument being made here.  But it is close :D
+18:59 <sipa> roconnor: ah, you're right - but verifying the signature that comes out protects against more than the passed-in pubkey being wrong
+19:00 <roconnor> That is true.
+20:37 <elichai2> I think we talked about this in the past. But why can't we use the same keygen trick musig does (with the musig coefficients) but on the nonce generation to remove a round?
+20:38 <elichai2> I'll assume that if Wagner is applicable here it could also be applicable at key generation
+20:38 <elichai2> Real_or_random
+20:39 <sipa> elichai2: well the neven paper proved that it is impossible to prove secure any 2-round schnorr multisig protocol in DL
+20:39 <sipa> even OMDL, iirc
+20:40 <sipa> so i'm not going to bother trying :p
+20:40 <sipa> elichai2: with deterministic nonces it does seem possible, though
+20:41 <elichai2> I'm saying even without. Using musig coefficients. Wait I'll open the neven paper again, I don't think they said it can't be done. Just that everything currently out there is broken
+20:42 <elichai2> They even present their own 2 round scheme
+20:44 <sipa> if you mean the okamoto based scheme, yes, that's two rounds... but bigger pubkeys
+20:45 <elichai2> Yes. So it's not Impossible
+20:45 <sipa> it is impossible for schnorr
+20:45 <sipa> but they have a meta reduction that proves such a proof cannot work, i believe
+20:46 <sipa> they had that before they actually found an attack against 2-round musig
+20:47 <elichai2> Hmm right they say "to prove that there cannot be a security proof for CoSi in the ROM under OMDL assumption"
+20:48 <elichai2> It still feel like if the musig keygen is secure then it should be secure for the nonce
+20:49 <elichai2> Altough here there's yet another hash it's getting fed into (the challange) so maybe that's where wagner's can crawl (nickler)
+20:51 <sipa> i'm often amazed by provable security
+20:52 <sipa> it regularly seems that the proof technique requires these totally arbitrary-seeming requirements
+20:52 <sipa> and then later you learn that without them, there is an actual attack
+20:52 <sipa> and sometikes not
+20:53 <elichai2> I still don't understand provable security good enough :/ I should really read all the recommendations people gave me on Twitter when I asked lol
+20:54 <sipa> elichai2: btw, there is no proof (afaik) that 2-round multischnorr is inherently insecure
+20:54 <sipa> only that you can't prove it secure under rom/(om)dl
+20:55 <elichai2> Right. So I wonder how will you prove purify+BP for deterministic, it's again just rom+dlg
+20:55 <sipa> nope, it has additional assumptions
+20:55 <elichai2> BP has more assumptions than just dlg?
+20:55 <sipa> (ddh in two other grouos(
+20:56 <sipa> no, but our purify+BP scheme assumes DDH hardness in two other EC groups
+20:56 <elichai2> I'll guess purify is the one assuming ddh
+20:56 <elichai2> Ha
+20:56 <sipa> yeah
+20:56 <elichai2> Almost pairing ?
+21:00 <gmaxwell> sipa: I like verfiying... if you don't care about performance... it's slow.
+21:03 <gmaxwell> I'm a bit confused by his response, his own code presents an api that seperates them.
+21:04 <gmaxwell> but whatever, it's okay enough. He acknoweldges it would be useful to include.
+21:05 <elichai2> sipa: I think this is interesting https://crysp.uwaterloo.ca/software/frost/frost-techreport-20200120.pdf they also assume DDH
+21:06 <gmaxwell> has no one gotten them to retract that yet? it's totally busted.
+21:06 <gmaxwell> it's kind of mystifying.
+21:07 <elichai2> gmaxwell: the Frost paper?
+21:07 <gmaxwell> yes.
+21:07 <gmaxwell> as it's the completely naieve algorithim you'd write if you were completely unaware of the existance of the attacks that make accomplishing that difficult in the first place.
+21:08 <elichai2> Reading now reading and looking for problems, I thought they said they're doing it with DLG only
+21:08 <elichai2> gmaxwell: you mean secure broadcast?
+21:08 <gmaxwell> no, the protocol is essentially just "use interpolation for keys, nonces, and signatures."
+21:09 <gmaxwell> It's vulnerable to the attacks musig was created to correct.
+21:09 <elichai2> Rouge key attack?
+21:09 <elichai2> How?
+21:10 <gmaxwell> e.g. https://medium.com/blockstream/insecure-shortcuts-in-musig-2ad0d38a97da
+21:12 <elichai2> Oh you mean wagners, that what I was trying to see, if they're vulnerable to wagners and where
+21:13 <gmaxwell> it's also rogue keyable too, it's easiest when you consider the N of N case, in which case the secret sharing just reduces to "add the keys".
+21:15 <gmaxwell> A good thing when reviewing papers is to look for citations to the attacks it ought to be defending against.
+21:15 <gmaxwell> it's a sign that this field is communicating extremely poorly.
+21:16 <elichai2> But you can't see other people's keys
+21:16 <gmaxwell> Sure you can, the "public commitment" is the pubkey. (It's a verifyable secret share)
+21:17 <elichai2> In pederson he uses pederson commitments
+21:19 <elichai2> Hmm their figure 1 does seem look like they mean public keys and not pederson
+21:19 <gmaxwell> look at the key generation, it's two rounds. That doesn't make room for an extra step for opening.
+22:11 <roconnor> sipa: I don't have any strong opinions about new tags; but FWIW, I've been using ascii character 0x1F as my separator symbol.
+22:12 <roconnor> That's said, I've been largely using it because I think no one else would be foolish enough to do so as well, ensuring the uniqueness of my own tags.
+22:18 <nickler> elichai2: for one "musig in the nonces" doesn't work because last signer to choose their nonce can bias the output of the challenge hash which enables the well known wagner attack
+22:25 <gmaxwell> sipa: one downside of verify after signing is that you need a verify context.
+22:26 <gmaxwell> a thought I had is that we could do verify after signing unless a flag is passed via context.  It's slow as hell, but many applications don't care.
+22:26 <gmaxwell> I don't really like "generate the pubkey" as a belt-and-suspenders, even if you don't care about performance, because it increases your sidechannel surface.
+22:28 <gmaxwell> I'm kinda debating asking him to show me one implementation of ed25519 that doesn't take the pubkey as an agument. The closest I found was one where it was embedded in the private key, which I agree is a big improvement, but also still not obviously safe.
+22:29 <gmaxwell> but OTOH it doesn't matter, I'm just mystified by his mystification.
+22:29 <sipa> yes, me too
+22:29 <sipa> it's obvious why implementers choose the shortcut of taking in the pubkey... because it avoids recomputing it
+22:30 <gmaxwell> turns out that if you can _double_ yor performance with a simple change, many people will. :)  which kinda sounds like DJB's historic arguments for curves where the complete group law is also the fastest.
+22:30 <gmaxwell> except instead of being a 1% difference it's a doubling.
+22:31 <sipa> his argument is consistent with thinking that private keys should be passed around in a privkey+pubkey combined structure, though
+22:33 <gmaxwell> but the important thing is that he agreed that hashing the pubkey is prudent.  Though he makes it conditional "if there is this exposure then", which I think is just fragile.  Like in secp256k1's bipschnorr we didn't have the exposure, but then later wanted to change the interface. Fortunately, we're mired in nonce attack considerations due to musig and noticed the problem.
+22:34 <gmaxwell> I do like privkey+pubkey combined, but I don't think it's a complete fix. You still have callers that will work around your interface for good reasons like key derrivation.
+22:34 <gmaxwell> part of his perspective difference might also be because ed25519 needs a keygen step more complicated than "choose 32 random bytes"
+22:35 <gmaxwell> you have to reduce it to 255 bits, set the highest bit, and clear the lowest three bits.
+23:30 <real_or_random> sipa: so it seems that people want to prefer savings in the signing algorithm over very small savings in verification?
+23:33 <sipa> real_or_random: i think it's not unreasonable to consider both negligible in most circumstances... but adding the gratuitious complication of integration with existing BIP32-based infrastructure maybe tips it over in favor of odd/even
+23:34 <sipa> though if you put it like that... a 5 us savings at sign time vs a 10 ns slowdown of verification is probably worth it on itself too
+23:36 <real_or_random> that's what I'm saying
+23:37 <real_or_random> I mean we usually care much more about verification speed but maybe not in the nanosecond range
+23:37 <sipa> yup
+23:37 <roconnor> I was going to suggest that 1 signature is worth 1000 verification, which arguably tips things in the other direction. :D
+23:39 <sipa> roconnor: i am struggling to argue why the ratio of hypothetical speed tradeoffs between signing and verification should be below 1000, but i feel that it is
+23:39 <sipa> a tradeoff that doubles signing time while making verification 0.1% faster seems crazy
+23:40 <sipa> but i have no good argument why
+23:40 <real_or_random> roconnor: that's a valid argument. if we want to optimize for overall computation time in the system
+23:41 <sipa> note that these things do run on different types of hardware
+23:41 <sipa> in practice
+23:41 <real_or_random> right
+23:41 <real_or_random> but don't ask me what we optimize for in the end
+23:41 <sipa> and signing is generally done on mostly unloaded systems, while verification runs on loaded systems
+23:42 <sipa> (which is another argument to prioritize verification time)
+23:44 <real_or_random> the signing speedup is around 1% on my system (which is very different from a hardware wallet of course)
+23:45 <sipa> right, but if we care about some "minimizing total computation" (not sure that's the right metric), when taking hardware wallets into account, this may well mean gaining 1 ms at signing time vs losing 10 ns at verification time
+23:46 <sipa> all things considered, i think that yes, the ratio is large enough here that we should favor the signer, but i can't really articulate the argument i'm using to determine that
+23:49 <real_or_random> did you attend jp's RWC talk? :P
+23:50 <sipa> yes
+23:50 <nickler> real_or_random: on my laptop it's more than 6% (3.5us)
+23:50 <real_or_random> that seems odd
+23:50 <real_or_random> (or squared?)
+23:51 <sipa> 5% seems not unreasonable; the number i have in my head is 5us for a jacobi symbol, and signing in total is less than 100us
+23:51 <real_or_random> hm
+23:51 <sipa> with GMP-based jacobi symbol it's faster
+23:51 <real_or_random> nickler: what are your numbers?
+23:51 <real_or_random> oh yeah, maybe I have gmp enabled
+23:51 <sipa> but that one is variable time... is that safe to use here even?
+23:51 <nickler> real_or_random: 53.5 vs 57.0
+23:52 <real_or_random> and num_jacobi?
+23:52 <real_or_random> ok, I guess the difference
+23:54 <roconnor> sipa: I don't actually have strong opinions on the matter.
+23:54 <roconnor> my 1000:1 was just loosely based on the number of times I expect a bitcoin signature to be verified.
+23:55 <real_or_random> sipa: there should be secrets involved for either pk and R
+23:55 <roconnor> but I totally agree that hardware wallets are somewhat of a factor here.
+23:55 <roconnor> Anyhow, no strong opinion from me.
+23:56 <sipa> real_or_random: if (!secp256k1_fe_is_quad_var(&pk.y)) {
+23:57 <sipa> given that it's being applied to the public key, this should be fine
+23:57 <real_or_random> right, and R is equally public
+23:57 <sipa> an attacker can know pk.y

@@ -1,0 +1,139 @@
+00:08:48 <aj> sipa: why wouldn't you solve per-per dandelion DoS by just round-robining between peers proposing dandelion txs? (and limiting the per-peer incoming dandelion queue)
+00:12:30 <sipa> aj: elaborate?
+00:22:02 <aj> sipa: incoming dandelion tx goes into a per-peer queue, that's capped by size. pick a rate limit for outgoing dandelion txs, use poisson delays to do outgoing dandelion txs at most at that rate limit. when sending an outgoing dandelion tx, pick your own tx if you have one to send, otherwise send peer X's earliest dandelion tx and increment X so you use the next peer next time.
+00:23:14 <aj> (or use peer Y's oldest dandelion tx where Y has a dandelion tx and no peer Z, X <= Z < Y, has a dandelion tx)
+00:23:34 <sipa> and if the queue overflows, just convert into a real tx?
+00:24:41 <aj> if the queue overflows, fluff the oldest entry in the queue? maybe?
+00:27:14 <sipa> aj: interesting, i think that could work
+00:27:56 <aj> \o/
+00:28:17 <glozow> dumb question, can u rate limit by sigops?
+00:28:37 <sipa> glozow: sigops are (for the purposes of fee estimation/standardness) converted to vsize
+00:29:02 <sipa> a transaction's effective vsize is max(real vsize, 20*sigops)
+00:29:28 <glozow> ohhh right 🧠
+00:30:33 <sdaftuar> sipa: aj: just getting caught up here. its been a while since i've thought about this but i think anything that uses a rate limit can be trivially attacked, to force worst case behavior--
+00:31:20 <sipa> sdaftuar: yeah, that's also what i remember from thinking about it earlier
+00:31:23 <sdaftuar> and it seems to be that worst case behavior is just one-hop dandelion. one-hop dandelion is probably still pretty good (would be nicce to see a writeup on that), but if that's all we can guarantee, it might be a lot easier to just implement one-hope dandelion and all it a day
+00:32:31 <sipa> but in this design, if you have a few peers that constantly send you stem txn at max rate, they'll just cause their own queue to overflow, and not affect relay of other peer's stems i think?
+00:32:48 <glozow> what’s one-hop dandelion? like only 1 stem?
+00:33:15 <sipa> glozow: "when you have a new tx, only send it to one peer, and don't add it to your own mempool (except after a delay)"
+00:33:42 <glozow> mm, thanks sipa
+00:33:53 <sdaftuar> with dandelion you take all your inbound transactions and funnel them to 1 or 2 outbounds, so i think you could cause your outbound peers to fluff all your ransactions even if none of your inbounds are exceeding the rate limit
+00:34:26 <sipa> need to think more about this
+00:34:33 <aj> i think if average dandelion stem length is 10, and there's 10k publicly reachable nodes, then the average node only stems 1/1000th of the number of tx's it sees flooded, so if you set the dandelion rate limit to 10% of your tx rate limit, and only have 100 tx-relay peers, no honest peer will hit the rate limit?
+00:35:40 <aj> (i think the bip's proposed 10% odds of fluffing gives an average path length of ~10)
+00:36:56 <sdaftuar> sipa: aj: did i ever share a writeup of the issues i found with dandelion with you guys? i know i analyzed this at some length a couple years ago, but i need to find my notes
+00:36:59 <aj> sdaftuar: "one-hope dandelion" is a great typo :)
+00:37:03 <sdaftuar> lol
+00:37:12 <sipa> sdaftuar: i only know of your bitcoin SE answer
+00:37:30 <aj> sdaftuar: pretty sure i wasn't paying attention in depth at that time
+00:38:05 <sdaftuar> i remember writing up something more detailed explaining why i thought we needed to double the mempool (ie, allocate stempool memory equal to the mempool) to immplement dandelion without introducing DoS vectors
+00:38:11 <sdaftuar> but i need to find that again
+00:38:45 <aj> sdaftuar: i think one-hop dandelion would already solve all the protocol work; so upgrading to n-hop dandelion would be a per-node "relay-policy" update after that too
+00:39:25 <sipa> one-hope dandelion could even be done without any protocol changes (if we expect the peer to always convert a stempool tx to a real one, just send it as a normal one)
+00:39:44 <aj> aww
+00:40:19 <sdaftuar> one of things i remember discussing with morcos was that we could implement a modified version of dandelion where we fall back to fluffing everything if any kind of DoS scenario seemed to be happening... his suggestion (if i remember right) is that such an outcome would strictly be better than what we do today
+00:40:52 <sipa> i remember that too, and i remember not being convinced it's worth the implemention complexity in that case
+00:40:55 <sdaftuar> my concern was that i didn't like the idea of advertising that we implement Dandelion (as described in the paper) but in practice we get behavior worse than that whenever adversarial conditions strike, which is something that is likely unobservable
+00:41:09 <sdaftuar> but if we just implemented one-hop dandelion, i think that's pretty trivial -- it's basically just a wallet behavior
+00:41:34 <aj> it's changing RelayTransactions to have a flag to only pick a couple of outbound nodes, instead of everyone?
+00:41:36 <sdaftuar> the only downside to that is there's no writeup of how that improves privacy
+00:41:39 <sdaftuar> but it probably does
+00:42:11 <sdaftuar> aj: yeah something like that, and not accepting the transaction to our own mempool
+00:42:18 <sipa> sdaftuar: i remember talking to giulia fanti at FC about this; she mentioned a paper on one-hop dandelion (or some other simplified version), but never saw anything of it
+00:42:18 <sdaftuar> on some timer
+00:42:34 <sdaftuar> sipa: yes i recall discussing the same with her. i was hoping we'd get an analysis :)
+00:43:47 <sdaftuar> ok here's a gist i wrote up in 2018 on this, no idea if this will make sense because i haven't re-read it: https://gist.github.com/sdaftuar/152812f1e862559e2afdcc8135498e2c
+00:51:32 <aj> there's no actual value to spamming dandelion, it's just a DoS, right? (spamming the mempool by comparison lets you use it as distributed storage or a broadcast medium)
+00:51:52 <sdaftuar> yeah free relay (use network bandwidth for free)
+00:54:43 <sipa> and possibly it may reduce the privacy of those legitimately trying to use dandelion
+00:54:56 <sipa> not sure if you would call that "value"
+00:55:07 <sdaftuar> sipa: right, depending on what we do in response
+00:55:09 <aj> but stemming doesn't let you choose who it gets relayed to?
+00:56:41 <sdaftuar> it's hard to discuss without a specific proposal but i think if there's a scenario where (say) exceeding a rate limit causes everything to be fluffed, we probably should assume that an attacker will find a way to exceed the rate limit whenever they care to deanonymize other transactions
+00:56:57 <aj> i guess if you control 2% of the network, you've got 20% chance of your msg hitting a node you control, and that's only 220 nodes
+00:58:08 <sdaftuar> i think morcos' point to me was that we still get *some* benefit in that scenario, but i figure we might as well just code up and promise what we can actually deliver -- if it's just one-hop dandelion, that's pretty simple too
+01:00:13 <sipa> (very much brainstorming) if the issues with dandelion are purely due to its funneling effect... would it make sense of an alternative that doesn't have that (e.g. define a random routing network between all your peer, but keep it bijective)
+01:00:48 <aj> funneling effect?
+01:01:44 <sdaftuar> aj: at any given moment, a small fraction of nodes will fluff most of the transactions
+01:02:01 <sipa> funneling = the fact that it maps many input peers to few output peers
+01:03:08 <sipa> which is what i think interferes with setting rate limits, because whatever rate limit you are willing to accept on your inputs will be lower than what you may be producing as output 
+01:03:22 <sipa> even under honest conditions
+01:08:39 <aj> is that true after the first hop? the only nodes receiving stems are reachable nodes, but for a reachable node, the number of incoming connections from reachable nodes on average should be less than the number of outgoing connections?
+01:10:40 <aj> mmm
+01:11:11 <aj> seems like the best idea is to resurrect the sims, see how one hop dandelion performs, and then re-sim more complicated things?
+01:11:15 <sdaftuar> aj: the reason dandelion achieves privacy is because we assume that fluffing is the observable behavior (and the stem phase is mostly unobservable), and so the only way we can get privacy is by having a small fraction of nodes fluff more than their fair share of transactions (otherwise, an attacker could try to learn the mapping of origin node to fluff node, roughly)
+01:12:32 <aj> aha, "dandelion-lite" was the one-hop variant, and https://github.com/gfanti/dandelion-simulations/commit/598cf93eb77e65c635be932010f9b762311da95f looks like the sim code for it
+01:13:28 <aj> sdaftuar: hmm, i thought the argument (at least for n-hop dandelion) was that the mapping between source node and fluff node was unpredictable and changed regularly
+01:14:32 <sdaftuar> i think if there was just a bijection of input node to output node, that an attacker could just learn the network by connecting to all the listenign nodes and relaying one transaction and seeing where it came out?
+01:14:51 <sdaftuar> you'd have to repeat it as peers cycled, but seems like not too hard to learn
+01:16:26 <sdaftuar> i think multiple input to one output is how you make observed transactions indistinguishable (as far as source goes)
+08:11:25 <bitcoin-git> [bitcoin] practicalswift opened pull request #21169: fuzz: Add RPC interface fuzzing. Increase fuzzing coverage from 65% to 70%. (master...fuzzing-rpc) https://github.com/bitcoin/bitcoin/pull/21169
+09:23:37 <bitcoin-git> [bitcoin] martinus opened pull request #21170: bench: Add benchmark to write JSON into a string (master...2021-02-benchmark-BlockToJsonVerboseWrite) https://github.com/bitcoin/bitcoin/pull/21170
+12:03:03 <michaelfolkson> I'm not 100 percent clear on when you should open an issue in the Core repo if you get an error you are not expecting so posting here. Maybe this should be in #bitcoin even
+12:03:45 <michaelfolkson> Regardless I upgraded one of my 0.19 nodes (Ubuntu) to 0.21 and got this error message
+12:03:53 <michaelfolkson> "2021-02-13T11:42:47Z ERROR: DeserializeFileDB: Failed to open file /home/michael/.bitcoin/anchors.dat"
+12:04:19 <michaelfolkson> Is that expected?
+12:07:59 <michaelfolkson> anchors.dat was only introduced in 0.21 right? But why should it be an error message? It is expected behavior if upgrading
+12:08:16 <michaelfolkson> (not to have an anchor.dat file)
+12:13:11 <michaelfolkson> I guess not having the file is a reasonable motivation for an error message
+12:14:53 <michaelfolkson> I'm just misunderstanding when it should be labeled ERROR and when it should be "nothing to worry about" logging
+15:38:20 <jonatack> michaelfolkson: that "Failed to open file" error message if no anchors.dat is found seems to be expected, if a bit surprising after an upgrade, see addrdb.cpp::DeserializeFileDB() and streams.h::CAutoFile::IsNull(), and git grep -ni "failed to open" shows that this seems to be the standard error message on file.IsNull()  
+15:40:29 <jonatack> thatsaid, idk if there is a bool flag or function for "we just upgraded" that could be checked...
+15:42:09 <jonatack> (if the version of bitcoind is persisted somewhere)
+15:42:52 <jonatack> i'm not aware of one
+15:43:34 <jonatack> could it be added to settings.json?
+15:44:09 <michaelfolkson> Instinctively when I see ERROR I think "Uh oh something is wrong" rather than "Don't worry this file isn't yet created but we can create it for you"
+15:46:57 <michaelfolkson> Presumably if you installed 0.21 from scratch (ie not upgrading from 0.19 to 0.21) you would also get that error message
+15:47:16 <jonatack> sure. my guess is the added complexity required to handle that more-or-less-one-off case wasn't considered to be worth it, if it was considered
+15:47:44 <michaelfolkson> Right, makes sense, thanks
+17:37:35 <bitcoin-git> [bitcoin] laanwj pushed 2 commits to master: https://github.com/bitcoin/bitcoin/compare/bf3189eda65d...b08cbd09b8f0
+17:37:36 <bitcoin-git> bitcoin/master c943326 Luke Dashjr: doc/bips: Add BIPs 43, 44, 49, and 84
+17:37:36 <bitcoin-git> bitcoin/master b08cbd0 Wladimir J. van der Laan: Merge #21028: doc/bips: Add BIPs 43, 44, 49, and 84
+17:37:55 <bitcoin-git> [bitcoin] laanwj merged pull request #21028: doc/bips: Add BIPs 43, 44, 49, and 84 (master...bips_44-49-84) https://github.com/bitcoin/bitcoin/pull/21028
+20:05:53 <bitcoin-git> [bitcoin] jonatack opened pull request #21171: Save client version to the settings file on shutdown (master...persist-version-on-shutdown) https://github.com/bitcoin/bitcoin/pull/21171
+20:06:11 <jonatack> michaelfolkson: ^
+20:11:16 <michaelfolkson> Cool, I think this could be useful though others may need to be convinced on what exactly it will be used for
+20:12:10 <michaelfolkson> Potentially it is a first step to ironing out some kinks in the upgrading process?
+20:12:50 <michaelfolkson> Recognizing when an upgrade is happening and providing better logging around it to the user?
+20:15:38 <jonatack> Yes, anything that could benefit from knowing if the client version changed since last shutdown.
+20:17:08 <michaelfolkson> Nice, thanks for thinking about it and opening a PR on it. Wasn't expecting that :)
+20:18:23 <jonatack> 👍
+20:52:05 <luke-jr> I'm not sure we want to behave the same if some user sets -version=foo?
+20:53:01 <luke-jr> maybe calling it "lastrunversion" or something less accident-prone
+21:04:13 <jonatack> luke-jr: yes, hesitated to call the field "last_run_version" and went for the simpler "version", pending feedback (I'm confused by what you mean with "user sets -version=foo")
+21:15:24 <luke-jr> jonatack: anything in settings.json doubles as a bitcoin.conf option at least, on?
+21:15:25 <luke-jr> no?8
+21:23:55 <jonatack_> gleb: in case it's helpful, after your latest push the erlay PR now builds for me cleanly and the functional tests run without --enable-debug, but I am still seeing the many lock order errors I described in the PR comments after building with --enable-debug 
+21:24:00 <jonatack_> luke-jr: checking
+21:28:24 <jonatack_> luke-jr: yes, seems so. hm, -version isn't a conf option a
+21:28:40 <jonatack_> afaik, but point taken to maybe use a more specific field name
+21:34:24 <jonatack_> luke-jr: thanks
+21:35:38 <luke-jr> np
+21:48:26 <prayank> only "labelled" addresses belong to address book in bitcoin core wallet?
+21:49:30 <luke-jr> prayank: not anymore
+21:49:37 <luke-jr> IIRC
+21:50:08 <prayank> Interesting. I have few questions.
+21:52:25 <luke-jr> prayank: define "labelled" ☺
+21:53:32 <luke-jr> in particular, pay attention to the distinctions in c5966a87d1f
+21:54:20 <prayank> luke-jr: setlabel "address" "my-label"
+21:55:59 <prayank> Checking https://github.com/bitcoin/bitcoin/commit/c5966a87d1fdd7a98f2baee5b2deddd541fdfb5a right now
+21:56:02 <luke-jr> prayank: that will turn change into non-change
+21:56:05 <luke-jr> I think
+21:56:28 <prayank> luke-jr: yeah thats the issue I need to fix :)
+21:56:35 <prayank> My questions are:
+21:56:38 <prayank> 1. Is "wallet.cpp" the only file I should be searching in if trying to fix something related to change addresses?
+21:56:39 <prayank> Context: https://github.com/bitcoin/bitcoin/issues/20795#issuecomment-770267178
+21:56:39 <prayank> 2. According to comments in Cwallet::IsChange, payment to a script that is ours, but is not in the address book is "change address". Is this correct or its more complex?
+21:57:07 <luke-jr> prayank: it can be in the address book now
+21:57:59 <luke-jr> just not with a label
+21:58:34 <prayank> luke-jr: What is address book in bitcoin core wallet? What makes an address belong to address book?
+21:59:10 <luke-jr> m_address_book
+22:02:55 <prayank> luke-jr: Thanks
+22:31:24 <bitcoin-git> [bitcoin] laanwj pushed 2 commits to master: https://github.com/bitcoin/bitcoin/compare/b08cbd09b8f0...43981ee2c84a
+22:31:25 <bitcoin-git> bitcoin/master 9305862 Sjors Provoost: wallet: load flags before everything else
+22:31:25 <bitcoin-git> bitcoin/master 43981ee Wladimir J. van der Laan: Merge #21127: wallet: load flags before everything else
+22:31:54 <bitcoin-git> [bitcoin] laanwj merged pull request #21127: wallet: load flags before everything else (master...2021/02/wallet_flags) https://github.com/bitcoin/bitcoin/pull/21127
+22:40:02 <bitcoin-git> [bitcoin] laanwj pushed 2 commits to master: https://github.com/bitcoin/bitcoin/compare/43981ee2c84a...e4f0c4cd73d8
+22:40:03 <bitcoin-git> bitcoin/master fa051c2 MarcoFalke: doc: Guix is shipped in Debian and Ubuntu
+22:40:03 <bitcoin-git> bitcoin/master e4f0c4c Wladimir J. van der Laan: Merge #21163: doc: Guix is shipped in Debian and Ubuntu
+22:40:22 <bitcoin-git> [bitcoin] laanwj merged pull request #21163: doc: Guix is shipped in Debian and Ubuntu (master...2102-docGuix) https://github.com/bitcoin/bitcoin/pull/21163

@@ -1,0 +1,72 @@
+09:55:32 <sipa> _aj_: in what way does the formula i implemented differ from what you thought?
+09:59:26 <sipa> ah, the use of time-since-send, rather than a fixed % per trickle?
+10:01:10 <_aj_> sipa: i was making the drain rate proportional to the incoming rate, rather than the queue size?
+10:03:47 <sipa> 08:12:33 < sipa> it should just be past_avg -= to_send
+10:03:47 <sipa> 08:12:46 < sipa> .. and then past_avg just becomes equal to the queue size
+10:04:07 <sipa> i stopped using a separate variable for tracking rate here, because the queue size is an exact proxy for it
+10:05:04 <_aj_> hmm
+10:05:22 <_aj_> well then it must just be that i was using the average time rather than the actual time?
+10:06:11 <sipa> yeah
+10:06:11 <_aj_> right, because we stopped scaling past_avg down by q
+10:06:34 <sipa> also, you use max(target, queue_size * (1-q)) rather than (target + queue_size * (1-q))
+10:06:56 <_aj_> sure, but that should be a trivial difference
+10:07:37 <sipa> indeed
+10:09:09 <_aj_> so this is just saying either max(70, 0.08 * inv_to_send.size()) or 70 + 0.08 * inv_to_send.size() ?
+10:09:46 <_aj_> and a queue of 5000 gives a inv of size 400 or 470 or so
+10:09:55 <sipa> right
+10:10:37 <sipa> you think using actual time is worse than avg_time?
+10:12:12 <_aj_> i think having a queue of only 5000 and sending a single inv with 2000 entries seems bad/unnecessary? i can't remember what it takes for us to start ignoring invs though
+10:13:12 <_aj_> the more predictable the size of our invs are over some unit of time, the better for erlay, i think?
+10:15:16 <_aj_> so 0.08 there is just changing the current 5-per-1000 logic from an avg-time-in-q  of ~1000 seconds to 60 seconds
+10:16:39 <_aj_> or changing 5-per-1000 to ~5-per-60
+10:16:44 <sipa> right
+10:18:33 <sipa> i like the real-time formula better because it means the amount sent per time is less variable (because it doesn't depend on the trickle timing)
+10:18:49 <sipa> but of course the amount sent per trickle is more variable
+10:23:14 <_aj_> should just be "0.08 * time_since / target" without the exp() stuff in the case?
+10:24:02 <_aj_> "that case". why would my fingers type "the" there, seriously.
+10:26:59 <sipa> _aj_: sure, that also has the "just a function of time" property, but no longer has an average-time-in-queue that's independent of incoming rate
+10:29:36 <_aj_> sipa: that property feels contradictory to the goal of smoothing out spikes -- doesn't smoothing out spikes imply that a high incoming rate should be associated with a higher aveage-time-in-queue?
+10:30:47 <sipa> _aj_: at low/reasonable rate, yes; at high rate, i think a fixed avg-time-in-queue is desirable because the alternative is a possibility for a quickly growing queue
+10:32:48 <sipa> the alternative is dropping transactions at the source
+10:35:57 <sipa> the earlier quadratic formula i suggest was even more aggressive, in that it results in a decreasing time in queue with increasing rate
+10:36:26 <_aj_> i guess there's a few different rates -- ~5-7 tx/s is what we see normally; < 14 tx/s is what we cope with without this; sustained <80 tx/s would give us a queue of ~5000 which seems fine; but dumping 50k or 100k txs (12MB?) in short order is possible too...
+10:40:26 <sipa> should we have 3 "parameter rates", 1 for "no delay", 1 for "smooth out", 1 for "drop stuff" ?
+10:42:26 <_aj_> could we rate limit in RelayTransaction? use a token bucket with an 80/s rate, and just create a global queue of transactions to relay onwards once we have tokens again if we run out?
+10:43:19 <sipa> that lacks the nice quality-sorting we can do at inv time
+10:43:41 <_aj_> we could quality-sort the RelayTransaction queue
+10:44:41 <sipa> that would have the cpu-resource benefit of only doing the sorting oncew
+10:44:48 <sipa> rather than for every peer
+10:46:27 <_aj_> maybe? we'd need to go through the entire queue every now and then to drop stuff that's been removed from the mempool?
+10:48:03 <_aj_> maybe as a global queue the mempool could manage it and directly remove txs from it though
+10:49:26 <sipa> but you'd still need per-peer data to know what has been relayed to them alreasy
+10:49:48 <sipa> though, the alreadyknown filter already partially has this information
+10:50:16 <sipa> this is sounding a bit like dzxzg's idea earlier
+11:01:24 <_aj_> sipa: if you cap the RelayTransaction rate at 80/s, and do 0.08*q for inv, i think that caps the per-peer q at perhaps 5000 txs?
+11:02:56 <_aj_> sipa: (ie, 1000 in the queue due to sustained load, plus a minute's worth of 80/s txs for another 4800, where a minute between invs happens maybe once every 9 days?
+11:18:45 <_aj_> sipa: maybe could have a set<txiter> of unrelayed txs managed by the mempool, sorted by quality; and use the quality lookup to remove tx from the set when they're removed from the mempool? would be removing and reinserting when the quality score changes (if chunking changes?) though
+11:23:21 <sipa> _aj_: and refcounted by how many peers it still needs to be relayed to?
+11:25:32 <_aj_> sipa: i think it gets relayed to everyone that's currently connected as soon as it gets a token?
+11:28:36 <_aj_> sipa: i guess could track time and compare against CNode::m_connected or perhaps track VERACK time or mempool sequence?
+11:33:35 <sipa> _aj_: could have a timeout, where transactions can only stay in the set of unrelayed txn for a finite amount of time, and if they reach that timeout (not evicted by better relayable ones, and not yet relayed to everyone), just blast it out
+11:37:07 <_aj_> sipa: if you had a boost::multi_index instead of a set, a timeout would be easy to manage. would've gone with dropping (not relaying) rather than blasting out though. a set<txiter> is 32B per tx, so 100k txs in the queue is just 3MB, and if you've got 100k backlog dropping stuff at the bottom seems fine
+11:37:25 <_aj_> sipa: oh, the other thing you could do is increase the mempool minfee when the to-relay queue gets too big
+11:39:11 <_aj_> (or have a separate "min incoming fee" and increase that and apply it to feefilter)
+13:01:26 <sipa> _aj_: i'm wondering if post-cluster-mempool, we could do something like keep per-peer an iterator into the chunk index ("mostly relayed every chunk with feerates higher than this") + a set of unrelayed transactions before that point
+13:02:58 <sipa> and at inv time, first take from the unrelayed set (using the existing heapify approach, i guess), and if it empties, start advancing the iterator
+13:03:56 <sipa> effectively making the entire chunk index the set of to-be-relayed transactions
+13:05:21 <sipa> it doesn't even need to be an iterator; for layer separation it'd be fine to just store a per-peer chunk feerate, and a set of transactions whose chunk feerate is (or was, at some point) higher than that
+14:39:23 <_aj_> sipa: i don't see how that would work at all? we'll get new transactions both above and below the iterator, and need to keep track of anything not relayed in either case?
+14:41:37 <sipa> well you don't need to keep track of any transaction with a feerate below the "up to this feerate" value
+14:41:56 <sipa> because it's just implicitly all transactions whose feerate below that point that still need to be relayed
+14:42:28 <sipa> but it may indeed not gain us much, as in the steady state, that feerate will equal the feefilter rate
+14:44:55 <_aj_> sipa: if your mempool has feerates from 10sat/vb to 50sat/vb, and you've relayed everything, and your iterator is at 50sat/vb; then you get a huge mass of txs in the 20sat/vb to 120sat/vb range, your pointer will just get stuck at 20sat/vb and not do you any good?
+14:45:28 <_aj_> oh, below that point, so it's stuck at 10sat/vb forever
+14:47:37 <sipa> i guess the feerate i'm imagining being stored is "the lowest chunk feerate of any mempool transaction which you've relayed to this peer"
+14:47:56 <sipa> anything with a lower feerate you don't need to add to the set
+14:48:57 <sipa> but it sounds like a mess to keep track of, and i'm not sure it really helps with anything
+14:50:06 <_aj_> i just can't see how this can do anything useful? you'll have relayed txs both above and below any pointer (above because that's priority, below because they're old and there was less pressure), and you'll get new txs both above and below, so you have to track the ones below (because they're less likely to be sent) and may have to track the ones above (if the rate becomes too high)?
+14:51:04 <sipa> yeah
+14:51:18 <sipa> please disregard
+14:51:39 <_aj_> you could invert the logic at a point -- track the ones to be relayed above a point, and track the ones already relayed below that point; but that seems fiddly and probably not useful
+15:18:56 <instagibbs> https://github.com/lightning/bolts/pull/1292 another great entry in the annals of mini*
+18:15:37 <darosior> hah

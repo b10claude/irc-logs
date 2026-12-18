@@ -1,0 +1,106 @@
+13:42 <elichai2> Did anyone look at the btcd implementation of secp256k1? (safety, speed etc)
+13:58 <gmaxwell> elichai2: a long time ago, it's pretty slow and not even trying to resist timing sidechannels, IIRC.
+13:59 <gmaxwell> I recall that has a number of really weird optimiztions. like extra functions to optimize cases that would only occure 1:2^256 times.
+13:59 <gmaxwell> maybe whomever was writing it was getting paid by the line of code.
+14:01 <elichai2> So any go project is better off writing bindings?
+14:02 <gmaxwell> There already are bindings.
+14:05 <gmaxwell> anyways, when evaluating these things I usually go look and see if there was a reasonable attempt to eliminate privkey sidechannels in keygen/signing;  and I look at the test to see if there is any chance that the tests could have caught a bug in their field arith (like a missing carry)-- this latter because there have been a number of crappy ecc libraries for bitcoin user that would actually generate
+14:05 <gmaxwell> the wrong pubkey for your private key, which is a pretty devistating flaw.
+14:16 <elichai2> Yeah, I'll try to review it. The first thing though is to make sure it's even verifying that the pubkeys are on the curve :)
+14:17 <elichai2> Thanks for the advice
+14:18 <gmaxwell> hm, https://github.com/btcsuite/btcd/blob/master/btcec/btcec.go#L268 purports to have a 7mul,4sqr gej_add_ge.  We tried the same one (I think) but needed an extra normalize which made it a performance loss.  Their field is also 10x26... so either they're faulty or perhaps it would have actually worked for us.
+14:19 <gmaxwell> (seems like in general they don't realize that normalizing is slow, they do it a lot for no obvious reason, and don't account for it in their numbers)
+14:26 <elichai2> I still don't quite get normalization and using limbs bigger than the field. And there's sadly no good resource for bignum field arithmetic
+14:27 <elichai2> I should probably ask roasbeef why he doesn't replace the secp with bindings
+14:27 <gmaxwell> elichai2: image you make a bignum the naieve way.
+14:27 <gmaxwell> imagine*
+14:28 <gmaxwell> so you've got like 8  32-bit words for your 256 bit value, right?
+14:28 <gmaxwell> and you want to add two of those togeather.
+14:29 <gmaxwell> Every time you add you need to go propagate all the carries between all the words, ... then if the amount overfolows, handle the modulus, and propagate whatever it leaves over.
+14:29 <gmaxwell> That carry propagation is slow because you end up having to branch on single bits between the words (or some constant-time equivient).
+14:30 <gmaxwell> So all the overcomplete representation does is gives you extra room in each of the digits so you can defer and batch performing the carries.
+14:30 <gmaxwell> this makes operations like repeated additions or multiplications with small constants almost free compared to the cost of doing it with a fully packed number.
+14:31 <gmaxwell> for general multiplication and squaring the overcomplete representation isn't a help... but any time there are multiple additions or multiplies with small integers its a big win.
+14:33 <gmaxwell> (there are other number representations that are more efficient for lots of multiplies in a row without additions, but basically the only places we do that are the inv and sqrt ladders)
+14:36 <gmaxwell> It's more obvious when you think about what addition and multiplication do to the bit-lenghts of numbers.  Adding two N-bit numbers gives you at most a N+1 bit number.  Mutiplying a N and M bit number gives you a N+M bit number... etc.
+14:37 <elichai2> hmm makes sense. altough that requires having a brain model on what exactly is actually the real number (because if you just have i.e. 2 128bit integers, then it's F[0] + F[1]*2^128. but when it's overcomplete it's hard to calculate that in the head)
+14:38 <gmaxwell> well it's not that different--- same kinds of exponents, but they're closer than the size of F implies.  like for 10x26  it's like you have digits with 26-bits...
+14:39 <gmaxwell> It's just that they're allowed to overflow. :P so there are multiple ways to represent most numbers.
+14:40 <gmaxwell> in secp256k1 there are several kinds of normalization... obviously full normalization puts it back to 52 or 26 bit digits, and makes it under the modulus...
+14:40 <gmaxwell> but there are other less strong kinds of normalization used where fully normaization isn't necessary.
+14:40 <elichai2> so the first digit can be half of it X*1 and the other half X*2^26? lol
+14:41 <elichai2> gmaxwell: if i'm honest most of the time I normalize if the `VERIFY` complains hehe
+14:42 <gmaxwell> like in base ten I would write a the number 12 as   1   2    .... but overcomplete  I could instead write 0 12,  but after normalizing it would become 1  2.
+14:43 <gmaxwell> elichai2: in VERIFY builds we add a magnitude field to every field element that tracks how much bit-inflation has possibly happened, given the operations.. and there are checks that yell.
+14:45 <gmaxwell> but it's not hard to anticipate the result,  addition adds on unit of magnitude,  a mul_int adds as many as the number you're mutiplying with has bits...
+14:46 <gmaxwell> also take care,  5x52  has more free space than 10x26... so if you're not careful you can write something that 'works' but then doesn't work on 32-bit.
+14:46 <elichai2> yeah the multiplication is a bit harder, because you need to know the size of the numbers
+14:47 <gmaxwell> well you know their maximum.
+14:47 <gmaxwell> like if you don't know the maximum you cant use mul_int regardless, you have to use a full field multiply.
+14:48 <elichai2> wait, I thought both 5x52 and 10x26 can go to 320 bit
+14:48 <elichai2> (because it's 5x64 and 10*32)
+14:48 <gmaxwell> the maximum magnitude would be 64-52 and 32-26 respectively-- how much extra headroom is in each digit.
+14:50 <elichai2> so why 5x52 instead of 3x86? (i.e. 3 __int128)
+14:50 <gmaxwell> if you want your head to really hurt, there is some ed25519 stuff out there where they use mixed radix... where the bases of different digits are different.
+14:51 <gmaxwell> elichai2: there isn't a real 128-bit register on the computers we use.  __int128 is a bit of compiler provided bignum.  (we use it in the codebase to get access to the 64x64->128 multiply that 64-bit cpus have).
+14:51 <gmaxwell> you could write an implementation that used 3x__int128 , but it would be slower.
+14:52 <elichai2> well yeah as you said x86_64 can compile some of these down to bigger instructions, but I would think the compiler can do a good job at it
+14:52 <gmaxwell> also it would be a pita to write, because somewhere inside it, it would need a 128x128->256 multiple, and there isn't one of those.
+14:52 <elichai2> I really want to benchmark llvm's arbitrary precision numbers
+14:53 <gmaxwell> somewhere between extremely slow and extraordinarly slow, -- by our standards.
+14:53 <gmaxwell> I'm sure.
+14:53 <elichai2> really?
+14:53 <elichai2> the compiler guys are really that bad at bignum?
+14:53 <gmaxwell> general bignum code is _slow_ because carries suck.  It's not that compilers are not good at it.
+14:54 <elichai2> well gmp is pretty damn fast
+14:54 <gmaxwell> if you go write bignum code, you'll see.. to handle carries you're shifting and bitmasking and doing extra adds.. and the operations are all sequential.
+14:55 <elichai2> yeah I started working on one: https://github.com/elichai/ecc-secp256k1/blob/master/src/u256.rs
+14:55 <elichai2> but maybe I should give 5x52 a try and implement one myself
+14:55 <gmaxwell> elichai2: GMP has a lot of extraordinary algorithims in it. But for basic add/mul_int sort of stuff it's pretty slow. plus function call overheads.
+14:56 <elichai2> (this code works but screws up carries sometimes lol )
+14:56 <gmaxwell> lol, see also my earlier comment about reviewing implementations for testing sufficient to find carry bugs.
+14:56 <elichai2> yep
+14:57 <elichai2> currently by toy secp uses gmp in the background for everything so I wanted to remvoe it (potentially to add it to libsecp test framework) but my current impl has a bunch of bugs and I just left it
+14:57 <gmaxwell> in any case, general arbritary precision int stuff isn't in a position to use tricks like overcomplete numbers... so they're stuck with the normal reasons that bignums are slow.
+14:58 <elichai2> make sense
+15:00 <gmaxwell> if if it interests you,  intel came out with some additional operations that speed up bignum math.  field arith in secp256k1 that has asm could probably be made a bit faster using them. -- intel ADX.
+15:01 <gmaxwell> basically it just gives you two carry flags for the adders, so you interleave using one or the other so the cpu can do more of the additions in parallel when otherwise it couldn't due to contention for access to the carry flag.
+15:03 <gmaxwell> regarding using other code as comparison point, it's somewhat better if it works differently--- reduced chances of it making the same mistake.
+15:03 <elichai2> intel ADX? i'll look at it. I tried to think before if we could somehow utilize SSE/AVX in field arithmetic but it requires some parallelization
+15:03 <elichai2> "it's somewhat better if it works differently" what do you mean?
+15:04 <elichai2> you mean implement without looking at the current implementation in place?
+15:04 <gmaxwell> I mean if you make your code 5x52 there is an increased risk that libsecp256k1 and your code both make the same error and would get consistently wrong results.  So for testing purposes its a little better if you do ... basically anything else. :P
+15:05 <gmaxwell> even if you don't look if you implement the same algorithim you're likely to make the same mistakes...  varrious studies of software development show very high levels of correlation between bugs in 'independant' implementations.
+15:06 <elichai2> oh hehe yeah :) altough I already found bugs in RFCs due to me implementing from the RFC and not the code (even though I then found i'm not the first to notice lol)
+15:06 <gmaxwell> (which is why we can't write ultra robust software by hiring eleven freelancers to write independant versions then take the majority :P )
+15:06 <elichai2> anyhow, are you talking about adding it as test or adding it in asm/C to make things faster?
+15:06 <elichai2> gmaxwell: lol. I wish that would solve everything
+15:07 <gmaxwell> sorry, I switched topics back on you.  For the subject of adding your code as a test it's better if youre code is uses a different algo. I mentioned that because you mentioned maybe trying 5x52.
+15:08 <elichai2> right ok yeah I guess you're right. I would continue working on the u256 implementation, but it seems the PR lost attraction (probably because it's rust)
+15:09 <elichai2> i'll go read on intel adx :)
+15:09 <gmaxwell> as far as AVX2 goes,  it would be a relatively straight forward (lol) task to port the 10x26 field arithmetic to run 8-way parallel on AVX2.  From that you could then make an 8-way parallel version of gej_add_ge....  this would likely be a big speedup for batch verify... and useless elsewhere.
+15:09 <gmaxwell> no one has done it because it's just a lot of not terribly interesting work.
+15:09 <elichai2> (altough after I went to implement siphash with SSE4.2 just to see it's slower i'm pretty warry of manual instructions lol)
+15:10 <gmaxwell> the 10x26 field code is a LOT slower, but running a bunch of it in parallel can make up for a lot.
+15:10 <gmaxwell> but the only place where we can really make that much use of parallelism is in the pippenger code (big batches).
+15:21 <gmaxwell> hm. actually. A smaller but potentially really useful AVX2 project would be to make a many way parallel sqrt. It requires fewer operations than group law (just mul and sqr)... and for big batch schnorr, sqrt() time is pretty considerable.
+15:22 <gmaxwell> (because it's needed to decompress pubkeys and R values)
+15:23 <gmaxwell> also because the sqrt is all muls and squares,  it's already a candidate for using montgomery multiplication.
+15:24 <elichai2> aren't we using sqrt in schnorr just for quad residue?
+15:24 <elichai2> (which a fast jacobi impl would probably be better than parallalizing it)
+15:24 <gmaxwell> elichai2: no, (also sqrt for the jacobi symbol is a super inefficient way of doing that...)
+15:24 <gmaxwell> sqrt is needed to get the y values of the pubkey and R.
+15:25 <elichai2> oh gej->ge right
+15:25 <gmaxwell> no, x only to ge.
+15:26 <gmaxwell> gej->ge uses an inversion, but we don't ever actually need to go to GE for schnorr validation, we can do the final test in projective space. Also inversions are batchable so even if we had any, they wouldn't be a problem. :)
+15:27 <elichai2> yeah gej is z^x and then devide. finding Y for X requires solving `y^2 = x^3 -C` so you need sqrt
+15:27 <gmaxwell> elichai2: when we get a pubkey or R we only get the x value of the point. We can't add points with only their X values, the group law functions take x,y (or x,y,z)
+15:27 <elichai2> * + 7 :)
+15:27 <elichai2> so `y = sqrt(x^3+7)`
+15:28 <gmaxwell> exactly.  sqrt(x^3+7) .. the sqrt has two answers but by spec, the one used on every R and P in bip-schnorr is the default one. :P
+15:29 <elichai2> oh I haven't even thought of that optimization heh, I only thought about not needing to do gej->ge. not that there's no condition +negation on the y (even though it's negligibl lol)
+15:29 <gmaxwell> in any case, for non-batch verification there is only one sqrt (for the P).  Also the ecmult is slower per signature for non-batch... so sqrt time is less of a concern there.
+15:31 <gmaxwell> but for big batches the ecmult per input becomes pretty small, and the sqrt starts mattering more.
+15:32 <gmaxwell> so that might be a fun project, since it's pretty self contained, could result in a non-trivial speedup, and it's relatively easy to review.
+17:36 <nickler> elichai2: an intro to bignums https://cryptojedi.org/peter/data/pairing-20131122.pdf
+17:58 <elichai2> nickler: Thanks :)

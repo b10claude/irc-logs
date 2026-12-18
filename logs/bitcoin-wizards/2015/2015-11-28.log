@@ -1,0 +1,198 @@
+00:03 <kanzure> "Amplifying side channels through performance degradation" http://eprint.iacr.org/2015/1141.pdf
+00:12 <instagibbs> "We show how to use the performance-degradation attack to amplify a  side-channel  enough  to  enable  exploiting  the  new  information leak. Using the combined attack, an adversary can break a private key  of  the secp256k1 curve,  used  in  the  Bitcoin  protocol,  after observing only 6 signatures."
+00:12 <instagibbs> OpenSSL, fwiw
+00:13 <gwillen> o_O wow that's really not so great
+00:15 <jcorgan> it's using openssl, so soon to be taken care of
+00:15 <sipa> jcorgan: signing has been not-OpenSSL since 0.10
+00:15 <katu> kanzure: cache stomping is relevant to all wNAF (and other precomputed ladders) implementations
+00:16 <jcorgan> sipa: oh, nice
+00:16 <katu> i suspect even even libsecp256k1 has a huge cache footprint? :)
+00:16 <instagibbs> its already taken care of, yeah
+00:16 <instagibbs> perhaps
+00:17 <sipa> katu: no wNAF used in signing, but yes, big cache
+00:17 <instagibbs> https://en.wikipedia.org/wiki/Elliptic_curve_point_multiplication#w-ary_non-adjacent_form_.28wNAF.29_method
+00:17 <instagibbs> and not Western National Angus Futurity
+00:18 <sipa> katu: but our signing code's memory access patterns are 100% deterministic, and independent of the private key
+00:19 <katu> sipa: indeed making compromising optimizations there would not make much sense anyway
+00:19 <katu> since signing is far from the bottleneck in usual setting; verification is
+00:19 <jcorgan> it begs the question of who runs signing operations on machines subject to this kind of side channel
+00:19 <sipa> katu: verification uses huge caches, wNAF, and various variable-time tricks :)
+00:22 <katu> sipa: i'm not too familiar with the code, but isnt the only way to be sure writing the whole signing routine in assembly?
+00:23 <katu> to make sure the bits of the scalar are not spilled somewhere for flush/reload
+00:25 <sipa> katu: i don't think flush/reload matters here... the code executed and the data accessed is independent of the secret
+00:26 <sipa> even if secret bits would spill
+00:26 <katu> sipa: wrt https://eprint.iacr.org/2014/140.pdf
+00:27 <katu> sipa: just monitor the different memory lines in montgomery ladder (or similiar double-and-add there)
+00:27 <gmaxwell> nope.
+00:27 <sipa> katu: we don't use a montgomery ladder specifically for that reason
+00:27 <katu> ah
+00:27 <katu> neat :)
+00:28 <sipa> katu: the code executed, and the memory accessed is always independent of the secret
+00:28 <gmaxwell> The memory accesses are entirely uniform in signing (assuming the compiler does nothing awful; which is something I've hand verified for a particular build-- but isn't promised by C, though it currently appears robust in existing compilers)
+00:29 <jcorgan> it's almost like you guys anticipated this and worked yourself silly reimplementing ECDSA properly
+00:29 <gmaxwell> (in theory a diabolical optimizing compiler could see through the conditional move structure and turn the accesses into indexing. But no such beast currently exists.)
+00:29 <sipa> jcorgan: i guess this is an example where theoretical security people were a step ahead
+00:30 <katu> jcorgan: i suspect bitcoin switched to its custom implementation exactly because of the earlier reported attack on openssl impl :)
+00:30 <gmaxwell> jcorgan: it's almost as if our source code had comments specifically describing these attacks and Bitcoin Core switched to using ours a year ago.
+00:30 <sipa> jcorgan: and the best practice advice had been "make memory accesses uniform" before such attacks became effective enough
+00:31 <katu> there are still fun attacks to go around tho, like "listening" to the EM noise from alu
+00:32 <katu> (or more likely bits being shuffled on lanes of dram memory bus)
+00:32 <gmaxwell> yea, we only have the weakest protections (but none none) against EMI/power sidechannels.  TD-Linux was setting up a measurement rig, and got some initial results; but they were contanimated by noise from USB that made it hard to use them.. he should have new results soon.
+00:32 <jcorgan> wondered how that went
+00:32 <kanzure> katu: or gigahertz radio noise from RAM
+00:33 <TD-Linux> yeah new amplifier board built but not tested yet
+00:33 <TD-Linux> also connected to a rpi now so I don't move cables around each time I test it
+00:33 <sipa> heh, that paper mentions libsecp256k1 and its secp256k1_ecmult function.... but that isn't used for signing
+00:33 <gmaxwell> sigh.
+00:34 <katu> kanzure: would need some heavy RF equipment than just hobby SDR, but potentially much better bandwith than just low frequency clicks?
+00:34 <sipa> it's not technically saying it's vulnerable; it's listing various techniques used
+00:34 <katu> sipa: probably made same mistake as me, just poked the code, instead of setting breakpoints
+00:35 <sipa> or contacting the authors :p
+00:35 <gmaxwell> sipa: good because Yuval knows! We asked him(?) to review our code and he did!  (and gave us useful feedback that we used to harden the implementation)
+00:36 <sipa> ah!
+00:36 <sipa> yes, i remember that; just didn't remember the name
+00:36 <gmaxwell> iirc he was the reason we changed from bitslice that was cacheline regular to indexless approach.
+00:36 <kanzure> this is why i do my name thing
+00:37 <sipa> gmaxwell: hmm, can't remember that; i though that was because of a paper that identified that bitslicing still brings lower indexes earlier available in memory
+00:37 <sipa> gmaxwell: but maybe he linked us to that paper
+00:38 <gmaxwell> He did, the ones that are cited in the source.
+00:40 <gmaxwell> DJB told me at FC15 that there was another paper which did the flush+reload attack with radically fewer than 200 probes, so I guess this is it. Funny that I didn't see this one before.
+00:41 <gmaxwell> katu: re "would need some heavy RF equipment than just hobby SDR"  the solution TD-Linux is using is to just run the device under test at a very low clockrate, e.g. 2MHz.
+00:41 <TD-Linux> also the SD card I put in the new rpi supports DISCARD which is interesting. mkfs.ext4 picked it up and automatically cleared it
+00:41 <gmaxwell> And then sampling at a few MHz is fine, esp if driven off a sync clock.
+00:41 <katu> gmaxwell: neat :)
+00:42 <katu> gmaxwell: though gives skewed image regarding real world practicality (i assume the likes of trezor use internal crystal to prevent this?)
+00:42 <TD-Linux> I mean, the goal is to make something practical with a lot of conditions first, then remove the conditions :)
+00:42 <gmaxwell> trezor is not really hardened hardened against an attacker with physical access.
+00:43 <katu> (by "this" i mean the whole class of glitching attacks)
+00:43 <jcorgan> it's harder but you can sample incoherently and recover the clock, then retime the samples
+00:43 <gmaxwell> My hope is that we'd be able to make a blind sidchannel measurement for CI, like litterly measuring the cross-correlation between the same and different secrets, and then being able to give a "sidechain energy dB" which is a worst case measurement, and track it as part of CI.
+00:44 <gmaxwell> katu: trezor has no security against glitching attacks.  (in fact for a long time you could just read out the nonce hamming weight by timinig it over usb and be within +/- 1 99% of the time.
+00:45 <gmaxwell> (the implementation was so slow that you did not need exotic hardware to do sidechannel attacks on it)
+00:45 <katu> gmaxwell: hmm, i vaguely remember talking with stick and he was talking about some sort of hardened TI MCU
+00:45 <katu> though i'm completely oblivious about trezor
+00:46 <TD-Linux> the CPU I'm using for this is the same as the one in the trezor (stm32f4)
+00:46 <katu> ah
+00:46 <gmaxwell> katu: it has 'crypto' features which are mostly not useful for bitcoin applications.
+00:46 <TD-Linux> err actually I think trezor is stm32f2, but similar.
+00:46 <katu> not EM protected, but glitching is very very old attack
+00:47 <katu> i remember cloning sim cards through it mid 2000s :)
+00:49 <gmaxwell> I was told last night that someone had managed to use a rare earth magnet to glitch embedded devices. Actually seems like not a terrible idea, you can get a surface field if >1 tesla... then just move it fast over the chip, should cause a fair amount of current.
+01:42 <bramc> My commentary on modular square roots for proofs of sequential work, pasted from an email:
+01:42 <bramc> Modular square roots have the advantage that the checking time for them is super fast. They have the disadvantages that the space of a proof is linear-ish on the time it took to generate, and they might be optimized dramatically in the future, especially if custom hardware is built specifically to be as fast as possible, quadratic blowup of power be damned. On the plus side, at current speeds for and for the amounts of t
+01:42 <bramc> ime I want they probably work great. On the downside it's likely that it's possible to get two or three orders of magnitude improvement in their times, which would cause a massive disruption in the short term, and once that speedup has happened the linear relationship will have caused the sizes of proofs to become unacceptably large. On the plus side, I'd view fostering the generation of such hardware and causing it to b
+01:42 <bramc> e well optimized to the limits of current technology to be a positive thing in and of itself.
+01:42 <bramc> On the whole, the naive approach is still clearly winning, but maybe if the size/time tradeoff could be made exponentialish instead of linearish a more sophisticated approach would win, even if custom hardware has the potential to be massively faster.
+01:44 <sipa> why is the proof linear in the time it took to generate?
+01:44 <sipa> the proof is just the root of the number, no?
+01:46 <sipa> also, not every number has a square root
+01:52 <bramc> sipa, You do it for something which does have a square root, and the number of modular exponentiations you have to do is based on the length of the modulus in bits
+01:52 <kanzure> "John Conway's contributions on mathforum.org (1993-2004)" http://mathforum.org/kb/profile.jspa?userID=526
+02:03 <sipa> bramc: i'm aware... but for something like PoW, I would expect that you have to try random inputs
+02:04 <sipa> bramc: which means that not only you need to square root quickly, you also need to be able to quickly determine that an input has none :)
+02:04 <bramc> sipa: I believe that if you use a group with a generator of 2, then always either x or -x is a quadratic residue, so the result of a challenge is either the square root of x or the square root of -x
+02:08 <sipa> right, indeed
+04:41 <kang_> Side-channel attack reveals secp256k1 key after 6 signature observations: https://eprint.iacr.org/2015/1141.pdf
+04:51 <kanzure> kang_: see near 16:03 http://gnusha.org/bitcoin-wizards/2015-11-27.log
+04:52 <kang_> kanzure: you're a legend man
+12:41 <aj> gmaxwell: hmm, there's no straightforward way to sign non-standard txns (like the "reveal private key" constructs we were discussing) using bitcoin core, is there?
+12:43 <gmaxwell> there is a known way to change bitcoin core so that it can sign for arbritary scripts... but no one has implemented it yet. Though for that particular script, it wouldn't work. (because you need to fix the nonce.)
+14:05 <parzzix> Hello
+14:05 <parzzix> Was looking for suggestions on which Crypto coin would be best to start with..
+14:05 <parzzix> there are way to many options
+14:06 <parzzix> Somthing with a long forseable future
+14:07 <sipa> #bitcoin
+14:31 <parzzix> Ok, suggestion on BC wallet? I'm a linux user.
+14:34 <fluffypony> parzzix: #bitcoin
+16:41 <AdrianG> my company is building a private blockchain-based product.
+16:41 <AdrianG> will go live in a few months, supposedly we already have business deals inked.
+16:42 <kanzure> and?
+16:42 <AdrianG> they decided to use a permissioned blockchain :<
+16:42 <AdrianG> our partner/clients are banks and govts. and they really cringe when they hear the word bitcoin, apparently
+16:44 <bsm1175322> And we really cringe when we hear "permissioned blockchain" -- because it's got another name: a fucking database.
+16:45 <AdrianG> yup.
+16:45 <bsm1175322> Did everyone cringe when they heard "internet" at first because it was full of porn?
+16:45 <AdrianG> bsm1175322: its just the hard cold reality, unfortunately.
+16:45 <Taek> a blockchain is a step better than a standard database, it's got history and a bunch of rules you can use to make sure every transaction was correct/sane
+16:45 <bsm1175322> Believe me, I know.  But pandering to idiocy will get you nowhere.  Educate...
+16:46 <AdrianG> bsm1175322: it was pointless.
+16:46 <AdrianG> blockchain - gud. bitcoin - bad.
+16:46 <AdrianG> its like it was burned into their heads with a hot wire.
+16:46 <bsm1175322> Taek: adding cryptography to databases needs to be done.  Multiple histories is not a new thing with snapshotting.
+16:47 <Taek> bsm1175322: you don't need a blockchain to get the benefits of permissioned blockchains, but for many companies it's a significant step up from what they are currently doing
+16:47 <bsm1175322> There are a number of ways to take good ideas from bitcoin and add them to databases.  But let's call a duck a duck: it's a database.  And we should do all that.
+16:47 <AdrianG> besides, everyone seems to be convinced that bitcoin's 10 min confirmation times are really bad lol.
+16:47 <AdrianG> but instant confirmation on a private chain is a major improvement. lol.
+16:47 <bsm1175322> AdrianG: Because T+3 is better.
+16:47 <AdrianG> bsm1175322: our application has nothing to do with settlement.
+16:48 <AdrianG> we sell identity proofs/identity notarization type of thing
+16:48 <bsm1175322> The fact of the matter is that the financial world is adversarial.  Instant confirmation times are a pipe dream because JP Morgan will never let Wells Fargo have the last word on whether a transaction is final.
+16:48 <AdrianG> fedramp/fips certified identity provider.
+16:48 <kanzure> so you work for verisign?
+16:48 <bsm1175322> AdrianG: which company?
+16:48 <chmod755> AdrianG, are you working for bitnation?
+16:48 <AdrianG> no, not bitnation
+16:48 <AdrianG> i think its best to keep my company name out of this discussion
+16:49 <amiller_> this seems like a better topic for #bitcoin unless you're going somewhere else with it
+16:49 <kanzure> agreed.
+16:49 <AdrianG> only technical discussion here?
+16:50 <bsm1175322> I do think there's a role for identity here (and back on topic): I recently proposed a "permissionsed blockchain" that was actually a pub/sub database.  Wouldn't work for transactions though.  But if I want to subscribe to your database updates...
+16:50 <bsm1175322> pub/sub has no consensus.  There's no chain tip.
+16:50 <kanzure> yep, usually only technical, although theoretical work and speculation in many areas is ok
+16:50 <AdrianG> bsm1175322: there will be no subscriptions.
+16:50 <amiller_> AdrianG, yes! but technical can loosely include code, science, and even long term or "out there" ideas
+16:50 <kanzure> yup what amiller said
+16:52 <sipa> i think "permissionee blockchains" are very useful; except they're really just an auditable cryptographic transcript of another consensus system
+16:53 <sipa> it is not a database, it's an audit log.of one
+16:53 <Taek> ^
+16:53 <AdrianG> sipa: the only problem nobody understands that. at the moment, it seems to be an attempt to fit a square peg into a round hole.
+16:53 <katu> bsm1175322: the only difference from pub/sub is plausible proof of history (ie timestamp) in otherwise centrally issued scenario
+16:53 <sipa> AdrianG: agree, and it annoys me greatly :)
+16:54 <AdrianG> the major issue with using bitcoin for identity proof/notarization is possibly txn backlogs
+16:54 <AdrianG> from my perspective
+16:54 <amiller_> what's actually changed, then? i think there's an important shift but i don't quite have my finger on it... the techniques for audit logs have been around for a long time, auditing computer evidence has been an explicit property of many databases designs at least in theory
+16:54 <AdrianG> which can be unpredictable at times. i can live with 10 min conf times.
+16:54 <sipa> then revive chronobit :)
+16:54 <bsm1175322> It's not so simple.  There's pub/sub, audit log, ACID databases, and PoW blockchains.  I don't think I've heard anyone succinctly/correctly describe the spectrum.
+16:54 <sipa> it was the perfect, zero-cost, reliable, scalable timestamping system
+16:55 <AdrianG> perfect lol?
+16:55 <katu> amiller_: it's to have stronger guarantee than double entry
+16:55 <sipa> except it was written in perl, and needed p2pool :)
+16:55 <Taek> amiller_: I think one of the big differences is the amount of publicity the blockchain has. Nontechnical people in important positions are realizing how useful this stuff is b/c of the popularity.
+16:55 <AdrianG> perl is erfect ever real language.
+16:56 <AdrianG> sipa: why p2pool ?
+16:56 <bsm1175322> And nontechnical people are telling me how to write software.  :-/
+16:56 <bsm1175322> not good...
+16:56 <katu> as arbitration of double entry disputes is costly (and prone to fraud). imagine if LIBOR rates were voted on blockchain, instead of mutual "cross checking"
+16:56 <sipa> AdrianG: too long to explain here; it actually has advantages (higher accuracy, as it timestamps into the p2pool sharechain), but it does rely on p2pool having a significant hashrate
+16:57 <AdrianG> sipa: what level of hashrate?
+16:57 <AdrianG> sipa: can i bribe some other miner to act as my pool for timestamping like that?
+16:57 <sipa> AdrianG: yes, that was the intent
+16:58 <kanzure> katu: i could easily come up with a "on-blockchain libor scheme" that is vulnerable to collusion. i'd certainly prefer any on-blockchain libor scheme over the alternatives anyway, but that's beside the point i think.
+16:58 <sipa> AdrianG: miners get paid for commitments, and they store a merkle root in the chain, and givr you the branch
+16:58 <bsm1175322> Thanks sipa, I hadn't seen Chronobit.  So the only reason it's a better timestamp server is faster block rate?
+16:58 <sipa> it has o(1) overhead per time unit, doesn't bloat the blockchain or thenutxo set, is reliable (if adopted by miners), ...
+16:59 <AdrianG> sipa: minerS or a single large mining pool enough?
+16:59 <bsm1175322> FWIW I can build a VERY accurate (as fast as the network will allow) timestamper on top of a DAG-chain...
+16:59 <AdrianG> we can pay miners for that.
+17:00 <bsm1175322> Because I can get rid of the block time.  The effective resolution becomes the propagation time across the network.
+17:00 <katu> kanzure: the point is always about disputes - what happens when somebody rigs the system? the matter of proof of knownledge (though i think they dont even do that, maybe they should consider it first) are onchain or pub/sub indeed is unrelated.
+17:01 <katu> kanzure: ie the argument that trying to rig the system (i think thats equivalent to trying to corner the market?) just becomes accepted reality. "machines"/"hashpower" being the ultimate jury.
+17:05 <AdrianG> chmod755: bitnation is interesting.
+17:07 <chmod755> AdrianG, I'm going to test their service on dec 1
+17:22 <AdrianG> test what exactly?
+17:22 <chmod755> AdrianG, http://www.ibtimes.co.uk/bitnation-estonian-government-start-spreading-sovereign-jurisdiction-blockchain-1530923
+17:23 <bsm1175322> OOooooh!
+17:23 <chmod755> blockchain notary service
+17:23 <AdrianG> no way. amazing.
+17:23 <AdrianG> you have estonian e-residency?
+17:23 <chmod755> AdrianG, yep
+17:24 <AdrianG> you travelled there in person?
+17:24 <chmod755> AdrianG, no, you can get it from the embassy
+17:24 <AdrianG> oh so the embassy part is already functional. i gotta sign up for it then.
+17:26 <AdrianG> chmod755: what do you use it for, your e-residency?
+17:27 <chmod755> i guess this is off topic here ...
+17:32 <kanzure> this thing? http://cointelegraph.com/news/112725/bitnation-core-dev-team-resigns-speaks-out-before-crowdsale
+17:32 <kanzure> yes it's off-topic
+17:39 <AdrianG> geez another crowdale.
+17:39 <AdrianG> sale*

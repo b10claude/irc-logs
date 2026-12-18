@@ -1,0 +1,58 @@
+00:00 <nickler> real_or_random: yeah apparently I'm using NUM_NONE and therefore secp256k1_fe_sqrt (4.5us) instead of num_jacobi
+00:01 <real_or_random> I think an argument that one can make is that it's a good idea to write a spec that does not favor one operation hugely over the other, and then if you care about nanoseconds, please optimize the implementation
+00:02 <real_or_random> or cut half of the rounds of SHA256 :P
+00:07 <elichai2> What about *returning* the pubkey from the sign algorithm? That way if a user need both to Calc pubkey and to sign he can just sign and get it
+00:07 <elichai2> I mean it doesn't solve it all(eg if the user already has the pubkey stored)
+00:07 <sipa> elichai2: that's too late :p
+00:08 <sipa> i see what you mean
+00:08 <sipa> i don't know if it's relevant in practice
+00:08 <elichai2> We both not accept untrusted pubkeys and we give users the ability to "not waste computation"
+00:09 <elichai2> sipa: we should look at some hw wallets code to check (and/or ask them hehe)
+00:09 <sipa> right, but in say in psbt setting, i suspect anything will have computed the pubkey in advance, just to verify against the pubkey entry in hd_keypaths field
+00:10 <elichai2> Hmm it's a tradeoff on what you want first, but yeah you probably don't want a signature laying around if you realized it was the wrong key
+00:51 <gmaxwell> on signing vs verification ratio:  for use in bitcoin transactions the ratio should probably be >>1000x. But even within the ecosystem these things do get used outside of just transactions.
+00:51 <gmaxwell> Consider, for example,  a musig aggregation.  One reasonable way to handle byzantine fault it to concurrently sign with every subset that includes you.
+00:51 <gmaxwell> so now you're potentially doing 10,000 signatures to sign one message.
+00:52 <gmaxwell> it would be kinda sad to slow that down by a huge amount just to save a bit on verification.
+00:54 <gmaxwell> I'm a little dubious about using hardware wallet speed as an argument, there isn't a particularly strong reason why the existing ones are quite as slow as they are (esp given their sticker price), except that that was all that was required.
+00:56 <gmaxwell> for comparison, consider the USB armory, a hardware wallet sized usb stick computer with a 900MHz arm a7 and a half gig of ram that sells for a vaguely hardware wallet price. ($150).
+00:58 <gmaxwell> also, to be clear, this jacobi cost is _keygen_ not signing.
+00:58 <gmaxwell> applications which would care about getting high signing message rates don't tend to care about high keygen rates.
+00:59 <gmaxwell> sipa: I think we can prove num_jacobi is fine.  You're already multiplied by z
+00:59 <sipa> gmaxwell: agree, though your valgrind based checker will complain
+00:59 <sipa> i guess we'd just explicitly mark the output initialized
+01:00 <gmaxwell> thats what declassify is for.
+01:00 <gmaxwell> also the operation can be blinded very cheaply, if you're worried.
+01:01 <gmaxwell> just multiply it with a random number with a known jacobi symbol.
+01:02 <gmaxwell> I already had that PR about blinding that inverse.
+01:02 <gmaxwell> FWIW, it seems that using a blinded inverse is ubiquitious in other people's crypto code, we're unusual in using a constant time inverse.
+01:03 <gmaxwell> (not that I saw a lot of other things I would want to emulate...)
+01:03 <sipa> i think our primary reason for using a constant time inverse is that it's easier to implement :)
+01:03 <sipa> (significantly)
+01:03 <sipa> especially when you don't already have generic big number support
+01:03 <gmaxwell> It is for our field, they're harder when it isn't congrent to 3 mod 4 I guess.
+01:04 <sipa> right
+01:08 <gmaxwell> another argument for favoring verrification is that there isn't much to be done to speed up verification that we're aware of (beyond porting all the group law to make SIMD versions, or similar).
+01:09 <gmaxwell> While signing there are a number of _easy_ speedups:  use a cheaper nonce function hash, use a larger precomputation table,  batch construct nonces randomly (so to share the inverses for affine projection; which also makes the signing latency extremely low, <1us)...
+01:10 <sipa> another argument that favors verification is that if you really care about signing time, there are (not without complexity costs) solutions that trivially reduce it (using precomputed k/R values)
+01:10 <sipa> s/trivially/massively/
+01:10 <gmaxwell> for verification I think the low hanging speedups are:  wait some months and ship endomorphism, use batches,  SIMD SQRT for your batches,  then SIMD group law for the pippenger.  then ????  only the first two are relatively easy and we're mostly benchmarking assuming them already.
+01:11 <gmaxwell> oh signing also has the "use a blinded instead of constant time inverse" as a potential easy speedup.
+01:12 <gmaxwell> also for the "non bitcoin applications" that tend to be the things that care most about singing speed there is the option of USE SOMETHING ELSE.
+01:12 <gmaxwell> A nice GLV/GLS curve, for example.
+09:04 <elichai2> If we really care about the Jacobi times we can continue the work to do it faster (ie without just sqrt) andytoshi had done some work in the past and I also built on his and improved and added things, but I left it after IBD benchmarks showed that assumevalid makes this negligible
+09:04 <elichai2> And then we can reuse those inv functions to also speed up Jacobian->affine when the point isn't secret
+09:07 <elichai2> Arghh sorry forget the last line, jac->affine doesn't have inverses
+09:07 <sipa> sure it does
+09:08 <sipa> (x,y,z) -> (x/z^2,y/z^3)
+09:08 <elichai2> Isn't it x*z^2 and y*z^3
+09:08 <sipa> no
+09:08 <elichai2> Oh right it's the opposite, I never remember what direction is the division
+09:09 <elichai2> (if from affine to jacobian or from jacobian to affine)
+09:09 <sipa> it's the reason why bip340 uses quadratic residue as a tie breaker, because jacobi symbols are faster than inverss
+09:10 <sipa> and jacobi can be computed while in jacobian coordinates
+09:10 <sipa> while oddness needs conversion to affine (and thus an inverse) first
+09:10 <elichai2> Anyhow if we really want to improve this then continuing the work on bignum might help, I'm just not sure if that's the biggest performance problem to tackle in bitcoin
+09:11 <elichai2> sipa: what confused me is that no matter if it's division or mult the aff->jac is free because z=1
+09:12 <sipa> yeah
+10:36 <gmaxwell> Better make sure you hash your darn ECDH output: https://link.springer.com/article/10.1007/s10623-019-00685-y?wt_mc=alerts.TOCjournals&utm_source=toc&utm_medium=email&utm_campaign=toc_10623_88_2

@@ -1,0 +1,183 @@
+00:07:23 <Lightsword> think we can add an option to force bump fee even if opt-in RBF was not used? often transactions will relay regardless since they wouldn’t already be in mempools
+00:12:13 <gmaxwell> Lightsword: ugh. forcing the creation of a transaction that we won't relay ourselves is .. a bit ugly. :(
+00:12:55 <Lightsword> gmaxwell, well it would make sense to allow ourselves to relay it as well
+00:13:20 <sipa> Lightsword: that is equivalent to implementing full RBF
+00:14:10 <sipa> and we're not going to make an exception for your own transaction, as that's a privacy leak
+00:56:09 <Lightsword> sipa, would it make sense to have it only under a force flag? I’m mainly thinking it’s better to have the bumpfee option than having to do it manually
+00:58:38 <sipa> i think the only reasonable way to do it is to first have someone use abandontransaction (which will only work if it's already evicted from the mempool), and then a wrapper to recreate an abandoned transaction with a higher fee (but guaranteeing that some if its inputs are spent again)
+00:58:51 <sipa> that way you don't need an exception for relay
+01:08:04 <luke-jr> gmaxwell: what if we would relay it ourselves because it's dropped out of our mempool?
+01:08:25 <luke-jr> sipa: must it be abandoned explicitly?
+01:09:31 <sipa> luke-jr: otherwise the wallet won't allow you to respend
+01:09:53 <luke-jr> sipa: bumpfee will?
+01:14:29 <sipa> luke-jr: bumpfee won't let you bump without it being bip125
+01:15:03 <sipa> or are you saying that bumpfee should do that, IF the result would be acceptable to our own mempool?
+01:16:31 <luke-jr> sipa: and if a "force" option is provided
+01:17:48 <sipa> that seems reasonable
+01:20:35 <Lightsword> the user can restart their node to force the transaction out of the mempool right?
+01:22:40 <sipa> if they delete mempool.dat, yes
+01:26:23 <Lightsword> is it possible to manually evict a transaction from the mempool by doing a negative prioritisetransaction call so it goes below the minfee needed to stay in the mempool?
+01:35:40 <morcos> Lightsword: I  think that would only work if the mempool was full (and some other transaction came in to cause limiting)
+01:35:55 <morcos> however a restart combined with a negative prioritisetransaction might work
+01:36:24 <Lightsword> morcos, mempool is normally full with the way the limiter currently works right?
+01:36:38 <sipa> it won't be full shortly after a new block was found
+01:37:25 <morcos> it doesn't seem so recently..  and even if the network is busy it tends to not stay full b/c fee filter stops you getting cheap replacements
+01:39:28 <Lightsword> isn’t fee filter mostly based on feerate of recently evicted transactions?
+01:40:20 <morcos> sipa: i'm not around next week and #9371 or otherwise is necessary for 0.14..   could you take a look and if you agree with the approach, we could at least tag the PR 0.14 and i can give someone else repo access to carry it over the finish line
+01:40:22 <gribble> https://github.com/bitcoin/bitcoin/issues/9371 | Notify on removal by morcos · Pull Request #9371 · bitcoin/bitcoin · GitHub
+01:40:35 <morcos> right now just the issue is tagged for 0.14, b/c we never agreed what type of solution we want
+01:41:07 <sipa> morcos: will do
+01:41:42 <morcos> Lightsword: yes, but the minfee which the fee filter is set to = incrementalRelayRate (same as minRelayTxFee before 0.14) + the evicted rate.  in practice, this is 1000 sat/KB + 1000 sat/KB 
+01:42:11 <morcos> therefore excluding all the garbage between 1000-2000 sat/KB which is the only way your mempool fills up
+01:42:41 <morcos> so until the fee rate declines below 1000 sat/KB again...  your mempool tends to get less full...   
+01:43:18 <morcos> that was at least true with 3 day time expiration...    with 2 week time expiration in 0.14, your mempool might stay closer to full?   depending on current tx supply
+01:45:07 <gmaxwell> sipa: well we could allow abandond transactions to get bumped.
+01:45:45 <gmaxwell> but we aren't very permissive with abandonment.
+01:46:13 <morcos> i think we should try as hard as possible to not ever recommend abandoning
+01:46:19 <morcos> not that it doens't work well
+01:46:42 <morcos> but i think it'll inevitably lead to people spending different outputs and having both txs confirm
+01:47:37 <morcos> in that sense, i kind of think Lightsword is right...  if you have a "stuck" transaction and you forgot to make it opt-in RBF, it's probably better to still let you bumpfee it
+01:48:02 <Lightsword> I think it would be a good idea to let one broadcast as well with a force flag
+01:48:03 <morcos> otherwise you are going to use abandontransaction and try to do it manually and end up screwing yourself
+01:48:12 <Lightsword> since it’s a major useability issue
+01:48:19 <sipa> gmaxwell: i think what luke is suggesting is allowing /abandonable/ transactions to be bumped
+01:49:12 <sipa> i do think that's better... first fully abandoning them would perhaps introduce a race conditions where you respend the coins in between the abandon and the bump
+01:49:16 <gmaxwell> I think thats reasonable, but the set of abandonable transactions is so small as to make it hardly matter.
+01:49:41 <sipa> evicted from mempool is enough, no?
+01:50:10 <morcos> but that's basically not going to happen, unless you finagle it, and if you're going to finagle it, well why not just let you do it anyway
+01:50:19 <morcos> whats the downside, privacy leak?
+01:52:08 <gmaxwell> sipa: what morcos said.
+01:52:40 <sipa> is it reasonable to expect your transaction will propagate otherwise?
+01:52:57 <sipa> i would expect relatively similar mempool among your peers
+01:53:01 <gmaxwell> the major downside is that we'll end up with txn in our wallet that we don't expect to relay, which is something we kind of assume doesn't happen.
+01:53:28 <gmaxwell> sipa: well except peers change over time, so maybe not. or you might have a full rbf peer.
+01:53:50 <morcos> or you might want to construct a tx to submit in some out of band way to a miner
+01:54:30 <gmaxwell> yea, you might not really care about the relay at all.. just plan on extracting the hex and giving it to the antpool doublespending service (I mean free txn priority service)
+02:00:40 <Lightsword> sipa, I think there are enough nodes with inconsistant relay policy that you have a good chance of propagation even if your own mempool doesn’t accept the transaction, for example nodes with much more strict mempool limiting may accept it
+02:00:54 <sipa> i wonder if that's a temporary thing
+02:02:09 <Lightsword> well extreme mempool limiting is usually due to resource limitations(reducing ram usage)
+02:04:37 <Lightsword> I think in this case the privacy risks are far less of a risk than users messing up the feebump by trying to do it manually and using the wrong utxo’s
+02:08:58 <gmaxwell> well because bumpfee can only diminish change, it's already pretty limited.
+04:05:37 <bitcoin-git> [bitcoin] luke-jr opened pull request #9621: Define, check, and use MIN_TRANSACTION_SIZE as a const (master...cleanup_mintxsize) https://github.com/bitcoin/bitcoin/pull/9621
+05:41:26 <bitcoin-git> [bitcoin] kallewoof opened pull request #9622: [rpc] Bug-fix: listsinceblock should include lost transactions when parameter is a reorg'd block (master...listsinceblock-include-lost-txs) https://github.com/bitcoin/bitcoin/pull/9622
+07:01:40 <gmaxwell> sipa: please close 9616
+07:03:58 <gmaxwell> "you promised it would only be a three-line change and you delivered :)"  best pull request review comment ever.
+07:17:36 <sipa> ?     
+07:18:03 <bitcoin-git> [bitcoin] sipa closed pull request #9616: Interested in Fixing Vulnerabilities. (master...master) https://github.com/bitcoin/bitcoin/pull/9616
+07:20:25 <gmaxwell> sipa: thanks
+08:25:09 <bitcoin-git> [bitcoin] jonasschnelli pushed 2 new commits to master: https://github.com/bitcoin/bitcoin/compare/71148b8947fe...50864529b6e7
+08:25:09 <bitcoin-git> bitcoin/master fa4d478 MarcoFalke: qt: Use nPowTargetSpacing constant
+08:25:10 <bitcoin-git> bitcoin/master 5086452 Jonas Schnelli: Merge #9588: qt: Use nPowTargetSpacing constant...
+08:25:22 <bitcoin-git> [bitcoin] jonasschnelli closed pull request #9588: qt: Use nPowTargetSpacing constant (master...Mf1701-qtParams) https://github.com/bitcoin/bitcoin/pull/9588
+09:08:32 <bitcoin-git> [bitcoin] laanwj pushed 4 new commits to master: https://github.com/bitcoin/bitcoin/compare/50864529b6e7...4a1dc35ca532
+09:08:33 <bitcoin-git> bitcoin/master ff25c32 Wladimir J. van der Laan: mempool: add notification for added/removed entries...
+09:08:33 <bitcoin-git> bitcoin/master 4afbde6 Alex Morcos: Introduce MemPoolConflictRemovalTracker...
+09:08:34 <bitcoin-git> bitcoin/master 094e4b3 Alex Morcos: Better document usage of SyncTransaction
+09:08:40 <bitcoin-git> [bitcoin] laanwj closed pull request #9371: Notify on removal (master...notifyOnRemoval) https://github.com/bitcoin/bitcoin/pull/9371
+10:04:58 <gmaxwell> "systemd local root exploit"  ... gentoo user not affected.
+11:14:13 <morcos> wumpus: thanks for merging 9371!  i think we're starting to get 0.14 in our sights
+11:14:44 <wumpus> indeed! it's starting to look quit good
+11:14:47 <morcos> gmaxwell: which importmulti fixes did you want to get in for 0.14, besides the watch only timestamp PR that is already tagged?
+11:14:49 <wumpus> quitE
+12:21:36 <bitcoin-git> [bitcoin] laanwj closed pull request #8549: zmq: mempool notifications (master...zmq_mempool) https://github.com/bitcoin/bitcoin/pull/8549
+12:27:35 <bitcoin-git> [bitcoin] laanwj pushed 2 new commits to master: https://github.com/bitcoin/bitcoin/compare/4a1dc35ca532...1ac878ace623
+12:27:36 <bitcoin-git> bitcoin/master be31a2b Lauda: [Trivial] Update license year range to 2017...
+12:27:36 <bitcoin-git> bitcoin/master 1ac878a Wladimir J. van der Laan: Merge #9617: [Trivial] Update license year range to 2017...
+12:27:54 <bitcoin-git> [bitcoin] laanwj closed pull request #9617: [Trivial] Update license year range to 2017 (master...master) https://github.com/bitcoin/bitcoin/pull/9617
+13:10:46 <bitcoin-git> [bitcoin] jonasschnelli closed pull request #9284: Suppress some annoying deprecation warnings (OSX) (master...2016/12/osx_warnings) https://github.com/bitcoin/bitcoin/pull/9284
+13:11:05 <bitcoin-git> [bitcoin] jonasschnelli closed pull request #9076: [WIP][Experimental] Add Hybrid full block SPV mode (master...2016/10/spv) https://github.com/bitcoin/bitcoin/pull/9076
+13:12:38 <bitcoin-git> [bitcoin] jonasschnelli closed pull request #8745: [PoC] Add wallet inspection and modification tool "bitcoin-wallet-tool" (master...2016/09/wallet-tool) https://github.com/bitcoin/bitcoin/pull/8745
+13:26:44 <jonasschnelli> This little refactoring seems readyish: https://github.com/bitcoin/bitcoin/pull/9143
+13:26:56 <jonasschnelli> Ahm... right. The freeze.
+13:41:11 <wumpus> yeah I'm not sure whether it makes sense to do now - a pure refactor is not a bugfix but neither is it a feature - depends on the regression risk I suppose
+13:48:05 <jonasschnelli> Better after we branch of 0.14
+14:00:53 <bitcoin-git> [bitcoin] s-matthew-english opened pull request #9623: fixing typo in README (master...patch-14) https://github.com/bitcoin/bitcoin/pull/9623
+15:21:45 <jonasschnelli> sf boost download issues in travis: https://travis-ci.org/bitcoin/bitcoin/jobs/194846204#L537
+15:21:51 <jonasschnelli> hope it's temp. only
+15:25:28 <BlueMatt> so it looks like the archlinux-arm bitcoin packages are being built using a PKGBUILD different from the one published and building a modified 0.13.2 source tree
+15:25:34 <BlueMatt> over under on a backdoor?
+15:37:46 <sipa> ugh     
+15:48:13 <BlueMatt> they're looking into it (the alarm guys)
+15:48:27 <BlueMatt> (thats ArchLinux-ARM)
+16:43:26 <cfields> jonasschnelli: crontab (to fetch sources on fallback server) wasn't running. should be fixed now, so fallback should work if sf.net 404's
+17:08:10 <morcos> sipa: got any ideas on #9620?
+17:08:12 <gribble> https://github.com/bitcoin/bitcoin/issues/9620 | Wallet lost track of funds · Issue #9620 · bitcoin/bitcoin · GitHub
+17:14:49 <sipa> morcos: no :(
+17:27:18 <sipa> morcos: "all i do is sendtoaddress" - "the manual CPFP transaction i created"
+17:32:47 <bitcoin-git> [bitcoin] jnewbery opened pull request #9624: [Trivial] fix logging typo in FlushStateToDisk() (master...TrivialTypo) https://github.com/bitcoin/bitcoin/pull/9624
+17:45:28 <cfields> BlueMatt: holy crap, arch packages are built by hand and uploaded?
+17:45:42 <BlueMatt> cfields: on regular arch, yes!
+17:45:51 <BlueMatt> cfields: (as in, holy crap, dont trust arch packages)
+17:46:04 <cfields> that's terrifying
+17:46:12 <BlueMatt> cfields: archlinux-arm has a build farm, apparently
+17:46:23 <BlueMatt> cfields: everything is, when you look closely
+17:46:25 <cfields> i went looking for a build log, only to come to the depressing realization :(
+17:47:04 <cfields> BlueMatt: looks like it's possible to me that their builder gets confused by the tag version, and doesn't end up checking out the tag
+17:47:04 <BlueMatt> cfields: I dont think there is a single linux distro which I would trust almost in any way at all....even the ones with build farms end up accepting sigs from any one of a million people to update the source files :/
+17:47:32 <BlueMatt> cfields: the binary reports "v0.13.2.0-0d719145b-dirty"
+17:47:38 <BlueMatt> that commit is v0.13.2
+17:47:48 <BlueMatt> (though dunno where the ".0" came from - is that normal for git describe?)
+17:47:58 <cfields> hmm     
+17:48:03 <BlueMatt> the non-arm archlinux binary properly reports "v0.13.2"
+17:48:09 <BlueMatt> well, I didnt run it, just strings'd it
+17:48:16 <cfields> yes, i'm looking at the same now
+17:49:48 <cfields> ok good, well at least it's based on the right version
+17:50:03 <bitcoin-git> [bitcoin] morcos opened pull request #9625: Increase minimum debug.log size to 9MB after shrink. (master...shrinkless) https://github.com/bitcoin/bitcoin/pull/9625
+17:50:06 <BlueMatt> "based on" i mean the "-dirty" coul be anything
+17:50:17 <cfields> right
+17:50:56 <BlueMatt> I went through what appears to be their build farm tool at https://github.com/archlinuxarm/plugbuild and noted changes it makes to the PKGBUILD file at https://github.com/archlinuxarm/plugbuild/blob/master/client.pl#L344
+17:51:07 <BlueMatt> but was still unable to reproduce the PKGBUILD hash claimed in the .BUILDINFO file
+17:53:36 <cfields> where's the .BUILDINFO coming from?
+17:54:01 <BlueMatt> the .pkg.tar.xz thing that is the package itself has a .BUILDINFO file in it
+17:54:15 <cfields> ah, thanks. grabbing
+17:55:27 <BlueMatt> (note that the pkgbuild_sha256sum in the non-arm archlinux packages also doesnt match, but I cant figure out what modifications might be happening before that hash is calculated)
+19:10:33 <morcos> gmaxwell: that -shrinkdebugfile is only defaulted on if no debug options are present, you don't think 9MB is enough then?
+19:13:49 <gmaxwell> morcos: I know-- my though is that I've troubleshoot people on nodes that went out of sync two weeks before, and their log was full of connect/disconnect messages. Maybe you're right that 9MB is enough.  I do sort of wish critical errors went into a seperate very low volume log that was never rotated.
+19:14:23 <morcos> yeah i certainly don't mind doing more, was just tryign to make the patch as unobjectionable as possible
+19:14:36 <gmaxwell> yea, it's fine.
+19:44:02 <jonasschnelli> morcos: The new CWallet::IsChange() function does not work after a zapwallettx, right?
+19:52:13 <morcos> hmm, jonasschnelli i think your question confused me.  Isn't that function old?  And I'm not very familiar with zapwallettx, so not really sure what it would do?
+19:53:04 <jonasschnelli> morcos: I though it's a new one... I'm doing my bumpfee review pretty late. I know.. but I just had the feeling that detecting the change output based on the address book is kinda-bad
+19:54:29 <jonasschnelli> Though,... is change when it's _not_ in the address book. I guess bumpfee should still work after a zapwallettx
+19:54:45 <morcos> well as far as i can tell it doesn't really matter...  the failure modes are : 1) it can't find change (or finds more than 1) and can't bump the tx  or 2) it reduces another output to you instead of change, doesn't seem so bad
+19:55:54 <jonasschnelli> Yes. Right.
+19:56:31 <jonasschnelli> Have you guys already started working on the case where bumping requires new input?
+19:56:41 <jonasschnelli> Like when you use subtractfeefromamount
+19:56:52 <ryanofsky> have not done work on that
+19:57:23 <jonasschnelli> ryanofsky: thanks for the info. Maybe its not worth the effort..
+19:57:29 <gmaxwell> being able to spend bumped outputs is more important in that case... since the bumps will tie up more inputs.
+19:57:40 <morcos> I don't think that makes sense for combination with subtract fee from amount
+19:58:15 <morcos> well at least i think we should more narrowly define what we are trying to accomplish wiht subtractfeefromamount anyway..
+19:58:47 <jonasschnelli> morcos: If you have a single input, assume 25BTC, and you spend the 25BTC with subtract-fee-from-amount you endup with a tx without change.
+19:58:48 <morcos> it causes a lot of complication in the code when as far as i can tell the main use case is just send all this money over there
+19:59:12 <jonasschnelli> I think its a fantastic feature (subtract fee from amount).
+19:59:13 <morcos> yeah so the way to bump that is reduce the output in my opinion
+19:59:34 <jonasschnelli> From other wallet uses-cases, I know that people are trying to send-out the wallet funds with often leaving some coins behind.
+19:59:49 <morcos> yes, i agree thats a use case worse supporting
+20:00:44 <morcos> but we use it in a more general sense...  which is annoying...  like reducing the outputs even further to give ourselves dust change if we would have had sub-dust change... see #9343
+20:00:46 <gribble> https://github.com/bitcoin/bitcoin/issues/9343 | An error has occurred and has been logged. Please contact this bot's administrator for more information.
+20:09:57 <jonasschnelli> Another wild thought,... we should probably reject self created transactions with absurde high fee during signrawtransaction (additional to ATM over sendrawtx)
+20:17:17 <bitcoin-git> [bitcoin] jonasschnelli pushed 2 new commits to master: https://github.com/bitcoin/bitcoin/compare/1ac878ace623...b68f898efa09
+20:17:17 <bitcoin-git> bitcoin/master ac9a846 John Newbery: [Trivial] fix logging typo in FlushStateToDisk()
+20:17:18 <bitcoin-git> bitcoin/master b68f898 Jonas Schnelli: Merge #9624: [Trivial] fix logging typo in FlushStateToDisk()...
+20:17:39 <bitcoin-git> [bitcoin] jonasschnelli closed pull request #9624: [Trivial] fix logging typo in FlushStateToDisk() (master...TrivialTypo) https://github.com/bitcoin/bitcoin/pull/9624
+20:19:35 <gmaxwell> morcos: there are a bunch of small issues, I need to find the branch and pick them up. It mishandles locked wallets (it should reject trying to import a private key when the wallet is locked),  if you ask it to import a key without a birthday it just assumes now and can cause funds loss,  it's easy to cause it to rescan everything when you didn't think it would... node out of comission for hours
+20:19:41 <gmaxwell> ... 
+20:20:13 <morcos> right.. well nudge nudge,  0.14 is in the car with the engine running.. 
+20:29:33 <BlueMatt> gmaxwell: please at least file issues for known issues and ask to have them marked 0.14....
+20:31:04 <gmaxwell> sorry for whining, but I already opened an issue for one of them where I _need_ feedback before doing anything, and only morcos commented a bit. #9491
+20:31:06 <gribble> https://github.com/bitcoin/bitcoin/issues/9491 | Importmulti api is confusing in a way that could lead to funds loss. · Issue #9491 · bitcoin/bitcoin · GitHub
+20:31:17 <gmaxwell> this is not convincing me of the utility of opening more issues.
+20:35:08 <BlueMatt> behind on things, sorry :/
+20:35:28 <BlueMatt> gmaxwell: opening issues gives us all a view into how close we are to release, and also ensures we dont end up with stuff outstanding until a day before rc
+20:35:57 <BlueMatt> gmaxwell: there are multiple reasons to open issues
+20:49:11 <gmaxwell> I don't disagree with anything you are saying there. This doesn't change that if you want people opening issues, you need to respond to the issues they open. Asking if fine too, but it will be ultimately ineffective if people feel that they're wasting their time. 
+20:51:40 <BlueMatt> sorry, somehow I had #9491 marked in my mental list of "oh, that one has an open pr for it to fix it already"
+20:51:41 <gribble> https://github.com/bitcoin/bitcoin/issues/9491 | Importmulti api is confusing in a way that could lead to funds loss. · Issue #9491 · bitcoin/bitcoin · GitHub
+20:51:48 <BlueMatt> not sure how it got there, but it did
+20:52:49 <gmaxwell> s/if fine/is fine/
+22:19:57 <bitcoin-git> [bitcoin] TheBlueMatt opened pull request #9626: Clean up a few CConnman cs_vNodes/CNode things (master...2017-01-remove-broken-unused-funcs) https://github.com/bitcoin/bitcoin/pull/9626
+23:28:18 <cfields> BlueMatt: thanks for remembering those
+23:28:49 <BlueMatt> can we mark #9622 as 0.14 since its a pretty big bugfix and isnt too complicated?
+23:28:51 <gribble> https://github.com/bitcoin/bitcoin/issues/9622 | An error has occurred and has been logged. Please contact this bot's administrator for more information.
+23:36:51 <cfields> agree

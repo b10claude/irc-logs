@@ -1,0 +1,48 @@
+04:54 <roconnor> andytoshi: the z-ratio stuff isn't used for the multiples of g's (for validation).  The z-ratio stuff is only used for multiplies of a's (for validation).
+04:58 <roconnor> Ah sorry I take that back.
+05:01 <roconnor> The z-ratios are used to generate the table of multiples of g;  they are thrown away afterwards, but are indeed used during that computation.  my bad.
+05:03 <roconnor> You could make an alternate ecmult_context_build that trades time for space whereby you compute multiples of g the old fashion way by working with ge coordinates and computing lots of inverses.  The resulting table will be identical since the multiples of g are all normalized.
+05:22 <roconnor> FWIW, in my implementation I'm a actually generating the multiples of g by passing g into the 'a' parameter ecmult and passing '0' into the ng parameter, thus using a 5-bit wnaf to generate the 16-bit odd multiples of g.
+14:48 <andytoshi> roconnor: i don't really want to write a new scratch-space-less precomp. it'd be extremely slow for one because i'd need a ton of field inversions that i couldn't batch (roughly 70ms instead of 20ms by my estimate)
+14:49 <andytoshi> but also, there's a meta-problem here that i need this for secp256k1-zkp because it's needed to make borromean signatures on a hardware wallet, but i don't have a good use case for upstream
+14:50 <andytoshi> so if i'm producing useless code that doesn't even improve the memory usage of the existing precomp, i don't expect i'll be able to get it in :)
+19:25 <andytoshi> i think i've got it. i can change `secp256k1_ecmult_odd_multiples_table` so that on the first pass it stores only `rzr` and `y`, which will fit into a ge_storage, then on the second pass i can use effective-affine trickery to convert this into `x` and `y` ... which will cost one extra fe_mul, fe_neg and fe_add per entry
+19:25 <andytoshi> times 16k that's about 500 extra microseconds for precomp on my machine, which i think is a worthwhile tradeoff for eliminating all of the aux memory
+20:09 <andytoshi> oh, actually it doesn't even need that. i think this is operation-count-neutral
+20:35 <gmaxwell> what are you precomping in signing?
+20:37 <andytoshi> gmaxwell: in the borromean proving code, the challenges are computed using secp256k1_ecmult which uses the ecmult_context precomp
+20:37 <andytoshi> meanwhile the public keys are computed using secp256k1_ecmult_gen, so actually both precomp tables are used
+20:38 <gmaxwell> Ok. so on embedded devices flash is almost always vastly more available than ram, so usuall for a _gen table you just want it static, not computed on the fly.
+20:39 <andytoshi> true, so maybe eliminating scratch memory there is not a big deal .. but it wasn't hard to do and it will make the "preallocated slab" API cleaner
+20:49 <gmaxwell> yea, I don't see any problem in reducing the memory usage. Just wanting to make sure you're not spinning your wheels on the wrong optimizations.
+20:49 <gmaxwell> For ecmult_context you obviously can't make that static.
+20:50 <andytoshi> right
+20:50 <andytoshi> it's not 100% clear that i _need_ it .. we could use ecmult_const in the borromean proving code in principle. but i think that would get prohibitively slow pretty quickly
+20:52 <gmaxwell> I think the approached used in dettman's PR for secp256k1_ecmult uses less memory for a given level of performance.
+20:52 <gmaxwell> like half or something like that?
+20:52 <andytoshi> which PR?
+20:53 <gmaxwell> andytoshi: https://github.com/bitcoin-core/secp256k1/pull/546
+20:53 <andytoshi> oh right!
+20:54 <gmaxwell> actually it appears to use 32x less memory.
+20:54 <gmaxwell> per his table.
+20:54 <gmaxwell> (though his figures probably aren't peak memory)
+21:07 <andytoshi> that's incredible
+21:07 <andytoshi> i'll try to review that tonight once i'm done this
+21:07 <andytoshi> (i'm close. i've generated almost all the points correctly now, or at least my sage spot-checks are working, so i'm confident that my algorithm works. i think i have some indexing bug somewhere.)
+21:12 <gmaxwell> yea, compared to our current stuff, its not exciting... but on embedded it's a big win.
+21:38 <andytoshi> done. hacked in a context_create benchmark and confirmed that the times are identical before and after my changes
+21:43 <andytoshi> https://github.com/bitcoin-core/secp256k1/pull/557
+21:58 <gmaxwell> Sweet another PR to sit open unmerged for a year
+21:59 <gmaxwell> andytoshi: will reiew!
+22:00 <gmaxwell> er review.
+22:40 <andytoshi> hehehe
+22:40 <andytoshi> thanks :)
+23:04 <gmaxwell> man dettman's change is really a lot more improvement for small tables than I'd thought.
+23:51 <andytoshi> i've read the paper and it's really not intuitive to me why this would be such a big improvement
+23:51 <andytoshi> it feels like precomputing an arbitrary pile of things and then adding them up :P
+23:52 <andytoshi> and i don't see how different piles of the same size could have drastically different performance characteristics
+23:53 <TD-Linux> oh that's very nice. makes me want to retry libsecp on cc65
+23:56 <gmaxwell> andytoshi: because it can use the entries more, because it can use negations on the interior sums.
+23:58 <andytoshi> oh, yeah, i see
+23:58 <andytoshi> kinda. we alse used negations in our "odd signed digits" precomp
+23:59 <gmaxwell> sure, this can use more of them.  like each table gets reused at multiple scales.

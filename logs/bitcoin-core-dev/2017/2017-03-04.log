@@ -1,0 +1,127 @@
+00:02:39 <gmaxwell> no those figures are from using the scalar sha2 code.
+00:03:06 <gmaxwell> AFAIK the only real place we can make good use of the parallel sha2 SSE code would be in hash tree computation, but that is complicated as you know.
+00:03:24 <gmaxwell> IIRC the SIMD scalar sha2 is ~2x faster than ours, and the SIMD parallel sha2 is 3x faster than ours.
+00:03:52 <luke-jr> merkle trees probably aren't a significant amount of hashing I think?
+00:05:26 <gmaxwell> They're actually tons. because every node in it is three compression function runs. and there are txn*2 nodes in total.
+00:05:46 <gmaxwell> so a block can have something like 24000 compression function runs.
+00:06:22 <luke-jr> hmm     
+00:08:06 <sipa> so 8ms?
+00:08:11 <sipa> that's significant
+00:08:53 <sipa> assuming 3 GHz and 15 cpb for sha256
+00:09:14 <TD-Linux> <wumpus> gmaxwell: it's a bit scary though as the external process will be able to keep a reference, and have all your key data :) <- you can seal the fd and verify the seal in the sandboxed process to eliminate this vulnerability
+00:10:07 <gmaxwell> yes, it's non-trivial in terms of validation latency.
+00:11:18 <TD-Linux> er actually disregard me, there is no read seal
+00:52:27 <jeremyrubin> hm Bitcoin Unlimited just added ~parallel block validation~ but I'm pretty sure it has no perforance benefit
+00:52:49 <jeremyrubin> (in case anyone is looking at what they implemented)
+00:53:30 <TD-Linux> jeremyrubin, correct, it is not a performance enhancement but an attempt to "fix" quadratic hashing
+00:53:48 <jeremyrubin> wait what
+00:54:01 <jeremyrubin> The parallel block validation?
+00:54:03 <TD-Linux> yes     
+00:54:17 <sipa> it means that the node doesn't stall if your block takes a day to validate
+00:54:25 <TD-Linux> yup, it'll just burn a core for a day
+00:54:51 <TD-Linux> of course under the assumption that the block also gets orphaned.
+00:55:11 <jeremyrubin> Yeah isn't that block hopefully just going to orphan
+00:55:16 <jeremyrubin> if it takes that long to validate
+00:55:18 <jeremyrubin> hmm     
+00:55:52 <sipa> also, since our validation is already parallel anyway, it makes both blocks slower
+00:56:05 <jeremyrubin> yeah that's why I thought it was useless
+00:56:18 <jeremyrubin> core can only do so many IPC
+00:56:19 <TD-Linux> jeremyrubin, thus the question "how long is too long"
+00:56:39 <jeremyrubin> Well... that seems to be a hard fork then?
+00:57:09 <jeremyrubin> Because now you'll partition old nodes trying to validate whatever monster block (assuming it crashes/kills your node on old hardware)
+00:57:25 <TD-Linux> jeremyrubin, it is likely to cause forks, yes.
+00:57:30 <TD-Linux> itself it is not a hard fork.
+00:59:14 <jeremyrubin> yeah, sorry was slightly imprecise with terminology 
+01:00:10 <jeremyrubin> it seems they don't mention it being a quadratic hashing fix in the documentation
+01:00:45 <jeremyrubin> Also it seems quadratic hashing isn't really a problem before this either, just wait until the block gets orphaned?
+01:01:40 <gmaxwell> yea, it clearly has some unexplored interactions with selfish mining too.  E.g. if you mine an empty block, now you hold it locally for a bit comfortable that if there is a block race, you'll win even though you announced later... you can be up to the typical validation time late in your announcement.
+01:01:58 <gmaxwell> jeremyrubin: qudratic hashing is a _huge_ problem if you've ripped off the blocksize limit and done nothing about it.
+01:02:29 <gmaxwell> a block could take days to hash and shut down the network. :P (except for collaborating miners that know to 'optimize out' checking that transaciton) :)
+01:03:18 <jeremyrubin> Do we have a provision for abandoning a block mid validation if a longer header chain is seen?
+01:03:30 <jeremyrubin> Probably a tighter way to address same concern.
+01:04:45 <gmaxwell> it's not a concern for us. As it's not really easy to make excessively slow blocks in the concernsus rules and segwit completely fixes quadratic hashing.
+01:05:15 <gmaxwell> could basically worry about it once it _ever_ would have made a difference, rather than adding complexity now.
+01:05:44 <gmaxwell> (the complexity would be that that longer chain may be invalid, so you'll have to go back to validating the other thing, seems messy as heck)
+01:06:04 <jeremyrubin> well... it can be a good "defensive" code in case a new compelxity attaack is ever found.
+01:06:27 <gmaxwell> sure but has to be weighed against the complexity of the fix and the risk it implies.
+01:06:44 <jeremyrubin> I think it's a simple rule; always be trying to validate the largest-POW chain
+01:07:01 <TD-Linux> if such an attack was made, simply stalling is a pretty good failure option
+01:07:23 <gmaxwell> (maybe if someone implemented it they'd find it was easy... though just testing it makes me feel uneasy, concurrency is really hard to test well.)
+01:07:49 <jeremyrubin> fair!
+01:08:39 <gmaxwell> jeremyrubin: we do that, subject to the fact that while validating a block we're effectively non-concurrent, so we won't learn about the longer chain until we're done.  So really the complexity there is just in safely increasing the concurrency. Which might be an independant good--- e.g. a side effect of the changes for the block testing stuff we were talking about a day ago.
+01:11:10 <TD-Linux> certainly I'd hope for more tests than parallel validation has :^)
+01:12:27 <gmaxwell> we don't really have a good test harness for testing concurrency.  data race freeness doesn't mean that a parallel algorihim will yield expected results in all ordering sequences.
+01:15:57 <TD-Linux> some sort of framework that would cause all mutexes to block until the test explicitly lets them continue would be neat.
+01:17:27 <gmaxwell> TD-Linux: well RR actually has neat stuff for making threaded execution determinstic, that I think could be listed into being a concurrency fuzzing tool.
+01:18:16 <gmaxwell> e.g. replay from an to a given point... and then repeat the replay with many different values given to the RNG that schedules the threads, and see if you get different results.
+01:18:18 <TD-Linux> gmaxwell, well if you want to fuzz rather than be explicit, doesn't rr's chaos mode already count?
+01:18:25 <gmaxwell> oh does it already do this? lol
+01:19:03 <luke-jr> [01:01:39] <gmaxwell> yea, it clearly has some unexplored interactions with selfish mining too.  E.g. if you mine an empty block, now you hold it locally for a bit comfortable that if there is a block race, you'll win even though you announced later… you can be up to the typical validation time late in your announcement. <-- they may claim this is a good thing, since it incentivises smaller blocks
+01:20:22 <luke-jr> although in fact it incentivises blocks which meet relay-network policy even better
+01:20:43 <luke-jr> or rather, the most-limited relay policy
+01:20:48 <gmaxwell> the key point about selfish mining is that it gives excess returns to larger miners. So "incenticizes smaller blocks at the expense of decenteralization" ... missing the point. :P  Also,  not smaller but empty the validation time difference between a block and a slightly smaller one is neglgible, you have to make the block empty to reliably cut in front of others.
+01:21:47 <gmaxwell> the latest BIP152 stuff is much more policy durable than prior stuff, since it will retain transactions rejected for policy reasons and still use them to reconstruct blocks.
+01:23:08 <luke-jr> that's not a good thing IMO
+01:23:32 <luke-jr> the network policy putting pressure on miners is a desirable trait
+01:23:50 <luke-jr> although most-restrictive isn't the ideal either, so meh
+01:24:10 <gmaxwell> 'network policy' doesn't matter, other miners policy matters. And moreover: doublespend is 'policy' that is not in the miners control.
+01:24:23 <gmaxwell> Without extra someone spamming doublespends can considerably slow propagation.
+01:25:13 <luke-jr> true, but if that's the only concern, we would want to limit the extra pool to just double spends
+01:25:43 <gmaxwell> luke-jr: consider, without it there is pressure to not increase the minimum feerate in your mempool. 
+01:26:03 <gmaxwell> because it will make you slower to accept blocks from others with a lower minimum feerate.
+01:26:31 <gmaxwell> (though I think there should probably be seperate extra pools for different kinds of rejections, adding complexity would have delayed getting it in)
+01:26:59 <gmaxwell> luke-jr: also keep in mind that any time miners expirence delays the easiest solution for them is to just centeralize their pooling more.
+01:27:18 <gmaxwell> they're not going to sit and go "oh that sucks, I'll twiddle my policy." 
+01:27:37 * luke-jr notes he didn't oppose extra-pool :P
+01:28:43 <gmaxwell> fair enough.
+03:54:15 <luke-jr> #8694 is finally ready for final reviewing
+03:54:17 <gribble> https://github.com/bitcoin/bitcoin/issues/8694 | Basic multiwallet support by luke-jr · Pull Request #8694 · bitcoin/bitcoin · GitHub
+04:15:29 <jeremyrubin> I'm debugging something; is there a threadsafe way to access pcoinstip during connectblock? I want to be able to access it from a scriptcheck
+04:15:52 <jeremyrubin> I'm guessing I would have to add locks around the usage
+04:16:19 <jeremyrubin> curious if anyone's done this before and if the performance decrease is bad
+04:16:58 <jeremyrubin> (I think it might be doable to parallelize checking the inputs)
+04:30:56 <jeremyrubin> hm I think i have something workable using shared_mutex
+08:07:27 <bitcoin-git> [bitcoin] kobake opened pull request #9916: Fix msvc compiler error C4146 (minus operator applied to unsigned type) (master...fix-minus-operator-target-for-msvc-c4146) https://github.com/bitcoin/bitcoin/pull/9916
+08:07:41 <luke-jr> jonasschnelli: can always not support gitian builds with the first introduction of a new feature ;)
+13:14:46 <wumpus> whee I have RPC working over a UNIX socket
+13:19:27 <wumpus> needed no changes to libevent on the server side. however to make bitcoin-cli be able to http over a UNIX socket needs a small change.
+15:46:32 <bitcoin-git> [bitcoin] laanwj opened pull request #9919: UNIX sockets support for RPC (master...2017_03_unix_socket) https://github.com/bitcoin/bitcoin/pull/9919
+18:00:40 <sipa> wumpus: nice
+21:13:10 <Lightsword> wumpus, would it be easy to also do block notifications over the unix socket?
+21:14:21 <Lightsword> current ckpool local block notification method is basically to execute a binary that then writes to a unix socket for notification of a block
+21:33:51 <wumpus> Lightsword: everything that an be done over the current P2P port can also be done over the UNIX socket
+21:33:56 <wumpus> eh, RPC port
+21:34:33 <wumpus> I guess what you're looking for is #7949
+21:34:35 <gribble> https://github.com/bitcoin/bitcoin/issues/7949 | [RPC] Add RPC long poll notifications by jonasschnelli · Pull Request #7949 · bitcoin/bitcoin · GitHub
+21:35:16 <Lightsword> wumpus, not long polling, having bitcoind itself write to another app’s listening unix socket for notifications
+21:43:16 <wumpus> conceptually it's the same, apart from who calls who. In both cases the listeners get immediate notification. Longpolling is simpler as bitcoind doesn't need to keep track of who to notify, that's implied by who is listening
+21:43:36 <wumpus> block notifications can also be broadcast over zeromq
+22:37:03 <jeremyrubin> how does one CreateNewBlock s.t. a witness is added?
+22:37:42 <jeremyrubin> I'm having trouble writing a unit test using TestChain100 once segwit activates
+22:43:02 <sipa> you need at least 3 retarget periods worth of blocks
+22:44:52 <jeremyrubin> ah so I need to be at > 432
+22:48:46 <sipa> right
+22:49:07 <sipa> 1 period before signalling starts, another before it's locked in, and a third before it is active
+22:49:22 <jeremyrubin> hm ok
+22:49:31 <jeremyrubin> that helped
+22:49:37 <jeremyrubin> now I get witness mismatch
+22:59:16 <jeremyrubin>     CMutableTransaction n;
+22:59:16 <jeremyrubin>     {
+22:59:16 <jeremyrubin>         std::vector<CMutableTransaction> txns;
+22:59:16 <jeremyrubin>         n.vin.resize(1);
+22:59:16 <jeremyrubin>         n.vin[0].prevout = COutPoint(txSpend.GetHash(), 0);
+22:59:18 <jeremyrubin>         n.vout.resize(25);
+22:59:21 <jeremyrubin>         n.nVersion = 1;
+22:59:23 <jeremyrubin>         n.nLockTime = 0;
+22:59:26 <jeremyrubin>         n.vin[0].scriptWitness = CScriptWitness();
+22:59:28 <jeremyrubin>         n.vin[0].nSequence = CTxIn::SEQUENCE_FINAL;
+22:59:31 <jeremyrubin>         for (auto& v : n.vout) {
+22:59:33 <jeremyrubin>             v.scriptPubKey = CScript();
+22:59:36 <jeremyrubin>             v.nValue = txSpend.vout[0].nValue / n.vout.size();
+22:59:38 <jeremyrubin>         }
+22:59:41 <jeremyrubin>         txns.push_back(n);
+22:59:44 <jeremyrubin>         CreateAndProcessBlock(txns, scriptPubKey);
+22:59:46 <jeremyrubin>     }
+23:00:00 <jeremyrubin> (that's the part of the test I'm trying to write)
+23:02:24 <sipa> please don't paste more than 3 lines
+23:03:44 <jeremyrubin> sorry; forgot

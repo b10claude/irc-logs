@@ -1,0 +1,65 @@
+00:37 <Murch> FYI: https://twitter.com/sethforprivacy/status/1628107681016709164
+02:42 <w0xlt> Interesting. Hopefully the silent payment approach will be compatible with light wallets.
+02:48 <w0xlt> One change that would need to be made to the code is to change the hash of the outpoints from 32 bytes to 8 bytes, as discussed here.
+02:48 <w0xlt> But I found the answer below which says "No chance to do a secure hash on 64bit.":
+02:48 <w0xlt> https://stackoverflow.com/a/13325223
+02:49 <w0xlt> And if it is still secure for this specific case, what would be the way to do it? Extract the first 64 elements of `base_blob<256U>::m_data` ?
+02:50 <sipa> What property do you need from "secure hash".
+02:54 <w0xlt> I think that for this case, the important thing is that hashing different outpoints necessarily generates different results.
+02:55 <sipa> Well a 64-bit hash, even a perfect one, will have a probability of 2^-64 for any two outpoints to match.
+02:56 <sipa> But I suspect you want more than that.
+02:56 <sipa> E.g. an attacker can't raise that probability above 2^-64.
+02:56 <sipa> Under some specific scenario.
+02:56 <sipa> If 2^-64 is fine, that is probably achievable.
+02:57 <sipa> It very much depends on the scenario.
+02:58 <sipa> If you need to worry about collision attacks (both inputs under control of an attacker trying to make them hash to the same thing), a 64-bit hash is definitely not enough, but a 128-bit one may be.
+03:08 <w0xlt> Thanks for the explanation. If 128 bits is enough, is extracting the first 128 elements of `base_blob<256U>::m_data` a good implementation?
+03:21 <sipa> I'd prefer to get a better insight of what you need this for... like what kind of attacks could form a problem.
+03:21 <sipa> I can't say what is or isn't a problem without knowing what you're trying to achieve.
+03:21 <sipa> If it turns out that a 128-bit hash is acceptable, truncating SHA256 may be a way to achieve it.
+04:15 <w0xlt> Got it. Thanks.	
+04:17 <w0xlt> If someone receives funds multiple times using the same address and then uses those UTXOs to make silent payments, the recipient will also have the same key for multiple UTXOs as the basic scheme is `X' = hash(i*X)* G + X`, where i is the private key of the input and X the public key of the output (or `X' = hash(x*I)*G + X` on recipient side).
+04:17 <w0xlt> So there is a variant in the proposal that suggests using `X' = hash(i*X,txid,index)*G + X` to avoid this.
+04:18 <w0xlt> In PR I am using 256 bits, but it has been discussed here whether it would be better to use 64 bits as it is necessary to send this hash to the light wallets.
+04:19 <w0xlt> More precisely, the scheme is `X' = hash(x*hash(txid1,index1,txid2,index2,..)*I)*G + X`.
+14:35 <josie> sipa: per w0xlt's explanation, we are using a hash of the outpoints so that the sender doesn't derive the same recipient address when making repeated payments from the same pubkey(s). the hash is not to prevent an attack because it is already trivial for a sender to force address reuse by just remembering which addresses it has used for a customer and reusing them in subsequent
+14:35 <josie> transactions. the hash is to prevent "accidental" address reuse
+14:38 <josie> I gave some back of the napkin numbers as to why I think 64 bits should be fine: https://gnusha.org/silentpayments/2023-02-06.log
+14:39 <josie> s/customer/recipient/
+14:53 <Murch> I actually had an idea for a concern regarding Silent Payments. In the notification-based stealth address schemes you have a clear criteria how to keep funds separate: you know which subkeychain they got sent to and thus can separate different senders and only spend funds by the same sender together. How do you deal with wallet-tagging attacks where someone donates a smallish but not tiny amount to your stealth address? Since no sender information is
+14:53 <Murch> transferred, does that constitute a need to keep every UTXO isolated from all others in order to not identify more information about your wallet to a potential surveillant-sender?
+14:55 <Murch> I.e. the attacker in this scenario would donate multiple times to a stealth address and observe what UTXOs the donations are spent with.
+15:26 <josie> Murch: great point! In this case, the attacker is relying on the common-input-ownership heuristic. To mitigate this, a silent payment wallet would need to spend in ways which break the CIO heuristic, such as coinjoining UTXOs before spending or spending via a payjoin. If using a notification based scheme, the wallet could prevent the attacker from learning about UTXOs from other senders by
+15:26 <josie> only spending UTXOs from the same subkeychain together
+15:29 <josie> I'd argue that a privacy focused notification based scheme should still coinjoin/payjoin before spending, because the attacker would still know _where_ the recipient is spending the coins, even if they don't learn about UTXOs from other senders
+16:40 <w0xlt> Yes I agree. All stealth address schemes require some kind of coinjoin, payjoin or statechain for complete privacy, because senders can always link the funds they themselves send with others in a transaction.
+16:44 <w0xlt> josie: A question related to 64-bit hashing.
+16:44 <w0xlt> To make the tweak, the secp256k1 lib requires it to be a 32 byte tweak.
+16:44 <w0xlt> https://github.com/bitcoin-core/secp256k1/blob/master/src/secp256k1.c#L703
+16:45 <w0xlt> So the proposal is to have a 64-bit hash and fill the other 192 bits with 0 when tweaking?
+17:22 <josie> w0xlt: huh, interesting. I think that should be fine? is it be possible to just assign the 64 bit hash to a uint256 type?
+18:21 <w0xlt> josie: I think uint256 represents a vector of uint8_t with size 32.
+18:21 <w0xlt> To represent 64 bits, it would be a vector of uint8_t with size 8.
+18:21 <w0xlt> But you can manually assign the 64-bit hash to a uint256 type as long as you define what to do with the remaining bits. That's why I suggested padding with 0.
+18:25 <w0xlt> But secp256k1 is a separate library from Bitcoin Core. 
+18:25 <w0xlt> The `secp256k1_ec_seckey_tweak_mul` function requires the `tweak32` parameter to be a 32-byte array. This does not use and is not aware of the `uint256` data structure.
+18:25 <w0xlt> The requirement is just a 32-byte C-style array.
+18:30 <sipa> in fact the encoding is different
+18:31 <josie> w0xlt: gotcha, that makes sense. I think padding should be fine, certainly for a PoC.
+18:37 <josie> sipa: is there a reason `secp256k1_ec_seckey_tweak_mul` only allows for a 32-byte tweak, or is it just that's been the only use case so far?
+18:38 <sipa> I don't think you should ever have anything but a uniformly random tweak.
+18:38 <sipa> I haven't analyzed what you're doing and it may be fine, but using a smaller range smells like a red flag to me.
+18:40 <sipa> But that tweak_mul function was effectively created specifically to support BIP38.
+18:41 <sipa> I think if we'd do it today, we'd instead add a bip38 specific module, rather than such a weird low-level operation (it's really an exception compared to most libsecp256k1 functions in how low-level the tweak_add and tweak_mul operations are).
+18:44 <josie> sipa: thanks, that's helpful context
+19:42 <w0xlt> This is an example:
+19:43 <w0xlt> uint256 hash:                        bd37fdb110dc3df7435c4bb6a3d95e297ce4e620768fd100730538e519f9cc65
+19:43 <w0xlt> truncated to 64-bit hash: bd37fdb110dc3df700000000000000000000000000000000000000000000000000000000000
+19:44 <w0xlt> ---
+19:44 <w0xlt> bd37fdb110dc3df7435c4bb6a3d95e297ce4e620768fd100730538e519f9cc65                    
+19:44 <w0xlt> bd37fdb110dc3df7000000000000000000000000000000000000000000000000
+19:45 <w0xlt> According to this proposal, it is enough to send the 64 bits to the client.
+19:45 <w0xlt> This is the idea?
+19:45 <sipa> Could you take the 64-bit value, hash it again (resulting in a 256-bit value), and then use that 256-bit value as tweak?
+19:46 <sipa> That feels much less footgunny, but again - I don't know if it matters.
+19:49 <w0xlt> Seems to be a very interesting approach. The node can send 64 bits to the client and the client hashes to 256 bits.

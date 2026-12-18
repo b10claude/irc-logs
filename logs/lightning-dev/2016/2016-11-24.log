@@ -1,0 +1,249 @@
+01:37:49 <roasbeef> rusty: uses packet length as an internal packet boundary? so as in stuffing multuple messages into an encrypted packet? 
+01:38:50 <roasbeef> the diff between decode+process vs decode+buffer+process is just a couple lines
+01:39:14 <roasbeef> if messages are limited to 64kb, then that means that you need to do fragmentation are the protocol messages level 
+01:39:59 <roasbeef> its feasible that a nodes channel announcements exceed 64kb, with this proposal there'd need to be some continuation link between the two messages 
+01:45:22 <roasbeef> restricing protocol messages to 64kb just seems uncessary, it forces us into a corner requiring a protocol update if we wish to send blocks/headers or w/e over the network in the future
+01:48:07 <roasbeef> the rationale behind encapsulaing the protocol messges (as arbitrary blobs) within the crypto packets is that it decouples the max protocol messge size from the encrypted message transport, the soft limits on the protocol messages size can change independnt of the crypto packet header
+01:50:47 <roasbeef> switching topics for a second: with the way the fee estimation is layed out atm, we'll end up overpaying if wipespread miners end up adopting vsize for fee calculation 
+02:10:04 <rusty> roasbeef: no, channel announce are now split, so can't be over 64k.
+02:11:22 <rusty> roasbeef: and it's not that hard to split msgs, if it ever happens.  (Subheader with counter is the simplest).  More that using 2 byte lengths means you don't even hav to check if it's rational before allocating for decode.
+02:11:37 <rusty> roasbeef: re: fees, I don't think so, since fee is in terms of weight now.
+02:12:00 <roasbeef> by policy, fees are in terms of vsize 
+02:12:07 <roasbeef> in bitcoin core at least 
+02:12:53 <roasbeef> rusty: https://github.com/bitcoin/bitcoin/blob/7490ae8b699d2955b665cf849d86ff5bb5245c28/src/txmempool.cpp#L76
+02:12:54 <rusty> roasbeef: yes, multply by 4 for lightning fees.
+02:13:57 <rusty> roasbeef: note this changed yesterday, with commit 5f5f87d1240ed7e49e3a814cd9dfb89fc9775e26 :)
+02:14:27 <rusty> roasbeef: field is now called 'feerate-per-kw' not 'feerate-per-kb'
+02:14:32 <rusty> byte -> weight
+02:14:37 <roasbeef> yeah I get that
+02:14:44 <roasbeef> but i'm saying that fees are in terms of vsize, not weight
+02:14:58 <roasbeef> for a transaction vsize < weight
+02:15:00 <rusty> roasbeef: is vsize != weight?
+02:15:18 <roasbeef> vsize gives the discount, weight scales up the non-witness part 
+02:15:39 <roasbeef> vsize = (weight + 3)/ 4, iirc
+02:16:08 <roasbeef> but that's policy 
+02:16:24 <roasbeef> default policy* 
+02:16:36 <roasbeef> so it's stil to be seen if miners rip that out or not
+02:17:37 <roasbeef> rusty: so then what's the differece between splitting message at the protocol level (which requires buffering) vs having the protocol message size be larger than the crypto packet size (requires buffering also) 
+02:17:48 <roasbeef> fragmenting messages*
+02:17:52 <rusty> roasbeef: we may never have to do the latter...
+02:18:38 <rusty> roasbeef: I'm still trying to figure out why fees are not simply done on weight...
+02:19:36 <roasbeef> vsize shouldn't never been introduced imo, the initial calculations on segnet{1, 2, 3} were pretty hairy 
+02:19:43 <roasbeef> visze is what actually gives the "fee discount" 
+02:20:19 <rusty> well, if you charged by weight you'd still get a discount, since witness space weighs less.
+02:20:39 <roasbeef> may never have to do the latter? what I mean is that atm, if the message is larger than 65k you split it up amongst several crypto packets, but to the reader it's as if they just read on ebig message 
+02:21:18 <rusty> roasbeef: I'm saying we may never have a packet larger than 64k (we can't at the moment).  So you may never have to write that code.
+02:21:28 <roasbeef> yeh, but we'd be overpaying 
+02:21:49 <roasbeef> so we no longer care about having larger messages in the future? 64k just seems arbitrary restrictive 
+02:22:35 <roasbeef> (for protocol message size) 
+02:23:15 <roasbeef> in either case the code needs to be written, the question is just at which layer the fragmentation+reconstruction happens at
+02:23:16 <rusty> roasbeef: but it does simplify thigns a little today.  Read into buffer, if >= whole packet, decrypt, unmarshal and pass up.
+02:23:35 <rusty> roasbeef: yes, but we may never have to write the fragmentation+reconstruction code :)
+02:24:08 <rusty> roasbeef: since it's not needed today, only in a speculative future scenario where we need to send big packets.
+02:24:34 <rusty> roasbeef: I also suspect that almost every implementation will actually map packets to crypto 1:1 on output, so this won't be tested.
+02:28:08 <rusty> roasbeef: OK, looking at core, vsize == weight / 4, unless ' nSigOpCost * nBytesPerSigOp'  is greater than weight.  Or unless I'm missing something?
+02:28:25 <rusty> roasbeef: policy.cpp:213
+02:30:01 <rusty> roasbeef: I wrote my autogenerator to parse the spec and write the marshal/unmarshal yesterday, and realized I could elide the "if (num > totlen / sizeof(thing)) goto fail" if num was always 2 bytes.
+02:38:17 <rusty> And since our variable nums are always << 64k (error message length, feature bit length, scriptpubkey len, num-signatures)
+02:46:19 <roasbeef> rusty: yeah, although the added sigop scaling is new to me. so I think that confirms my point w.r.t overpaying if we use weight depending on what miners adopt?
+02:47:12 <rusty> roasbeef: I'm trying to think of why miners would use anything other than weight?  Isn't that by definition the optimal thing (modulo sigop limits)
+02:49:12 <roasbeef> yeah it is, but the current policy in bitcoin core uses vsize by default for limiting in order to give a further fee discount to witness heavy transactions 
+02:49:56 <roasbeef> they might end up ripping out the default polciy in favor of just using weight everywhere 
+02:50:22 <roasbeef> i know luke for example would advocate for such an approach 
+02:50:53 <rusty> I am totally confused.  vsize ~= weight / 4.  So they *are* using weight.
+02:51:36 <rusty> What do you mean by "limiting"?
+02:52:10 <roasbeef> i might be wrong, here's my current model: let's say a tx is 1000 vsize, and 4000 weight, the fee rate is 1000 satoshis-per-X, if we go by vsize we pay 1k satoshis by weight we pay 4k satoshis
+02:52:24 <rusty> Nope.
+02:52:29 <roasbeef> per-kX*
+02:53:33 <rusty> roasbeef: vsize = weight / 4.  per-kb-fee = per-kw-fee / 4.  Thus, we calc "weight * per-kw-fee / 1000".   Core calcs "vsize * per-kb-fee / 1000".  
+03:00:21 <rusty> roasbeef: maybe I should spell out feerate-per-kw == feerate-per-kb * 4 in the spec....
+03:03:25 <rusty> roasbeef: how about I change it to "`feerate-per-kw` indicates the initial fee rate by weight (ie. 4 times by the more normally-used 'feerate per kilobyte') which this side..."
+03:04:46 <adiabat> Having both "weight" and "vsize" is ... crazy
+03:04:59 <adiabat> especially since getrawtransaction doesn't return a weight
+03:05:02 <adiabat> only a vsize
+03:05:06 * roasbeef goes to rip vsize out of btcd
+03:05:16 <adiabat> and when you get a block over rpc
+03:05:22 <adiabat> it only tells you the weight
+03:05:53 <rusty> adiabat: well, vsize should really be split into "weight" and "sigop weight" and let the user do the max() operation.
+03:06:10 <roasbeef> the sig op stuff there is "new"
+03:06:24 <rusty> adiabat: vsize is really there because they couldn't change all the fee to be weight-based, not byte-based.
+03:06:30 <adiabat> do any actual transactions exceed the sigop limit...?  maybe just... do something about those?
+03:06:39 <roasbeef> but yeh, guess i'm wrong :) 
+03:06:43 <roasbeef> adiabat: only if you try ;) 
+03:06:49 <roasbeef> like thousands of inputs all packed 
+03:06:50 <rusty> adiabat: this is more sigop density, not sigop total AFAICT.
+03:07:09 <roasbeef> sigops are also currently scaled similar to weight 
+03:07:12 <adiabat> right, which... I guess is a weird edge case that you can't really ban without soft forking...
+03:07:32 <adiabat> could make it non-standard?
+03:07:39 <rusty> adiabat: worse, even without sigop stuff, vsize is lossy since it has to round.
+03:07:53 <adiabat> right, so if you get all the txs from a block
+03:08:01 <adiabat> you still can't quite tell the weight of the block
+03:08:07 <rusty> adiabat: I assume once segwit is everywhere, megatx get softforked out.
+03:08:18 <rusty> adiabat: (ie. > 100k or major sigoppage)
+03:08:26 <roasbeef> check out this beauty: https://www.smartbit.com.au/tx/5f4d2593c859833db2e2d25c672a46e98f7f8564b991af9642a8b37e88af62bc
+03:08:29 <adiabat> rusty: eh, I'm skeptical they'd do that
+03:09:06 <rusty> adiabat: Only way to close CVE-2013-2292 AFAICT
+03:09:41 <adiabat> right, but they worry about nLockTimed txs
+03:09:58 <roasbeef> hmm their segnet explorer got messed up it looks 
+03:10:03 <rusty> adiabat: already non-standard since forever though.
+03:10:24 <roasbeef> policy really doesn't matter though ;) 
+03:10:39 <adiabat> policy matters in practice
+03:10:57 <adiabat> OP_CHECKSIG only turned into OP_CHECKSIGVERIFY in "policy"
+03:11:12 <adiabat> but it's basically a soft fork from a user perspective
+03:12:10 <roasbeef> ok here's one that doesn't have borked data: https://testnet.smartbit.com.au/tx/c23b51d7ac34f4ff852581155c7493d9a88d38abf325cb1524cfd321ff48e309
+03:15:11 <adiabat> how do they / will they determine if giant txs are ok?
+03:15:19 <adiabat> all inputs are segwit?
+03:15:41 <roasbeef> yeah they are all witness keyhash
+03:16:03 <adiabat> that's sortof a non-trivial test though, gotta parse the whole thing first
+03:16:33 <adiabat> guess you can flag all utxos in your db to make it a bit faster
+03:16:35 <roasbeef> sigops are also scaled 
+03:17:39 <rusty> roasbeef: so I can see from our discussion that I'm not going to reverse the decision on 8M packets, so I'll just suck it up and stick with 4 bytes lengths, too.
+03:17:43 <roasbeef> that tx bumps up against the stripped size limit before it starts to hit the sigop limit 
+03:19:15 <rusty> adiabat, roasbeef: BTW, is https://github.com/lightningnetwork/lightning-rfc/pull/14 at all useful for you, or are you going to generate by hand?
+03:19:40 <rusty> (TL;DR: it spits out CSV summary of the messages from the spec)
+03:20:08 <adiabat> i'm totally find w/ 65K messages... only thing that really goes over is blocks
+03:20:47 <adiabat> *fine
+03:21:04 <rusty> adiabat: yeah, I was arguing that it simplifies the layering (1 crypto pkt = 1 message) and lets us take the logical step to 2-byte "num" fields throughout as well.
+03:21:19 <rusty> adiabat: but roasbeef wasn't convinced.
+03:22:03 <adiabat> we don't actually have anything bigger than 65K though right..?
+03:22:11 <rusty> adiabat: nope, not even close.
+03:23:17 <rusty> adiabat: Oh shit.  No, we can have 1200 HTLCs.
+03:23:28 <rusty> We need a sig for all of them, or 76k.
+03:23:36 <rusty> I'll STFU now.
+03:23:42 <adiabat> that seems... excessive
+03:23:52 <adiabat> I thought it was like 100 HTLCs?
+03:24:14 <roasbeef> well you can set up s smaller limit within your channel
+03:24:34 <roasbeef> the 1200 is related to the max you can add yet still have a justice tx that sweeps them all at once 
+03:24:51 <rusty> adiabat: well, user gets to decide.  It was 300, but bolt 5 calc 'Penalty Transaction Weight Calculation' said we can do 1252 HTLCs and still get a single penalry.
+03:24:54 <adiabat> but you can't now anyway...
+03:25:22 <rusty> adiabat: but it means you can do worst case, don't need to worry.
+03:25:23 <adiabat> all penalty ("justice") txs are now 1 input, right?  because the HTLC is 2-stage?
+03:25:43 <rusty> adiabat: you can still make a mega tx which does all penalties at once, save some size.
+03:25:56 <adiabat> ah right, YOU can do that, but the watcher can't
+03:26:00 <rusty> adiabat: yeah.
+03:26:32 <adiabat> that's not really a limit though; you can split that up however you want
+03:26:37 <rusty> adiabat: and in practice you're better off doing all the second-stages, then coming back and dealing with the others I think, using divide-and-conquer.
+03:27:08 <rusty> adiabat: true.  It's something of a leftover from the pre-HTLC-tx method, but the number 1200 is so excessive I think it's reasonable.
+03:27:19 <rusty> and it cuts out one corner case.
+03:27:36 <adiabat> could limit it such that sweeping the whole set fits in 65K :)
+03:27:51 <rusty> adiabat: exactly, 500 per side.
+03:28:11 <rusty> Hmm, no...
+03:28:12 <adiabat> although.. even this, why would a justice tx need to be encrypted and sent over between nodes?
+03:29:25 <roasbeef> it wouldn't? the limit is about the max tx you can make that's still underweight but sweeps eerything 
+03:29:30 <rusty> adiabat: no, restriction would be because commitment needs 1 sig for each HTLC output, plus one sig for each HTLC offered by local node.
+03:30:06 <adiabat> ah, I see, not the penalty tx, the commit message
+03:30:11 <adiabat> has the 2-stage HTLC sigs
+03:30:18 <roasbeef> rusty: how do you run the tool?
+03:31:26 <adiabat> I really like limits of 255... if I'd made bitcoin, txs would have max 255 inputs and 255 outputs
+03:31:27 <rusty> So, if you want commit message in 64k, that means max-htlcs-per-side is 512 / 3.  Well, there's also the rest of the commit pkt...
+03:32:20 <roasbeef> nvm got it :) 
+03:32:22 <rusty> roasbeef: ./tools/extract-formats.py --message-types *.md OR  ./tools/extract-formats.py --message-fields *.md
+03:32:36 <rusty> (Or combination of above... --check-alignment too)
+03:34:28 <rusty> roasbeef: So, max packet size is 65535 - 8 bytes.  commit_sig message is 76 bytes + sigs.  Meaning we can fit 1022 sigs.
+03:34:45 <rusty> Or 340 max.
+03:35:11 <rusty> Let's go back to 300 per side and we're happy again.
+03:35:31 <adiabat> or even 255, then you can label which HTLC with a 1 byte index...
+03:35:54 <adiabat> not that you'll use that ... maybe somewhere..?
+03:36:09 <rusty> adiabat: sure.  "microlightning"?
+03:36:30 <adiabat> 300 is basically 255.
+03:38:10 <rusty> adiabat: OK, I'll spec something up, see what it looks like.
+03:38:45 <rusty> (I'm procrastinating sice I don't want to write tests for my autogenerated marshal/unmarshal code...)
+03:41:13 <roasbeef> we already have a max-num-htlcs field, implementations can limit that based on w/e prefernces, hard limits should be based on constraints in the layer below us (bitcoin) 
+03:41:24 <adiabat> mm.  I have to deal with deleting stuff from the watcher db ... it's ugly
+03:42:07 <rusty> roasbeef: not really, unless you take the lower of the two values as minimum, you have to deal with the other side's crazy choices.
+03:42:22 <rusty> s/as minimum/
+03:42:34 <adiabat> also once unlimited activates we'll have to change all the max values...
+03:42:57 <rusty> adiabat: well, we'll have to rip out segwit altogether, too...
+03:43:20 <adiabat> I'm sure flexTrans will be pretty much the same
+03:45:30 <rusty> In Trump America, the block sizes you!
+03:46:10 <adiabat> heh... Oh also according to the redditwebs, lightning is the reason GS cancelled their R3 blockchain or something
+03:46:41 <rusty> adiabat: yeah, that is such a combination of smart and stupid I don't know where to start...
+03:47:05 <adiabat> I'm kindof miffed there have been *zero* illimunati attempts to compromise me.
+03:47:36 <rusty> adiabat: although, you should totally do consulting for them since they are saving all that money on R3.
+03:48:08 <adiabat> I actually went to the GS cafeteria a couple months ago
+03:48:13 <adiabat> they didn't take cash.
+03:51:34 <adiabat> Oh, actual lightning-dev: How about having different xor-masks for each user.  It's 1 or 2 extra lines of code and ... doesn't matter but feels vaguely safer
+03:52:01 <adiabat> in theory it makes it harder for a watcher to realize two people are giving it the same channel to watch....
+03:52:22 <adiabat> in practice, it'll be really easy to tell because they're so temporally correlated
+03:52:29 <rusty> adiabat: ah, so "sha(me || you)" ?
+03:52:36 <adiabat> yeah
+03:52:49 <rusty> adiabat: sure, PR it and I'll commit it.
+03:53:04 <adiabat> ok     
+03:53:27 <rusty> adiabat: I think it's good practice to have someone else commit the PRs, even if trivial.
+03:57:36 <rusty> Procrastinating: i=0; while sleep 10; do if [ $(($i % 360)) = 0 ]; then RATE=`wget -q -O- http://api.coindesk.com/v1/bpi/currentprice/USD.json | sed 's/.*"rate":"\([0-9.]*\)".*/\1/'`; fi; bitcoin-cli getblocktemplate | awk '/"fee"/ { FEES += $2 } /"height"/ { HEIGHT = $2 } END { print HEIGHT ":" FEES "($" FEES * '$RATE' / 100000000 ")" }'; i=$(($i + 1)); done
+03:59:11 <adiabat> yeah fees are going up a bit
+03:59:43 <adiabat> on current front page of redditwebs r/btc: "Fees are now well over 5% of the mining reward"
+03:59:55 <adiabat> ... guess where that percentage ends up
+04:00:06 <adiabat> boy will they be mad when they find out
+04:00:09 <rusty> Yeah, this shows how much you get in the latest block with latest bitcoind (with maxblock set to 1M, maxweight 4M) for next block.
+04:01:44 <adiabat> I'm actually kindof anti-CPFP...
+04:02:11 <adiabat> because once that's in (which it is now) they'll probably never soft fork to make only confirmed utxos spendable
+04:04:19 <roasbeef> uhh I don't think a change like that would _ever_ go over well 
+04:04:34 <adiabat> I know... but it'd be so nice
+04:04:40 <adiabat> so much simpler
+04:05:27 <adiabat> validating a block would be easy to parallelize; one thread per tx, no dependencies
+04:06:08 <rusty> OK, updated version.  https://gist.github.com/rustyrussell/25815d53f9174b248c46351e11b2e6f5
+04:06:19 <rusty> 440303:123401888($911.692)=9%
+04:06:19 <rusty> 440304:62908635($464.768)=5%
+04:06:47 <roasbeef> that % of mining reward? 
+04:06:53 <rusty> (That's blocknum:satoshis(USD value)=percentofsubsidy%
+04:07:07 <roasbeef> cool :)
+04:07:21 <adiabat> makes me want to start mining...
+04:07:24 <adiabat> maybe a little late
+04:07:47 <roasbeef> hahah there's always zcash I guess? 
+04:07:58 <roasbeef> mined some ZEC with leetower
+04:09:03 <adiabat> Does anyone actually use the magic ZKP tx types in that?
+04:10:56 <roasbeef> looks like 1% are in shielded addresses according to https://explorer.zcha.in/statistics/network
+04:11:44 <adiabat> huh, that's OK I guess.  But not great for anonymity if your set is only 1% of the rest of the network
+04:12:47 <adiabat> also that "Cumulative Founder's Reward".... we definitely should have made [ANN] Lightning Sparx (SPX)
+04:18:13 <roasbeef> it isn't too late ;) 
+04:18:39 <roasbeef> some lightning-dev: we should prob have a test vector or two for the state-hints since there's a few ways you can encode it
+04:18:52 <roasbeef> like to do set only the top bit in the sequence or the whole byte? 
+04:18:56 <rusty> roasbeef: "The prefixed packet lengths are encoded as a `16-byte` big-endian integer."  ... I think s/byte/bit/
+04:19:31 <rusty> roasbeef: state hints?
+04:19:50 <roasbeef> rusty: hehe yeah 16-bit, I have some changes locally i'll push out soon to the doc also, got some feedback from ethan heilman 
+04:19:57 <roasbeef> err state num encoding
+04:20:05 <roasbeef> in the commit tx 
+04:21:04 <rusty> roasbeef:  cool.  Am tempted to say <len> should cover cyphertext minus its MAC. otherwise you need to test len against < 16 too.
+04:21:50 <roasbeef> mhmm, makes ense 
+04:21:55 <roasbeef> sense* 
+04:23:23 <rusty> "The underscore indicates that only `32-bytes` are extracted from the `HKDF`."  but I see no underscore?
+04:23:58 <roasbeef> yeah, ethan pointed that out too, there was but then the output changed
+04:24:16 <roasbeef> so that bullet point can be removed all otgehter 
+04:27:30 <rusty> roasbeef: we never send a commitment number across the wire., they're implied?
+04:28:35 <roasbeef> they're encoded in the locktime and sequence, I mean what we apply the xor-mask to 
+04:28:59 <rusty> roasbeef: ah!  Right, with you now.
+04:29:38 <rusty> roasbeef: yes, I totally want some test vectors for stuff like that.  As well as clarity in the spec.
+04:30:08 <adiabat> oh also on that, start with commitment #1?
+04:30:39 <adiabat> I've had commit #0 as invalid, seems to help make sense a bit
+04:31:14 <adiabat> can change it though if people want to start on 0
+04:31:28 <rusty> adiabat: you need to send extra data in that case for k0?
+04:32:12 <adiabat> what's k0 here?
+04:32:20 <rusty> adiabat: the first shachain node...
+04:32:34 <rusty> Or you mean just offset by 1?
+04:32:58 <adiabat> yeah I send the first, "revoking" state 0 which never happened
+04:33:11 <adiabat> that way at state 1 you don't have like null values for things
+04:33:46 <adiabat> so you always have a hash-tree when you have a channel
+04:34:18 <roasbeef> seems like less work to just start at zero
+04:34:49 <roasbeef> you already send out zero as part of the initial funding 
+04:35:21 <adiabat> then you have to deal with not having a hash-tree sometimes
+04:35:37 <adiabat> you then start your hash-tree on the second commitment.
+04:35:48 <roasbeef> yeah, you need to save their un-revoked initial hash 
+04:35:54 <roasbeef> same as just having a single item in the tree?
+04:36:12 <adiabat> un-revoked means 0 items in the tree
+04:36:29 <rusty> adiabat: Hmm, checkingn.... my shachain code simply handles a "nothing known" case as expected.  And you always need to keep the current hash(k).
+04:37:01 <roasbeef> mhmm, you always need to hold onto an unreokved
+04:37:08 <rusty> Exactly.
+04:37:23 <adiabat> right, I'm saying if nothing's been revoked, you have nothing stored
+04:37:36 <adiabat> it's a hash-tree with 0 hashes in it
+04:37:54 <adiabat> that's separate from storing the points they're able to revoke
+04:39:22 <rusty> adiabat: well, I always save 49 hashes (the worst case) rather than getting fancy in the db anyway. 
+04:42:10 <adiabat> and just have them as 0s?
+04:42:23 <rusty> adiabat: literally, yes.
+04:43:51 <adiabat> OK... I can switch stuff around to start at commit #0, it's not really a technical thing, I just kindof liked starting at 1
+04:43:59 <adiabat> and having 0 be 'setup'
+05:04:39 <rusty> roasbeef: so, the 2 byte length on cryptopackets makes them unaligned (if you decrypt in place).  But if I use a 6-byte "type" header, it gets aligned again.  That's pretty horrible, though.
+05:07:09 <rusty> adiabat: so, are we better off with a 8 byte or 6 byte type field? ^
+05:07:42 <rusty> (or 2 byte type, 4 byte pad)
+05:11:43 * rusty goes for 2 byte type, 4 byte padding.
+05:14:47 <rusty> adiabat, roasbeef: RFC PR done ^^

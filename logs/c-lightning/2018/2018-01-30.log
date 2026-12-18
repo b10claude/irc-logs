@@ -1,0 +1,209 @@
+00:00 <rusty> rompert: OK, shut down, then do 'sqlite3 ~/.lightningd/lightningd.sqlite3' then 'DELETE FROM channels WHERE state = 1;'
+00:00 <rusty> ie. lightning-cli stop first!
+00:07 <rompert> roger that
+00:17 <rompert> rusty: thanks that got rid of those. i have a few other in annoying states. i can find number from the peer_state enum and remove those too i guess.  a bunch of CHANNELD_AWAITING_LOCKIN and one interesting ONCHAIND_CHEATED  should be ok to remove as well. i wonder who cheated on me though....
+00:18 <rompert> HOPPINGMAESTRO around by any chance ?
+00:19 <rusty> rompert: OK, so awaiting_lockin can be valid, the cheated one should have onchaind collecting funds for you though... what does listpeers give for that one?
+00:28 <rompert>                 { "id" : "03bd3466efd4a7306b539e2314e69efc6b1eaee29734fcedd78cf81b1dde9fedf8", "connected" : false, "channels" :                                                              [                                                                                                                                                                             { "state" : "ONCHAIND_CHEATED", "short_channel_id" :
+00:28 <rompert> "503914:676:0", "funding_txid" : "9404cceaa8ec5a59342c8d3f14c8263c97d060421c1039e8258ab6fd78b6aed1", "msatoshi_to_us" : 98787999, "msatoshi_total" : 100000000, "dust_limit_satoshis" : 546, "max_htlc_value_in_flight_msat" : 18446744073709551615, "channel_reserve_satoshis" : 0, "htlc_minimum_msat" : 0, "to_self_delay" : 144, "max_accepted_htlcs" : 483 } ] },
+00:28 <rompert> rusty: ^
+00:30 <rusty> rompert: OK, there's no "owner" field there, so onchaind isn't running for some reason.  The reason why should be in the logs...
+00:30 <rusty> rompert: let's try "lightning-cli getlog debug | grep onchaind"... might be big though.
+00:32 <rompert> rusty: grep didn't find a single row... even tried grep -i 
+00:32 <rusty> rompert: cool!
+00:32 <rompert> yeah totally awesome!
+00:33 <litch> Is there a way to see what transactions you've routed / what fees you've collected?  I've noticed some money going back and forth in my channels, but would like to see what info I keep
+00:33 <rompert> rusty: i got a few lines if i greped after the id though
+00:33 <rusty> rompert: heh... I mean, it's a useful clue :)
+00:33 <rusty> rompert: cool, what are they?
+00:34 <rompert> https://www.irccloud.com/pastebin/zXQ9ADDj/
+00:34 <rusty> Huh, that's people gossiping about you :)
+00:34 <windsok> I've got one channel in CLOSINGD_SIGEXCHANGE state for many days. I am guessing that is a transient state, that it's only meant to be in for a very short time, so something must have gone wrong during the closing operation?
+00:35 <rompert> i wish ppl stopped gossiping about me. don't believe a word they say
+00:35 <rusty> windsok: yeah... you can dev-fail the peer if you want to force it.  There are some sigexchange issues.
+00:35 <windsok> i'll try that, thanks rusty
+00:35 <rusty> windsok: or just wait for me to fix them :)
+00:36 <windsok> well in this case, all the funds are on the other side, so whoover that person is might appreciate their satoshis back :)
+00:36 <windsok> will dev-fail force a tx to be broadcast?
+00:37 <rusty> windsok: should do...
+00:38 <rusty> rompert: OK, I would have expected you to have a "Funding transaction spent" msg.  Can you send me complete logs?  Email to rusty@rustcorp.com.au works...
+00:39 <windsok> dev-fail does not seem to do anything in this case. don't worry about it, it can wait for sigexchange fixes
+00:40 <rompert> rusty: sure... if it helps you in any way and isn't too big problem. i can probably just delete it :)
+00:40 <windsok> the other side is disconnected, if that makes a different for dev-fail
+00:41 <rusty> windsok: no, dev-fail permenantly fails them, broadcasts last tx.
+00:42 <windsok> ahh, I can see in the logs it tries to broadcast the TX
+00:42 <windsok> then gets
+00:42 <windsok> lightningd(30692): sendrawtx exit 26, gave error code: -26
+00:42 <windsok> error message:
+00:42 <windsok> 16: bad-txns-vout-empty
+00:44 <windsok> this is the TX: https://gist.github.com/windsok/5c10286e2589b41d83284d8146023b38
+00:47 <windsok> it might be due to all the satoshis being on the other side of the channel?
+00:49 <windsok> as in, someone opened this channel to me, no lightning payments were ever sent, then they tried to close it and something went wrong and got stuck in SIGEXCHANGE
+00:55 <rusty> windsok: ah!   So, this is a weird corner case.  Fees were so high it trimmed both outputs.
+00:56 <rusty> windsok: which is kinda OK, I guess, except that bitcoind considers zero outputs nonstandard.
+00:57 <rusty> windsok: https://github.com/ElementsProject/lightning/issues/632
+00:58 <windsok> ah! thanks
+00:58 <windsok> I'll see if I can get anywhere using --override-fee-rates
+00:58 <windsok> and add my example the the issue
+00:59 <rusty> windsok: no, because the only spend you have is that one they sent you.  Bug is in the past...
+00:59 <windsok> ohhh I see
+00:59 <windsok> it's the TX that was signed before
+01:01 <rusty> ianthius: found the "stopped tracking blocks" bug.  mlz provided the clue, with logs...
+01:05 <windsok> yay for finding bugs :D
+03:08 <tweaks> how do you re-open a channel with a peer you've previously closed out?  you can't fund them, you can't remove from peer list to connect again with a fresh state.  i guess you'd need to generate a newaddr...
+03:11 <rusty> tweaks: open issue... you currently have to wait for them to forget about you, at least 100 blocks.
+03:12 <tweaks> rusty: "open an issue" or "it's an open issue"
+03:12 <grubles> i ran into that today
+03:13 <grubles> closed a channel with SLEEPYARK, tried again, and was hit with "funding tx already spent" or something similar.
+03:13 <grubles> tried again <- as in tried to open a channel again
+03:14 <tweaks> yep, happen to me with a couple peers
+03:15 <tweaks> rusty: i was asking if you were saying to open an issue on github, or just that it's an open issue
+03:21 <rusty> tweaks: sorry, I was unclear.  No, it's an open issue :)
+03:26 <grafcaps> what's the appropriate method for communicating with a c-lightning node programatically on a remote server?
+03:27 <grafcaps> more specifically, I've got a c-lightning node at my office. I can ssh in and run commands directly with lightning-cli, but I've written a litte desktop app that lists lightning payments and I'd like to wire it up to my node
+03:28 <grafcaps> with bitcoind I would just use RPC over HTTP
+03:28 <rusty> grafcaps: Hmm, I've not tried it, but ssh can forward Unix domain sockets....
+03:29 <rusty> grafcaps: then use --rpc-file to point to the ssh'd one.
+03:29 <rusty> (Please tell me if this works! :)
+03:29 <grafcaps> will do!
+05:29 <ianthius> rusty: I went ahead and made the change from your commit. However, it didn't solve my problem with my current .lighting directory.
+05:29 <ianthius> rusty: perhaps it's because of the pruned node?
+05:30 <rusty> ianthius: hmm, maybe, but is it not catching up with the current block height?  OR is this a different problem?
+05:31 <ianthius> yes, it's behind the current block height. that has been the problem for a while
+05:31 <ianthius> also it was at one point slowly moving backwards :)
+05:32 <ianthius> it is however above my pruneheight
+05:34 <mlz> what does this mean? $ lightning-cli dev-setfees
+05:34 <mlz> { "immediate" : 254, "normal" : 254, "slow" : 254 }
+05:41 <windsok> "Set feerate in satoshi-per-kw for {immediate}, {normal} and {slow} (each is optional, when set, separate by spaces) and show the value of those three feerates"
+05:41 <windsok> I am assuming it's for on-chain fee rates, different modes you can set
+05:41 <windsok> I think they map to bitcoind modes?
+05:42 <windsok> I also could be totally wrong :)
+05:49 <rusty> ianthius: hmm, can you send debug logs please?  Maybe soemthing else is going on...
+05:49 <ianthius> rusty: i can send, what way do you prefer I send?
+05:50 <rusty> mlz: yes, those are the fee in satoshi/ksipa for immediate/normal/slow service.  These are derived from estimatesmartfee with different settings.
+05:50 <rusty> ianthius: rusty@rustcorp.com.au?>
+05:50 <ianthius> k     
+05:56 <mlz> rusty, hm yesterday i had a testnet tx that would not confirm until i used blockcypher to push it because the fee was too low, 1 sat/byte, so im wondering why 
+05:56 <mlz> this was my tx yesterday:  https://testnet.smartbit.com.au/tx/5d39eaaa2496d3e187265d26ba2edb56eaf19970d1f6702dc659f85e3ba8e2c4
+05:57 <mlz> 254 sat/kw is quite high even for mainnet tx fees right now
+05:58 <mlz> oh wait.. it's not
+05:58 <mlz> i was thinking 254 sat/byte lol
+05:59 <mlz> so how can we set the fees to avoid txs getting stuck in opening channels?
+06:03 <rusty> mlz: Well, you can use dev-setfees, but it seems pretty nasty. 
+06:04 <mlz> rusty, how do you use dev-setfees?
+06:05 <rusty> mlz: there have been proposals to allow RBF of opening tx.  We could implement that simply by abandoning the channel and re-spending the opening tx, though our "no two live peers" rule would hit us there.
+06:07 <rusty> mlz: dev-setfees immediate normal slow, each in satoshi/ksipa.  we use "normal" for opening
+06:15 <tan90> so "lightning-cli dev-setfees" is the fee for opening or closing channel?
+06:19 <mlz> rusty, we can't set the fee something like "lightning-cli --dev-setfees=25400" ?
+06:20 <rusty> mlz: no, but you can fire up lightningd with --override-feerates=a/b/c...
+06:21 <rusty> tan90: internally we use three feerates.  IMMEDIATE is designed toget into next block (ie. commitment txs).  NORMAL is for normal spends.  and SLOW is for the minimum we accept from the peer.
+06:26 <tan90> i have funded some channels, i didnt use the "lightning-cli dev-setfees", so which one is the default speed, immediate, normal or slow?
+06:29 <mlz> lightningd --network=testnet --log-level=debug --override-feerates=50000/40000/30000
+06:29 <mlz> lightningd: --override-feerates=50000/40000/30000: unrecognized option
+06:29 <windsok> --override-fee-rates
+06:31 <windsok> "Force a specific rates (immediate/normal/slow) in satoshis per kb regardless of estimated fees"
+06:31 <windsok> should that be satoshis per kw (ksipa :) )
+06:31 <rusty> windsok: patch welcome :)
+06:33 <windsok> I'll change to kw, not sure there is consensus on ksipa yet :)
+06:33 <mlz> this works: lightningd --network=testnet --log-level=debug --override-fee-rates=50000/40000/30000 
+06:33 <mlz> thanks, windsok, rusty :D
+06:38 <tan90> so whats the difference between "lightning-cli dev-setfees" and "lightningd --overide-fee-rates"?
+06:41 <mlz> ok i just made an opening channel tx with that --overide-fee-rates command and the fee is 28 sat/byte: https://live.blockcypher.com/btc-testnet/tx/a717ad91913a013a1e5c38687987416fd8ca435976517c9bfa8620cb5d891f0e/
+06:55 <Matt__> Anyone know how I can see confirmations after I fund a channel?
+07:18 <p3tr> Matt__: you mean confirmations for the channel funding tx? you got a tx id when you funded the channel afaik so check that on a block explorer
+07:18 <p3tr> iirc you can also see the channel funding tx in "listpeers"
+07:21 <Matt__> ah good point p3tr
+07:21 <Matt__> thank you
+07:24 <p3tr> np :)
+08:15 <mlz> what does this mean and how did i get it?  $ lightning-cli fundchannel 02cb597e2b8a46f7cbcff2e620e8896b7cb542219516d88f224b7ed5723024a2be 12000000
+08:15 <mlz> { "code" : -1, "message" : "to_self_delay 1441 larger than 432" }
+08:25 <windsok> So my basic understanding is that it's the maximum time that funds can be locked up (eg. in the event of a unilateral close)
+08:25 <windsok> 	/* They can have up to 3 days. */
+08:25 <windsok> 	.locktime_max = 3 * 6 * 24,
+08:25 <windsok> it's configured to be 432 (3 days) in c-lightning
+08:25 <windsok> but the peer you are trying to open a channel with wants more than that
+08:26 <windsok> (I think, could be wrong..)
+08:30 <windsok> I think you can override it with --max-locktime-blocks
+08:31 <mlz> windsok, hm ok.. i was thinking "to_self_delay" means what my node sets for the CSV
+08:32 <mlz> how do you set --max-locktime-blocks? by restarting "lightningd --max-locktime-blocks=144" ?
+08:32 <windsok> possible you are right, i'm just trying to grok the code with very little understanding of how it all works
+08:35 <mlz> btw, one of my channels tx already has 11 confirmations but the channel state is still "CHANNELD_AWAITING_LOCKIN".  how many confirmations does it take to be in NORMAL state?
+08:36 <windsok> 	opt_register_arg("--max-locktime-blocks", opt_set_u32, opt_show_u32,
+08:36 <windsok> 			 &ld->config.locktime_max,
+08:36 <windsok> 			 "Maximum seconds peer can lock up our funds");
+08:37 <windsok> I think that should actually be "Maximum number of blocks a peer can lock up our funds"
+08:45 <Mark____> About lightningd, it hasn't got a configuration file? That is if one wants to set different options, the command line is the only place?
+08:56 <windsok> There is code for reading a config file, but I don't think it's documented https://github.com/ElementsProject/lightning/blob/master/lightningd/options.c#L478
+08:57 <windsok> if I have time tomorrow i'll see if I can figure it ou
+08:57 <windsok> t     
+08:59 <Mark____> would be great if a config file was introduced, handling different options on the command line is hairy
+09:03 <windsok> try putting a file called "config" in .lightning dir
+09:03 <windsok> with setting=value
+09:03 <windsok> on each line
+09:04 <Mark____> Ok, thanks, will try
+09:04 <windsok> if that works, raise a PR to add some documentation about it :)
+09:10 <rusty> windsok, Mark____: https://github.com/ElementsProject/lightning/issues/382
+10:17 <AmikoPay_CJP> lightningd(5596): bitcoin-cli -regtest -datadir=/tmp/lightning-mw38ci8r/test_addfunds_from_block/bitcoind estimatesmartfee 2 CONSERVATIVE exited with status 1
+10:42 <AmikoPay_CJP> error code: -1
+10:42 <AmikoPay_CJP> error message:
+10:42 <AmikoPay_CJP> estimatesmartfee nblocks
+10:42 <AmikoPay_CJP> WARNING: This interface is unstable and may disappear or change!
+10:53 <AmikoPay_CJP> Hmm, it seems my Bitcoin software doesn't like the CONSERVATIVE addition: without that, it gives no error. Maybe it's time to upgrade?
+10:54 <AmikoPay_CJP> Current version: v0.14.2.0-gfc61c83
+11:00 <p3tr> you should be using 0.15.1 afaik
+11:00 <p3tr> don't think 0.14.x is even supported
+11:05 <AmikoPay_CJP> It seems so: the extra argument was added in 0.15.0. So it's time to upgrade.
+15:58 <grubles> so, i had the wonderful luck of having my bitcoin datadir corrupted right as i opened a channel
+15:58 <mlz> :D     
+15:59 <grubles> i had to resync the bitcoin data which took 8-10 hours or so
+15:59 <grubles> anyway, my channel is still state" : "CHANNELD_AWAITING_LOCKIN
+15:59 <grubles> Funding tx 297bfa67d196c4ea6948963b2e74e5af70b421e6116138bfcc775afbe9f0976a depth 137 of 3 
+16:01 <nothingmuch> grubles: heh, I think i just did the same (let the laptop fall asleep with qvm-block device mounted)...
+16:01 <grubles> :o     
+16:03 <nothingmuch> the good news is maybe without my broken spoke to the AXA hub i might finally be able to buy a sticker!
+16:08 <grubles> maybe!
+16:08 <grafcaps> what are you all using as an IRC client these days? (mac or linux)
+16:08 <AmikoPay_CJP> HexChat @ Linux
+16:14 <nothingmuch> grubles: irssi
+16:14 <nothingmuch> s/grubles/grafcaps/;
+16:36 <grafcaps> oh man...that's much better
+17:24 <provoostenator> Textual of Mac
+17:47 <AmikoPay_CJP> Wow, the C-lightning test suite takes a long time to execute.
+18:01 <provoostenator> AmikoPay_CJP yes and it fails in random places for me
+18:02 <AmikoPay_CJP> It just finished here:
+18:02 <AmikoPay_CJP> Ran 64 tests in 7285.330s
+18:02 <AmikoPay_CJP> OK (skipped=2)
+19:20 <miklolFi> Hi! I made some tests on lightning testnet. I had two channels open. One with my other computer and one with endurance node. I transferred money succesfully between my computers and used the one to deliver the payment to starblocks. Then I closed the channel between my two computers. It went perfectly. After that I closed the channel to endurance node and it is now on state ONCHAIND_OUR_UNILATERAL and I havent received
+19:20 <miklolFi>  the money back from this channel. What is the reason for this? 
+19:21 <miklolFi> The other problem I had that I wanted to reopen the channel between my two computers but it is impossible because its state is ONCHAIND_MUTUAL. Is there a way to do this or is this a bug?
+19:27 <nothingmuch> miklolFi: unilateral close means your node didn't negotiate channel closing with the peer (no response?), so it broadcast the non cooperative txn path, which has a timelock until the funds can be recovered
+19:27 <miklolFi> ok so how much time this will take?
+19:28 <nothingmuch> listpeers should show a block height, and two more ints, and if i'm not mistaken it's the last of these that's the parameter for the close timelock duration
+19:28 <nothingmuch> for me it was ~830 blocks I think
+19:28 <nothingmuch> but I believe it's negotiated on a per channel basis
+19:29 <miklolFi> ok thank you! do you know anything about this reopening channels?
+19:29 <miklolFi> I think I just dont know how to do it..
+19:29 <nothingmuch> no, i didn't run into that myself, but perhaps it's also a timeout?
+19:30 <miklolFi> so you just close the channel and it disappears from the listpeers and you can connect again?
+19:31 <nothingmuch> afaik yes, but i haven't actually done that, made a specific channel unhappy and have been faffing about not debugging it properly ;-)
+19:33 <miklolFi> but ONCHAIND_MUTUAL is not unhappy? or is it?
+19:37 <nothingmuch> miklolFi: mutual close is supposed to be the cooperative close path, which is supposed to be immediate
+19:37 <nothingmuch> miklolFi: (so yes, meant to be happy path)
+19:38 <nothingmuch> it should be just a direct spend of the funding txn, so maybe that's just not confirmed yet?
+19:38 <nothingmuch> i can't think of why it'd be stuck
+19:45 <rusty> nothingmuch: there's a bug where it can be a zero-output tx.  Look for funding txid, follow the spend?
+19:48 <miklolFi> Yes that money I got immediately. But I cannot reopen the channel with the same node again
+19:49 <miklolFi> I restarted the node and it says { "code" : -1, "message" : "channel ALL: Funding transaction spent" } if I try to connect it again
+19:52 <miklolFi> And if I try to fund that channel again it says { "code" : -1, "message" : "Peer already ONCHAIND_MUTUAL" }
+19:55 <rusty> miklolFi: Known issue, you need to wait 100 blocks.  We don't support multiple channels to the same peer, *even* when one is simply waiting onchain.
+19:55 <miklolFi> And yes I had something in tx output 0. But I withdraw most of the funds successfully. Now I have just around 5966 satoshis on output 1 4500000
+19:55 <miklolFi> oh ok so it just takes time
+19:56 <miklolFi> thanks for this! I will continue testing when I can connect again
+20:06 <beeteece_> Quick question: is an alias generated automatically in c-lightning? Any way to set up your own? Thank you.
+20:25 <beeteece_> I guess --rgb=foo --alias=bar upon launch will suffice, I was thing about more of a permanent solution.
+20:51 <pigeons> if you've set a feerate, how do you go back to dynamic?
+20:57 <ianthius> pigeons: i had the same question. I had to set a feerate to open a channel becuse the dynamic fees weren't being accpeted by the other node. I reset my node and i THINK that worked to reset my fees back to dynamic..
+21:23 <grafcaps> so looking at these makefiles, it appears there's no way to just recompile one component such as the cli tool, is that correct?
+21:27 <jb55> grafcaps: make cli/lightning-cli ? should work
+21:31 <grafcaps> yes, that worked thanks. I was trying to make from within the cli directory
+23:49 <grafcaps> I was able to get remote RPC over an ssh-tunneled socket working

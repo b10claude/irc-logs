@@ -1,0 +1,169 @@
+00:04:37 <rusty> adiabat: hmm, can we use key recovery from the signatures to save some space somehow?  ,... maybe not...
+00:16:51 <adiabat> rusty: right, I think the 1 pubkey over the wire is the same.  Not updating the direct key is nice.  Also since it never changes, we don't even have to send the pubkey itself when starting the channel, could just send the 20-byte pubkey hash
+00:18:20 <rusty> adiabat: if we don't change the direct key, then I think we have a problem with txid guessing.  
+00:18:46 <adiabat> I don't think we do, but definitely need to make sure
+00:19:00 <adiabat> HTLC-resolve txs should be safe either way I think
+00:19:18 <adiabat> they're only sent to the watcher once they're no longer valid
+00:20:36 <rusty> adiabat: So, startup case where it's all to-self-with-delay.  We agreed this is determinable by watcher, but doesn't really matter?
+00:21:15 <adiabat> yeah startup case probably should just lie to the watcher and make up a signature
+00:21:25 <rusty> adiabat: it can tell, I think.
+00:21:26 <adiabat> since the watcher can't do anything anyway
+00:21:52 <rusty> adiabat: well, if you're opening channel with me, I want watcher to catch it for real, right?
+00:22:28 <adiabat> rusty: channel is open but only one side has any money?
+00:22:48 <rusty> adiabat: Yeah.  And since it knows the witness script, it can grind out the rest of the tx values pretty easily.
+00:23:44 <rusty> adiabat: Now, if we use a static direct key, and it gets hold of this (because cheat attempt), it can similarly grind out all the other commitment txs with no HTLCs, right?
+00:23:59 <adiabat> rusty: wait, watcher knows the witness script for what?
+00:24:27 <adiabat> rusty: oh I've assumed cheat attempt means privacy is totally gone
+00:24:47 <adiabat> rusty: you're trying to preserve some privacy even when the watcher actually *does* something?
+00:24:59 <rusty> adiabat: the to-local output is P2WSH, with witness script "IF revocation key ELSE to-self-delay CSV DROP local-delayedkey ENDIF CHECKSIG".
+00:25:04 <adiabat> rusty: haven't thought through that, seems like a super out there edge case...
+00:25:14 <rusty> adiabat: yeah, agreed, but y'know...
+00:25:26 <adiabat> rusty: ok hmmm will look at it in that context
+00:25:55 <adiabat> rusty: so try to protect previous HTLC-resolves even once the channel outpoint is known...
+00:27:53 <rusty> adiabat: yeah, maybe it breaks down at that point.
+00:29:47 <rusty> Yes, I think it knows enough to brute force the history then.  Unfortunate.
+00:34:13 <adiabat> only if it knows the set of possible HTLC hashes though, right?
+00:34:31 <rusty> adiabat: or not... it doesn't know (or need to know) the localkey or remotekey bases, which are used in the HTLC output (witness) script.  So it can't determine the txids.
+00:35:05 <rusty> adiabat: Yes, I'm assuming that, and it can guess amounts.
+00:35:50 <adiabat> rusty: ok I'm still a little unsure of terms, direct key is used for the p2wpkh output
+00:36:10 <adiabat> indirect base is what both people modify and put in the non-htlc script
+00:36:25 <adiabat> local and remote are used in htlc scripts only
+00:36:36 <rusty> adiabat: I think we do want to frob the other side's p2pkh key, though, because it could at least figure out when we had no HTLCs otherwise.
+00:37:25 <adiabat> right?  so yeah in that case the local/remote helps...
+00:38:01 <adiabat> rusty: how does it figure out when no HTLCs were in the commit, other than checking number of signatures given (which it knows anyway?(
+00:39:07 <rusty> adiabat: in BOLT 3 as it stands, I have <remotekey> which is used in both HTLCs and direct outputs, <localkey> which is used in the CSV-delayed to-me output, and the HTLC outputs, and <delayed-localkey> which is used only for the HTLC-success and HTLC-timeout output (so that it can be told to the watcher)
+00:39:19 <rusty> adiabat: We can add bogus sigs.
+00:40:06 <rusty> adiabat: but watcher can try all the possible balances to see if this txid prefix matches, for example.
+00:41:51 <rusty> adiabat: so, if a commit tx has no htlcs, if it knows what the to-remote output would look like (because static key), and it needs to know what the to-self output would look like (because it would need to create penalty tx), it's pretty easy.
+00:43:39 <rusty> Once it's ground out the balances, it will be able to guess what HTLCs went through pretty well, I think.
+00:44:14 <adiabat> does the watcher know both htlc hashes and amounts and tries to match those?
+00:44:26 <rusty> adiabat: presumably, because NSA.
+00:44:48 <adiabat> I can see how changing the pkh output could maybe help hide balances once the penalty-tx happens...
+00:45:13 <rusty> adiabat: HTLCs are protected by that <remotekey> and <localkey> which *do* change every time, and *are not* known by the watcher.
+00:45:24 <adiabat> there might be other attacks though, I've always just thought if the penalty happens you lose ~all privacy, but there may be ways to salvage some
+00:45:50 <rusty> adiabat: so even if you know which HTLC, you can't determine what the scriptPubKey of the commitment tx would be.
+00:46:16 <adiabat> right... one other (small) help is that the watcher doesn't know the com number hint
+00:46:20 <adiabat> that's only 6 bytes though
+00:46:42 <rusty> adiabat: ... and it does once it sees a commitment tx, because xor.
+00:47:08 <adiabat> ah once it does the penalty and links up the channel yeah
+00:48:21 <rusty> Now, similarly, HTLC-Timeout and HTLC-Success signatures risk leaking something.
+00:48:22 <adiabat> so ideally, even once the watcher generates and broadcasts the penalty-tx... they learn the final state and where the channel was, but hopefully don't learn all the previous balances
+00:48:28 <rusty> Yep!
+00:48:36 <adiabat> hmm.  that's harder :)
+00:48:52 <adiabat> but yeah, if we can improve that, it's worth it
+00:50:17 <rusty> adiabat: Now, re signatures leaking.  If watcher can grind out what the HTLC-timeout or HTLC-success might be, they can test signature and see if they're right.
+00:50:36 <adiabat> will have to sketch it out, but changing the pkh address seems like it would help there.  maybe change the htlc-output scripts as well somehow
+00:51:55 <rusty> adiabat: there's not many variables here they can't grind; they know the witness program (needed to spend), so I think we need to rely on the txid of the commitment tx being unknown.
+00:52:41 <adiabat> rusty: they have to have some of the txid 
+00:52:52 <adiabat> but they shouldn't be able to figure out the rest of it
+00:52:52 <rusty> adiabat: yeah,  but not too much!
+00:53:36 <rusty> Bitcoin already likes 160 bit security, so I would say 96 bits of txid?
+00:54:21 <adiabat> bitcoin has 128 bit security...
+00:54:31 <rusty> Though I don't think you can attack multiple at once, so 128 is probably sufficient.
+00:54:33 <adiabat> 80 bits in the current p2sh setup...
+00:55:12 <adiabat> but yeah if we want to send 12 bytes of the txid instead of 16 that's OK
+00:55:45 <adiabat> collisions are still pretty hard to make, but more importantly collisions don't really do anything
+00:55:57 <rusty> adiabat: Yeah, I guess this was for my own education.  When we dropped the 'encrypt with txid' idea, I thought the txid became non-sensitive info, but this shows I was wrong.
+00:56:15 <rusty> adiabat: yeah, DoS only.
+00:56:34 <rusty> adiabat: hey, are we having fun yet?
+00:56:52 <adiabat> yeah you still don't want to send the whole txid... though really... hmm I have to draw this out
+00:57:47 <adiabat> rusty: heh, yeah, fun edge cases!  I mean it doesn't really matter because this will, like, never happen, and if it does, oh well, they found out about your old payments... but they also found out about all your money etc anyway...
+00:58:09 <adiabat> rusty: but to the extent we can maintain privacy of the history we should
+00:58:28 <adiabat> rusty: htlc-resolve outputs all having the same address might be not so good in that case...
+00:58:28 <rusty> adiabat: yeah, I think you infected me with your idea that the more private we can make it, the wider it can spread.
+00:58:50 <rusty> adiabat: yeah, see the current BOLT #3, all addresses change.
+00:59:56 <adiabat> but not within one commit
+01:00:34 <rusty> adiabat: no, that would be overly paranoid AFAICT.  Four keys should be enough for anyone (local, remote, delayed-local, recovery)
+01:01:25 <adiabat> right, but the localkey and remotekey are re-used within the same 'height'
+01:01:31 <adiabat> if you have multiple htlcs
+01:02:21 <rusty> adiabat: yes.  I think that's OK.
+01:04:08 <adiabat> rusty: iin the bolt 3 doc, it says "local-delayedkey" just has an increment counter... but that key is in the script of the to-local output right?
+01:05:05 <adiabat> rusty: I don't think local-delayedkey can be incrementing nonce based.  In my code it uses the hash tree, and I think it needs to
+01:05:35 <rusty> adiabat: it is.  "per-commit-point" = k.
+01:05:50 <rusty> Line 315
+01:06:08 <rusty> These keys are simply generated by addition from their base points:
+01:06:08 <rusty> 	pubkey = basepoint + SHA256(per-commit-point || basepoint)*G
+01:08:46 <adiabat> yeah, can't have that... the watcher knows the local-delayedkey base
+01:09:08 <rusty> Sure, and they need to.  They need to penalty-psend the to-local output too!
+01:09:15 <adiabat> so a non-fraudulent,  non-cooperative close
+01:09:26 <adiabat> reveals the current local-delayedkey
+01:09:32 <rusty> They don't know the per-commit-point though
+01:09:41 <adiabat> (well, doesn't reveal it directly, but once that script hash is spent)
+01:09:59 <adiabat> but the per-commit-point is just a number, so they can grind through pretty quick
+01:10:34 <adiabat> not only that, they'll know the number, or at least a pretty close lower bound; k must be higher than the number of states they're watching
+01:11:07 <rusty> adiabat: no, line 229
+01:11:24 <rusty> err...  337
+01:11:33 <rusty> The `per-commit-point` is generated using EC multiplication:
+01:11:33 <rusty> 	per-commit-point = per-commit-secret * G
+01:11:50 <rusty> I really need to select between "commit" and "commitment", gah!
+01:12:06 <adiabat> wait which is the nonce based derivation?
+01:12:20 <adiabat> secretkey = basepoint-secret + SHA256(basepoint || commit-number)
+01:12:36 <adiabat> that is for localkey and local-delayedkey
+01:13:39 <rusty> adiabat: oops, that's very wrong.
+01:14:10 <rusty> adiabat: let me push a fix right now...
+01:14:11 <adiabat> ok.  I need to go through this whole doc though... I think having the to-remote, pkh output being nonce based is OK
+01:21:07 <adiabat> remotekey and localkey as well can have the nonce based derivation.  But yeah I guess you can't have static remotekey for the to-remote output...
+01:21:49 <adiabat> you could probably get away with like, a specific nonce for the to-remote output, but nah, just keep using the nonce-based since you need it anyway in other places
+01:22:05 <rusty> I like the simplicity of having one derivation formula.  (Well, two, as revocation key is more complex)
+01:23:02 <adiabat> right, revocation and local-delayedkey both use delinearization scheme
+01:23:07 <adiabat> the rest can all be nonce based
+01:26:54 <rusty> adiabat: Well we don't need local-delayedkey derived like the revocation key (using both multiply and add).  And using a counter instead of commit number saves us very little on the other key, hence this construction.
+01:28:07 <adiabat> rusty: local-delayedkey can't be nonce based, it has to be hash-tree based
+01:28:22 <rusty> adiabat: exactly.  So, we *could* have three schemes.
+01:28:28 <adiabat> doesn't *have* to be the delinearization construction I guess, but I'd rather have 2 than 3...
+01:28:59 <rusty> adiabat: me too.  So that's why all keys use the hash-tree and we don't use commit number.
+01:30:25 <rusty> adiabat: (That line which I've now patched ^^ was a remnant from before we discussed delinearization constructs; BOLT 3 never used commit-number)
+01:32:14 <adiabat> rusty: ok so the new version, there is no nonce-based derivation? it's all hash-tree?
+01:33:03 <adiabat> in that case why not just use the same derivation for everything?
+01:40:43 <rusty> adiabat: yes, all hash-tree.
+01:41:04 <adiabat> rusty: I mean all delinearization as well
+01:41:13 <rusty> adiabat: seemed overkill, really?  We could.
+01:41:29 <adiabat> is it slower?  maybe a little
+01:42:02 <rusty> adiabat: ah, no, it's different anyway.
+01:42:39 <rusty> adiabat: revocationkey, unlike the others, relies on the fact that per-commitment-point is the per-commitment-secret * G.
+01:42:57 <rusty> adiabat: so you can only derive the secret key later.  For the others, you need the secret key now.
+01:43:19 <adiabat> rusty: heh oh yeah...
+01:43:30 <rusty> adiabat: so I think 2 is as few as we can have.
+01:44:33 <adiabat> rusty: but I still think local-delayedkey can't be derived the same way; that key can be done with the delinearization method instead
+01:45:33 <rusty> I think this method is sufficient to obscure it.  The full delinearization is only required for the revocation key to ensure no side knows the secret key without the other.
+01:45:44 <adiabat> rusty: maybe it doesn't matter... maybe there's still no way to get it.  but the watcher has the base point for local-delayedkey
+01:46:03 <adiabat> delinearization has another benefit
+01:46:22 <rusty> adiabat: yep!  Still doesn't help it get the final local-delayedkey, since it doesn't know the per-commitment-point.
+01:46:23 <adiabat> it stops the watcher from using known base points to link the two keys
+01:46:58 <adiabat> but yeah maybe only one of them is sufficient.
+01:47:56 <rusty> adiabat: yes, it absolutely has to be.
+01:51:37 <rusty> adiabat: even if they see two commit txs for which they know per-commitment-point, it's still intractible AFAICT.
+01:52:49 <adiabat> rusty: what's the benefit of adding the sha(comPoint, basepoint)*G
+01:52:58 <adiabat> instead of just adding the comPoint?
+01:53:14 <adiabat> so watcher never learns basepoint I guess?
+01:53:19 <rusty> adiabat: yeah.
+01:53:56 <rusty> Even if they know comPoint, basepoint is still obscured. 
+01:54:26 <adiabat> makes sense.  This probably is about as good as you can do it...
+01:54:33 <adiabat> still should run it by sipa though :)
+01:54:43 <rusty> It was sipa's original proposal, actually :)
+01:55:11 <rusty> https://botbot.me/freenode/secp256k1/2016-11-14/?msg=76426917&page=1
+01:56:07 <adiabat> heh, cool
+01:56:32 <rusty> adiabat: my only talent is parroting other people :)
+01:56:37 <adiabat> oh also the delinearization, I implemented the same as for the schnorr sigs even though it does some things that only are needed with >2 keys
+01:57:40 <rusty> OK, what does that end up looking like?
+01:57:44 <adiabat> like it sorts the pubkeys to get the "combination commitment" (sipa's term, not mine :)
+01:57:49 <adiabat> https://github.com/mit-dci/lit/blob/master/lnutil/curvelib.go#L114
+01:58:26 <adiabat> I figure, just make it the exact same code as will be used in bitcoind, then we won't have to worry about it once schnorr sigs get in and that function is part of the library
+02:06:24 <rusty> adiabat: Except they may well change it between now and then.  Hmm, this takes N pubkeys and derives 1.  Where would we use this?
+02:07:03 * rusty keeps reading the code...
+02:08:31 <rusty> Ah, right, you map K to a key, then use this to combine with the basepoint.
+02:09:34 <rusty> Ah, no, that's just the per-commitment-point.  OK.
+02:10:07 <adiabat> yeah it may change... hopefully the construction will be finalized for schnorr before we have to release anything for mainnet
+02:12:18 <rusty> Hmm, that's basepoint * SHA(sorted(basepoint || per-commitment-point)) + per-commitment-point * SHA(sorted(basepoint || per-commitment-point)) If I decode correctly.
+02:18:21 <adiabat> Not quite; written out completely it'd be:
+02:18:34 <adiabat> [basepoint * sha(sha(sort(basepoint, compoint)), basepoint)] + [compoint * sha(sha(sort(basepoint, compoint)), compoint)]
+02:18:59 <adiabat> sha(sorted(points)) is the "combination commitment", which I label "z"
+02:19:43 <adiabat> so then its:
+02:19:46 <adiabat> [basepoint * sha(z, basepoint)] + [compoint * sha(z, compoint)]
+02:21:10 <rusty> adiabat: pretty trivial change, but I'd prefer to make it now rather than later.  I'll ask sipa how set in stone this construction is.
+02:22:55 <adiabat> oh yeah I asked if it was sha256 or sha256d, he said he hadn't decided yet.  Doesn't really matter, but yeah, having it be the same would be very nice
+02:27:43 <adiabat> also I would go with sha256d, because that was Satoshi's Vision :)
+02:57:11 * rusty reads logs, throws up a little at adiabat's "Satoshi's Vision" comment....
+03:49:33 <roasbeef> holy scrollback batman
+03:49:40 * roasbeef reads the mountain of chat
+10:34:00 <ammianw> Did anyone already compile & run a lightning implementation (lnd or lightning-c) on a mobile device?      What are the plans for that if there already are any?

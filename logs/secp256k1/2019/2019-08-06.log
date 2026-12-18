@@ -1,0 +1,59 @@
+00:14 <nkohen> No. That would be a good place to begin debugging :) I'll try and track this down tomorrow
+01:12 <andytoshi> are you familiar with sage?
+01:12 <andytoshi> and of this notebook http://bitcoin.ninja/secp256k1.ecdsa.sage
+02:08 <nkohen> sage:yes, that notebook: I am now :)
+02:21 <nkohen> andytoshi: is there a call in sage to get the byte encoding of a point like what I would get from doing `printf("%x", ...)` in C? I'm trying to compare things I get in C and in the sage notebook but in sage things are printed in base 10 coordinates
+02:23 <sipa> "%064x" % P[0]
+02:23 <sipa> gets you the X coordinate of P in hex
+02:26 <nkohen> thanks so much :)
+17:59 <nkohen> Could anyone point me in the direction of a function (if it exists) that does what `lift_x` does in bip-schnorr (get the right point for a given x value)?
+18:06 <nickler> secp256k1_ge_set_xquad(pt, &rx)
+18:06 <nickler> (see batch verification in the schnorrsig module)
+18:08 <nkohen> sweet :) thanks
+19:07 <elichai2> nickler: do we have it also in the public api? (if we use x only pubkeys we might need to reconstruct the pubkey) maybe something like `SECP256K1_EC_COMPRESSED` but `SECP256K1_EC_QUAD_RESIDUE`
+19:08 <sipa> elichai2: i'd rather not add that until there is a use case in bitcoin for it
+19:08 <sipa> libsecp256k1 tries to be high-level
+19:08 <elichai2>  just in the middle of doing some taproot key manipulation and saw his question, so if we actually use X only in taproot there'll probably be a use case for it
+19:09 <sipa> i don't think there is any need in taproot for it either
+19:09 <elichai2> (i.e. creating a CPubkey from the X only)
+19:09 <sipa> we only use the quad trick inside schnorr sigs
+19:09 <sipa> so it can be encapsulated behind the schnorr api
+19:11 <sipa> for 32-byte public keys we'd pick always-even as tie breaker i think; there is no gain from using the quad trick there (as public keys are always in affine coordinates)
+19:11 <elichai2> the schnorr api still accept a `secp256k1_pubkey` and for that we'll need to use the `secp256k1_ec_pubkey_parse` and serialize
+19:11 <sipa> sure
+19:11 <elichai2> oh so always even just means you add 0x02 before the x, that's easy enough to do in bitcoin-core itself
+19:14 <sipa> right, or the schnorr api gets a special 32-byte based interface (see https://github.com/sipa/bips/pull/52)
+19:18 <elichai2> the problems with that are, A. this breaks the "same public key" argument for ecdsa&schnorr (and mean that APIs might need to provide a different struct\class for that, or enforce even only in the api). B. doesn't this hurt performance that you need to parse/serialize on every operation instead of using gej until you actually want to serialize?
+19:21 <elichai2> altough I'm not even sure that the `secp256k1_pubkey` object is gej, so I might be wrong on that.
+19:24 <elichai2> looking at the code it seems like that's not the case. why not? the lib doesn't promise anything about that object, why not make it store a gej obj? (that way verifying multiple signatures with the same pubkey will be faster)
+19:25 <sipa> secp256k1_pubkey is ge
+19:25 <sipa> ge's are faster to work with than gej
+19:25 <sipa> and converting from ge to gej is free
+19:26 <sipa> yes, it breaks the "same public key argument" but not in a meaningful way; you can just drop the first byte - actual derivation code doesn't need to change
+19:27 <sipa> and address derivation code will need to change anyway
+19:27 <sipa> arguably this can be dealt with at the address level; just skip the first pubkey byte when hashing
+19:27 <elichai2> what are you refering to by address derivation code?  CExtPubKey? or something else?
+19:28 <sipa> the code that computes address from keys
+19:28 <sipa> whatever that is
+19:28 <elichai2> right I forgot that ge->gej is 2 devisions and 2 small squares, the "hard" part it gej->ge (mod inversions)
+19:28 <sipa> yeah
+19:28 <elichai2> oh ok
+20:55 <nkohen> So I'm developing a Discreet Log Contract Oracle server which needs to compute a nonce (long) ahead of signing and make public the R value. As far as I can tell there isn't a nice way for me to do this process without somehow having access to secp256k1_fe_is_quad_var or in some other way creating a function that takes a nonce and returns a bool for whether or not the nonce needs to be inverted (k => -k). Is there a public-facing
+20:55 <nkohen> function I'm not aware of?
+21:21 <sipa> secp256k1_ec_privkey_negate
+21:21 <sipa> oh, i see
+21:21 <sipa> no, i don't think so
+21:25 <nkohen> do you suggest I add this function on my branch of secp or should I do something a little sillier like signing a message with a fake private key and test which of the two possible public keys R validate correctly against the fake signature (seeing as I have already implemented a function that computes s*G from R and m)
+21:33 <nickler> why isn't sending R.x sufficient?
+21:34 <nickler> (which you only get by signing - certainly awkward in your situation)
+21:35 <nickler> (wait scratch that can just use your fixed nonce and use pubkey create and take the x-coordinate)
+21:38 <nkohen> well all DLC clients need to compute `R + e*P` for all possible messages `e` so either the server needs to be able to compute the correct R and publish it or all clients need to have a function to compute the correct R from R.x
+21:39 <nkohen> though I suppose I could go with just having the clients compute `R + e*P` from `R.x` seeing as I could then just change the one function I am adding to the interface to take in R.x rather than R
+21:39 <nickler> you'd rather want a function that takes R.x, P and a message and computes R + e*P directly
+21:39 <nickler> yeah
+21:40 <nkohen> So in this case I assume that I would take R.x as an unsigned char* right? I don't have access to secp256k1_fe from the schnorrsig header file
+21:42 <nickler> I think either we want a get_pubnonce function that computes the correct point or your function could take R and throw the y-bit away
+21:43 <nickler> ideally we'd do the former have a new type for nonces so we don't use the pubkey stuff
+21:43 <nickler> and encode nonces as 32 bytes only
+22:39 <real_or_random> elichai2 sipa : I think if we'll have some 32-byte variant of schnorr (no matter if it's the only one or not), there should be a new public key type in the API.
+22:43 <sipa> real_or_random: agree

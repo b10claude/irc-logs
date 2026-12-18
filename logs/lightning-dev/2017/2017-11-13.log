@@ -1,0 +1,124 @@
+09:52:48 <stevenroose> cdecker: about the channel factories paper, is it final, found a nit
+11:42:24 <cdecker> stevenroose, Conrad is still amending some minor things for the camera ready version
+11:42:42 <cdecker> I can forward feedback if you'd like
+12:32:45 <pm> cdecker: hey christian you there?
+12:36:13 <cdecker> Yup     
+12:36:28 <cdecker> Sorry have a terrible track record on IRC these days
+12:36:37 <pm> what do you mean?
+12:40:38 <cdecker> I keep missing fabrice when he contacts me on IRC seeing his messages way too late
+12:40:44 <cdecker> Sorry about that :-)
+12:41:31 <pm> I guess I'm lucky then ^^
+12:42:08 <pm> I'm debugging test eclair_eclair_lnd, it appears to be a race condition in the sending of announcement_signatures
+12:42:58 <pm> in c-lightning do you happen to know when it is done? after having sent the funding_locked, or after having sent and received it?
+12:44:00 <pm> specs says that it can be sent right after the funding_locked (and before having received the counterparty's funding_locked), but I wonder if it is a good idea
+12:44:19 <pm> it creates a scenario that only happens during testing when blocks are generated all at once
+12:45:57 <cdecker> We send it as soon as funding_locked
+12:46:19 <pm> but after 6 blocks right ?
+12:46:28 <cdecker> Then we defer the actual announcements until we have sent and received the announcement sigs AND announce_depth was reached
+12:46:41 <cdecker> No, we send it after 2 if funding_depth is set to two
+12:47:01 <pm> hmm that's not compliant with BOLT 7 I think? https://github.com/lightningnetwork/lightning-rfc/blob/master/07-routing-gossip.md#requirements
+12:47:07 <cdecker> announce_depth of 6 only applies to {channel,node}_announcement and channel_update messages
+12:47:31 <pm> you sure? "If sent, announcement_signatures messages MUST NOT be sent until funding_locked has been sent and the funding transaction has at least 6 confirmations."
+12:47:41 <cdecker> Ok, that sounds strange indeed
+12:47:44 <cdecker> Lemme check
+12:48:39 <cdecker> Oh you're right
+12:48:56 <cdecker> 	if (!(peer->announce_depth_reached && peer->funding_locked[LOCAL])) return;
+12:49:19 <cdecker> So we wait for local locked AND announce_depth to be reached
+12:49:43 <cdecker> https://github.com/ElementsProject/lightning/blob/master/channeld/channel.c#L186
+12:49:52 <cdecker> So you're right
+12:49:56 <pm> that's what lnd does too, and that is what the spec says
+12:50:23 <cdecker> BTW we have 3 failing integration tests all of them forwarded_payment and with the last two nodes eclair_lnd in this order
+12:50:28 <cdecker> That may be it
+12:50:33 <pm> yes probably
+12:50:56 <pm> problem is that we wait for the remote funding_locked
+12:51:01 <cdecker> Cool, I'll file an issue with logs and we can see what happens
+12:51:54 <pm> so the problem is in eclair
+12:52:06 <cdecker> We trigger on both depth and funding_locked received
+12:52:13 <pm> oh!     
+12:52:14 <pm> ok     
+12:52:28 <cdecker> But it only appears in combination with lnd, so it's actually the combination
+12:52:29 <pm> so I guess eclair and c-lightning are both non-compliant ;-)
+12:53:06 <cdecker> Huh? As in trigger I mean we attempt to send, and only actually send when both funding_locked local AND anonounce_depth was reached
+12:53:19 <cdecker> (which is exactly what the spec says imho)
+12:53:33 <pm> what do you do when you receive an announcement_signatures before even having sent the funding_locked?
+12:53:43 <pm> (because blocks are generated in bulk)
+12:55:12 <cdecker> We stash it until we are ready to send
+12:56:20 <pm> don't you think the spec should instead say "If sent, announcement_signatures messages MUST NOT be sent until funding_locked has been sent *and received*, and the funding transaction has at least 6 confirmations."
+12:56:48 <pm> my concern is that it creates a scenario that only occurs in testing
+12:57:43 <pm> oh no you are right, if remote has a min_depth greater that 6 it wouldn't work
+12:57:51 <cdecker> Hm, nothing prevents us from receiving blocks in arbitrary bursts
+12:58:00 <pm> than*
+12:58:01 <cdecker> Yeah, that as well
+12:58:24 <pm> ok cool
+12:58:27 <cdecker> It's a bit annoying to have to temporarily stash the signature for later, but it's the best solution I could come up with
+12:59:48 <pm> actually I'm taking my last comment back, it works even when min_depth>6
+13:00:53 <pm> I think announcement_signatures after funding_locked sent+received would be simpler, no stash necessary
+13:03:55 <cdecker> Could work as well
+13:04:56 <cdecker> So you're suggesting making a barrier out of the locked state of both channels instead of locally deciding that we are ready for this to be announced?
+13:05:41 <cdecker> Forget that, I also need to add announce_depth into the barrier
+13:06:10 <cdecker> So basically adding a third condition (remote_locked) into the signature exchange
+13:07:30 <pm> yes, in other words send announcement_signatures only when the channel is usable (same preconditions as for sending update_add_htlc)
+13:07:37 <pm> I think it makes sense and it is simpler?
+13:09:43 <cdecker> Hm, c-lightning probably ends up stashing at least one signature anyway, but strengthening the barrier is fine by me
+13:12:17 <pm> let me file an issue, see what laolu and rusty think
+13:13:07 <cdecker> Only downside is that we'd be breaking the freeze (again)
+13:13:29 <cdecker> But it's trivial to implement and literally takes 2 lines in c-lightning to do
+13:14:27 <pm> if they disagree we add the stash in eclair
+13:15:36 <cdecker> Sounds good, they should be compatible anyway ^^
+13:18:30 <stevenroose> cdecker: Figure 8 is not mentioned in the document
+13:19:49 <stevenroose> Also, the first reference (the one for flood routing) seems to point like a random email in the discussion instead of the first email about the announcement (might be intensional)
+13:20:17 <stevenroose> For Figure 8, it should be mentioned in Section 3.2, but it's not
+13:21:36 <cdecker> Great, thanks for double checking, will see if I'm still in time to alter the camera ready version
+13:22:14 <stevenroose> They're nits, but since the figure is not rendered close to the relevant section, it can be confusing
+13:44:23 <dff> what happens if bobs sends alice 1 BTC off chain, that transaction is kept offchain for a long period of time as described in the youtube video on lightning.network
+13:44:41 <dff> meanwhile, bob sends his only 1 BTC to someone else on chain
+13:46:15 <cdecker> He can't, the coin is in a shared account controlled by both Alice and Bob so that they have to agree on how the coins get assigned
+13:46:45 <cdecker> For your scenario the same coin would have to be in two multisig addresses at once, which Bitcoin makes sure does not happen
+13:47:32 <dff> how does the main chain know of the shared account?
+13:48:40 <dff> wouldnt that mean that the address holding bobs 1 btc has to be transferred to an an address owned by both bob and alice?
+13:49:43 <mryandao> dff: bob cant doublespend coins that are committed to lightning
+13:50:06 <dff> mryandao: how is that enforced?
+13:50:33 <mryandao> bitcoin consensus rules enforce it
+13:50:54 <dff> i understand how that works on the bitcoin chain
+13:51:06 <dff> but not for things off chain
+13:51:27 <cdecker> The setup of the channel basically consists of moving the funds into the shared account on-chain
+13:51:48 <cdecker> Once the on-chain setup transaction confirms, then we can start transferring off-chain
+13:52:02 <dff> i see, that would result in a tx fee
+13:52:04 <dff> right?
+13:52:31 <dff> i'm trying to understand how this is helping micro transactions 
+13:56:55 <mryandao> just moving your coins to a shared account
+13:57:22 <mryandao> after that, you're free to move funds between alice/bob as much as you like, no tx fees involved
+13:58:46 <cdecker> Right, you have 2 on-chain txs (setup and settlement) but you can amortize those costs with an infinite number of transfers over that channel during its lifetime
+14:00:44 <dff> Right, so it doesnt really solve the problem of a single micropayment between alice and bob.
+14:01:06 <dff> it works well if alice and bob have a lot of micropayments and use Party-A to facilitate them?
+14:01:50 <cdecker> By routing payments over an extended network you can do one-off payments to people that you don't have a direct channel with
+14:02:07 <dff> right
+14:02:14 <cdecker> As long as there is any path from A to B they can interact just fine
+14:02:31 <dff> but if there is c and d
+14:02:37 <dff> you need a thrid party 
+14:02:39 <dff> right?
+14:02:55 <dff> otherise you are opening up 2tx on chain, 
+14:03:07 <dff> unless there is a path between a-b-c-d open
+14:03:42 <cdecker> Uhm, yes, you don't need to open all these channels yourself, you can use other people's channels as well
+14:05:10 <dff> so would it be fair to assume that if this is implemented there is likely to be a third party payment processor?
+14:05:15 <dff> with a lot of open channels
+14:05:39 <dff> like the mastercard/visa of bitcoin
+14:06:41 <cdecker> No, because that third party would have to front a lot of coins
+14:06:54 <cdecker> it'd become a single point of failure and a huge target for attacks
+14:07:09 <cdecker> We hope to establish a mesh-like network made out of users
+14:07:31 <cdecker> That'd also increase privacy and resilience against attacks
+14:08:57 <mryandao> cdecker: isn't finding an optimal route in this mesh-network hard?
+14:09:14 <cdecker> Nobody said it'd be simple
+14:09:16 <cdecker> :-)     
+14:10:07 <cdecker> But we have a number of ideas on how to tackle it
+14:10:28 <dff> cdecker: thanks for taking the time to explain 
+14:10:37 <mryandao> so there might be "peering arrangements" eventually between peers and pseudo-BGP like protocols?
+14:10:43 <cdecker> After all the internet topology is hard to route through as well, but we do it every day
+14:11:01 <mryandao> yeah, the internet relies on BGP for that and various peering agreements
+14:11:18 <cdecker> BGP-style routing is not really possible with our direct onion routing implementation but we might want to use that eventually
+14:11:54 <cdecker> And peering agreements are little more than "you route for me, and I route for you" agreements
+14:11:57 <dff> what are the guesstimates on when this could be live?
+14:12:09 <cdecker> They're basically the paper agreement equivalent of accepting a channel
+14:12:41 <cdecker> dff, the cannonical answer is "two weeks (tm)" or "when we are reasonably sure it's safe"
+14:13:05 <cdecker> We don't want to rush it and then discover we have a bug in it that cost user funds
+14:13:14 <dff> understandable 

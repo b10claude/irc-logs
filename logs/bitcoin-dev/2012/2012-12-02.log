@@ -1,0 +1,663 @@
+00:03:40 <gmaxwell> I don't see any.
+00:05:51 <gmaxwell> what do we log when a recieved txn has missing inputs? I'm trying to see if I also rejected whatever txn that is when it hit me outside of a block
+00:10:12 <gmaxwell> This node is running 578fc800039a99f07c0eb9e256519598a1c9dd27 plus the reindex patch of some vintage.
+00:12:55 <sipa> eh
+00:14:35 <sipa> CTxMemPool::accept() : inputs already spent
+00:14:35 <sipa> in case the inputs are found (their tx's are not entirely spent yet)
+00:14:43 <sipa> otherwise they may be regarded as orphans
+00:27:39 <sipa> gmaxwell: my public HEAD node didn't fail, and 210022 is already out of the debug.log
+00:27:39 <gmaxwell> so, it looks like the failure was at the first block after a restart
+00:27:50 <gmaxwell> and I don't have the debug log before the restart but I doubt it was failed then as the block was fresh at the time.
+00:29:49 <sipa> that's less worrysome, but still a problem to be fixed
+00:29:52 <gmaxwell> I guess I should list all the txn in 210023 and see which it doesn't think is unspent.
+00:32:00 <gmaxwell> er txn inputs.
+00:33:05 <gmaxwell> well crap, I can't use an ultraprune node for this debugging because some of the txn in that block are spent.
+00:40:47 <gmaxwell> 13fbb84d3aec7643a5a29031347359fffef6409269b556fb468e181e78d76eaa 1168
+00:40:51 <gmaxwell> crazy vout index
+00:41:14 <gmaxwell> 2040  0_o
+00:41:30 <sipa> 2040 what?
+00:46:02 <gmaxwell> I'm just surprised to see that people are using that many outputs.
+00:47:40 * sipa thinks he has parallel script checking working
+00:48:46 <sipa> (most simple semantics: block verification pushes sigchecks on a queue, and waits for that queue to become empty)
+00:50:15 <sipa> 600us/txin -> 200us/txin
+00:51:19 <sipa> with between 300% and 360% cpu usage
+00:52:54 <gmaxwell> I'm missing 241 out of 655 txins consumed in that block.
+00:53:12 <sipa> ungood :S
+00:53:38 <gmaxwell> well it probably means I'm missing the block right before it or something.
+00:55:41 <gmaxwell> damnit I can't getblock on the brokennode!
+00:55:42 <gmaxwell>  ~/bitcoin/src/bitcoind getblock 00000000000002810ead24a2f1f6aca1ec538557fd787841e3082af7fd20fa7c
+00:55:45 <gmaxwell> error: {"code":-2,"message":"Safe mode: Warning: Displayed transactions may not be correct! You may need to upgrade, or other nodes may need to upgrade."}
+00:56:34 <gmaxwell> okay, so scratch the theory that it's just the immediately prior block.
+00:56:43 <gmaxwell> txout index must be totally busted then.
+00:57:05 <sipa> meh :S
+00:58:24 <gmaxwell> (at least one of the missing txouts is hundreds of blocks back)
+01:00:47 <gmaxwell> hm. they're not equally distributed.
+01:01:44 <gmaxwell> 94 of 197 the problem txn IDs were block 00000000000004b1002c627c407119b521e3a2d44f2f3f22b2a6c07a986ed8de
+01:01:55 <gmaxwell> which _was_ the immediately prior block.
+01:03:07 <sipa> that smells like a reorganised block on top of ...4b1002c627, which was not undone
+01:04:09 <gmaxwell> yea, so perhaps I was on 210023-prime, restarted and it didn't undo it, but instead attempted to apply 210023?
+01:05:02 <gmaxwell> blockchain.info doesn't appear to know of any alternative 210023s.
+01:05:28 <sipa> that 210023-prime should be in your block files
+01:05:37 <sipa> so a reindex should at least catch it
+01:05:57 <gmaxwell> they have a 210025 and 210026 however.
+01:07:54 <sipa> meh, i'll just assume this was caused by that reorg bug i just pullreq'ed a fix for, and not worry about it unless it happens again...
+01:08:16 <gmaxwell> sipa: hm. which one?
+01:08:25 <sipa> #2058
+01:09:08 <sipa> i don't understand how that bug could cause wrong data to be _written_ though
+01:09:24 <sipa> but the implications of an inconsistent state are probably hard to see
+01:09:39 <gmaxwell> well, if there isn't anything more were going to try to get out of it, I'll restart it and see if it recovers.
+01:09:50 <gmaxwell> And if it doesn't, I'll see if it fails on reindex.
+01:10:46 <sipa> restarting won't help
+01:10:54 <sipa> it has marked that entire chain as invalid
+01:53:55 <riush> hm, what does this flag mean? https://github.com/bitcoin/bitcoin/blob/master/src/main.h#L1392
+01:57:08 <sipa> riush: that that block is invalid
+01:58:00 <sipa> riush: e.g. BLOCK_VALID_TREE | BLOCK_FAILED_VALID means that the checks to satisfy BLOCK_VALID_TRANSACTIONS failed
+01:58:11 <sipa> note that far from all combinations are used right now
+02:00:32 <riush> ah, i see.
+02:01:37 <riush> so a BLOCK_VALID_TRANSACTIONS | BLOCK_FAILED_VALID would be reconsidered in case of a reorg
+02:01:56 <sipa> why would it?
+02:02:07 <sipa> reorganisations don't change the validness of a block at all
+02:02:50 <sipa> validness is a const boolean property of a block, but there are several steps in verifying it
+02:03:25 <riush> but a tx that now looks like a doublespend can become valid in a reorg, no?
+02:04:12 <sipa> there are no double spends
+02:04:31 <sipa> they simply don't exist from the point of view of a single chain
+02:05:18 <sipa> if you mean a transaction that tries to spend a spent input... that's invalid, and nothing will change that for a given block
+02:05:28 <sipa> for the transaction, yes, it may change
+02:05:54 <riush> ah now i see what you mean
+02:06:09 <sipa> but there is no way that a block (which references its own history) could go from invalid to valid, ever
+02:06:34 <riush> of course, the tx will be in a new block after the reorg :)
+02:06:49 <sipa> indeed, and for that new block everything will need to be revalidated
+02:07:26 <riush> ok.. then what's the use in knowing which validation failed?
+02:07:36 <sipa> 0
+02:07:44 <riush> ah :)
+02:08:23 <sipa> why would there be a use for that?
+02:10:50 <riush> well because there are separate flags for them i assumed they might have some kind of deeper meaning
+02:11:07 <gmaxwell> It's useful for diagnostics to know what failed (e.g. in logs).
+02:12:20 <sipa> riush: those flags don't tell you which transaction failed; they tell you a) which checks still have to be performed b) whether it's considered valid so far or not
+02:12:27 <sipa> for a block
+02:13:48 <riush> aah! so you don't have to do all checks at once and can store the intermediary result
+02:14:00 <riush> (that can be picked up by another thread/process)
+02:15:46 <sipa> exactly
+02:17:21 <sipa> the checks are already done is separate steps, by the way: 1) at receive time (e.g. for orphan blocks)  2) at store time (e.g. for stale blocks)  3) at connect time
+02:18:18 <sipa> 1) corresponds to BLOCK_VALID_HEADER (+ a bit more), 2) to BLOCK_VALID_TRANSACTIONS, 3) to BLOCK_VALID_SCRITPS
+02:21:44 <riush> cool. it seems very well thought out btw. nice work!
+02:22:07 <riush> can read all headers/blocks through blktree now in ruby :)
+02:34:12 <andrew12-> ;;seen noagendamarket
+02:34:12 <gribble> noagendamarket was last seen in #bitcoin-dev 8 weeks, 0 days, 20 hours, 37 minutes, and 13 seconds ago: <noagendamarket> thats where you end up with brokers who get squeezed by the feds :P
+02:34:32 <noagendamarket> what ?
+02:34:51 <noagendamarket> :P
+02:36:12 <sipa> riush: you're implementing a parser for bitcoin's new data files in ruby?
+02:36:30 <andrew12-> noagendamarket: ah you do still exist
+02:36:51 <noagendamarket> im a figment of your imagination :P
+02:37:10 <andrew12-> i remember you from like two years ago.. weren't you the guy that made that reddit clone that let you upvote things for btc?
+02:37:13 <andrew12-> something like that...
+02:37:35 <noagendamarket> sort of
+02:37:46 <noagendamarket> till the developer stole the site
+02:38:01 <andrew12-> fun
+02:38:07 <noagendamarket> I seem to have bad luck with that :D
+02:38:23 <andrew12-> hard to trust people sometimes.
+02:38:25 <andrew12-> do you remember me?
+02:40:06 <gmaxwell> sipa: recovered on reindex. No evidence of a reorg anywhere near that block the logs.
+02:41:44 <sipa> gmaxwell: meh :S
+02:43:34 <gmaxwell> hm. the reindex took it as far as     "blocks" : 210524,
+02:43:40 <gmaxwell> And it seems to just be sitting there now.
+02:43:49 <noagendamarket> yes andrew12 I do
+02:44:12 <gmaxwell> been about 7 minutes.
+02:44:31 <sipa> gmaxwell: yeah, there is no auto-start of IBD after -reindex or -loadblock
+02:44:38 <sipa> so you'll need to a wait for a new block
+02:44:50 <sipa> or restart
+02:45:01 <gmaxwell> ah. okay.
+02:45:56 <gmaxwell> ;;bc,blocks
+02:45:57 <gribble> 210532
+02:46:03 <gmaxwell> k, synced up after a restart.
+02:51:02 <Pucilowski> I want to work with secp256k1 in java - what could I use?
+02:51:35 <sipa> bouncycastle
+02:51:38 <sipa> see BitcoinJ
+02:51:50 <Pucilowski> cheers
+02:52:02 <gmaxwell> sipa: 2060 is kinda leaky.
+02:52:22 <gmaxwell> (I mean it includes commits from your other pulls)
+02:52:40 <sipa> gmaxwell: and that is even mentioned :)
+02:53:10 <etotheipi_> anyone here use "Coin Control"?
+02:53:40 <etotheipi_> I'm trying to figure out what are the common use cases for it
+02:53:53 <etotheipi_> (specifically, how people use it)
+02:55:19 <sipa> i think it's useful for one purpose only: transparency (letting people see how things work underneath, educationally)
+02:56:08 <sipa> for every other use case, you either want multi-wallet support or a coin selection algorithm that automatically tries to prevent unnecessary coin linkage
+02:56:53 <riush> sipa: yes. the current postgres database we have in bitcoin-ruby ist just too big and slow for regular clients and generally having a separate utxo index seems to be the way to go
+02:57:13 <riush> so i figured might as well look at what you've already done, instead of reinventing that wheel
+02:57:28 <sipa> you know you can't access those files while bitcoin is running?
+02:57:35 <riush> yes sure
+02:57:49 <sipa> ok, just making sure
+02:58:29 <riush> but it would still be awesome to be able to switch easily, without waiting for ruby to do IBD
+02:59:44 <riush> but i guess reading is the easy part so have to see how it goes ;)
+03:04:31 <gmaxwell> sipa: your par pull appears to have added an unexpected shutdown delay?
+03:04:32 <gmaxwell> 12/02/12 02:49:57 ThreadMessageHandler exited
+03:04:32 <gmaxwell> 12/02/12 02:50:18 Flushed 16266 addresses to peers.dat  17ms
+03:05:13 <sipa> that's strange
+03:05:16 <gmaxwell> hm maybe just a coincidence.
+03:05:38 <gmaxwell> (It isn't like I normally watch shutdown closely)
+03:18:27 <sipa> ;;bc,blocks
+03:18:27 <gribble> 210535
+04:36:42 <etotheipi_> well, I am implementing coin control, because of extremely high demand for it... but I am not entirely clear how to tailor it
+04:37:18 <etotheipi_> I guess I just show them a list of non-empty addresses and let them select a subset from which they want their transaction to be created
+04:38:30 <etotheipi_> while experimenting with it, I did find one use:  I was able to select every address that had more than 4 decimal places, then create a single transaction that splits it in an integer part and non-integer (actually, I donated the non-int)... it really cleans up the wallet
+04:39:25 <etotheipi_> collapsing all your BTC crumbles into a single output is probably good for the network
+04:40:09 <helo> filtering might be nice... tag various addresses to create sets for filtering?
+04:40:50 <etotheipi_> helo: filtering for what?
+04:41:17 <helo> "create this transaction using only funds sent to addresses in the "donations" category
+04:41:31 <helo> or "tagged with 'donations'"
+04:41:38 <freewil> that's what accounts are for
+04:41:52 <etotheipi_> that's what multiple wallets are for, in Armory
+04:41:58 <freewil> in bitcoind accounts are just groups of addresses
+04:42:04 <etotheipi_> but it doesn't quite have the same flexibility as "tagging"
+04:42:31 <helo> expand accounts to tagging, allow tag filtering for coin control?
+04:42:48 <helo> would kind of connect receiving and sending
+04:42:55 <etotheipi_> helo: it's an interesting idea... I've always been a fan of tag-sorting sets
+04:43:11 <Luke-Jr> etotheipi_: I found Coin Control annoying since it didn't give me actual per-coin control.
+04:43:31 <etotheipi_> Luke-Jr: selecting source addresses wasn't enough?
+04:43:40 <Luke-Jr> etotheipi_: no
+04:43:58 <etotheipi_> gah, I was afraid someone would complain about that
+04:44:09 <etotheipi_> I don't really want to expand the coin-control further to accommodate per-coin
+04:45:03 <etotheipi_> Luke-Jr: but what's the use of that?  I thought that most use cases for coin control was really so users could select how their addresses were linked
+04:45:31 <Luke-Jr> etotheipi_: sending a specific dirty coin back to its rightful owner
+04:45:40 <helo> the best analogy i've heard describing how bitcoin transactions work is "take a bunch of buckets of water, and divide it up into several new buckets"
+04:45:59 <helo> so make it easy to select which are the input buckets, and the output
+04:46:33 <helo> tagging on both sides?
+04:47:20 <etotheipi_> Luke-Jr: I'm not a fan of treating BTC as non-fungible
+04:47:37 <helo> it would be nice if it would work with colored coins, btw
+04:47:48 <etotheipi_> man, a lot of talk of colored coins these days...
+04:48:18 <helo> if you're making something, you might as well factor that in just to cover your bases
+04:48:35 <helo> coin control is basically the only requirement for colored bitcoin
+04:49:00 <etotheipi_> does it require per-coin control?  or per-address?
+04:50:04 <helo> it requires some kind of agreement on arbitrary rules regarding how color is transferred in a transaction with colored and non-colored coin :/
+04:50:19 <helo> (quickly making coin control a pita)
+04:50:44 <etotheipi_> helo: sounds like my interface would need to display individual TxOuts, not just non-empty addresses
+04:50:53 <helo> i think sipa was at least talking about atomic transactions...
+04:51:23 <helo> which imo are colored coin's killer app feature
+04:52:55 <etotheipi_> I think I'll leave what I've got and move onto the new wallet format with multi-sig
+04:53:23 <etotheipi_> I think it makes sense to make multi-sig a priority
+04:53:36 <helo> when coin control and accounts are rehauled, ideally it would be long term enough to facilitate colored coin
+04:53:45 <helo> yeah, and multi-sig... coin control goes pretty deep
+04:55:49 <helo> i think that's mainly why no work has been done heh
+05:31:26 <etotheipi_> so what are some good places to work that you can work completely remotely?  I know Red Hat had some such opportunities...
+05:35:03 <weex> etotheipi_: i think most places want you to come in 1x per week at least
+05:35:28 <weex> but if you go for international coding jobs for btc, it's unlikely you'll need to leave to do anything
+05:37:11 <etotheipi_> I'm not sure that I'd be willing to make the leap to getting paid in BTC
+05:37:58 <gmaxwell> weex: lots of tech companies support teleworking, though it's generally more available to senior positions and people who've previously had a deskjob at the same place.
+05:38:50 <etotheipi_> ...or perhaps people who have a history of producing good work at home...?  (like, say, 2000 hours on an open-source project in my spare time?)
+05:39:19 <gmaxwell> I'm not a big fan of it, I was work-from-home for the first 5 years of my current job and requested the company move me across the company so I could work out of an office.
+05:39:48 <weex> there are definite benefits to being in offices with people from time to time
+05:39:50 <etotheipi_> I've been working in an office for 6 years, and I'm just so much more comfortable and productive at home
+05:40:38 <gmaxwell> I would rather work at home than at an office I lived more than biking distance from though... being in the office is not enough of a benefit to offset a long commute.
+05:40:49 <etotheipi_> the last 2 months, I've gotten very little done, because... I'm on four different projects now, constantly going to meetings, and dragged into every problem-solving/troubleshooting exercise everyone else has...
+05:42:26 <gmaxwell> Thats something that happen even when you're remote too. Worse, when you get pulled onto a dozen projects and you're falling behind on all of them while remote people assume you're slacking because they only see you when you advance the needle on the project they care about.
+05:43:04 <etotheipi_> but at least I can segregate...
+05:43:05 <randy-waterhouse> people who are productive working from home are goldmines  for the corp since they are cheap to accomodate and  by necessity are highly-motivated, independent and focussed
+05:43:35 <etotheipi_> the problem at work is that 5+ times per day, someone walks in my office/lab, and drags me out of whatever state of mind I was in
+05:43:39 <randy-waterhouse> self-disciplined
+05:43:48 <etotheipi_> the context switching is killing me
+05:44:22 <etotheipi_> and because of the sensitive nature of my projects, my lab can't have internet... so I have to walk two buildings over to look up stupid stuff
+05:44:37 <gmaxwell> etotheipi_: just saying— that can be fixed in the context of an office.  Working from home might also fix that, but it also leaves you less connected unless the org is highly distributed.
+05:44:40 <etotheipi_> as you can tell, I'm reaching a threshold...
+05:45:19 <gmaxwell> (and a org that doesn't let people concentrate on jobs that need concentration is dysfunctional)
+05:45:34 <etotheipi_> my job is great.... but maybe I just don't say "no" enough
+05:45:43 <etotheipi_> I have LOVED working there so far...
+05:45:51 <etotheipi_> and if I could just do this work from home, I'd be super happy
+05:46:19 <gmaxwell> I've certantly run into time management problems from not saying no enough.
+05:46:28 <gmaxwell> Perhaps you need a tent: http://www.jwz.org/tent-of-doom/net1.jpg  to isolate you from the office. :P
+05:46:47 <etotheipi_> haha
+05:47:54 <randy-waterhouse> a pair of large headphones and a bad attitude has been known to work also
+05:48:35 <etotheipi_> it doesn't work
+05:48:47 <etotheipi_> if I'm not talking to someone, I'm prime for question asking
+05:48:55 <gmaxwell> A cute "do not disturb, next context switch in N minutes" sign/display might help?
+05:49:27 <etotheipi_> I had an idea... I get one stopwatch for each of the four people that take up most of my time
+05:49:28 <randy-waterhouse> IRQ flag system on a flipboard?
+05:49:36 <gmaxwell> perhaps a ticket dispencer and a NOW SERVING PROJECT [88] display? :P
+05:49:55 <etotheipi_> tell them they have 20 min per day of my time, and with a 10 min latency after ascking
+05:50:02 <randy-waterhouse> something to handle the context threads would be useful
+05:50:45 <etotheipi_> because a lot of times they would just figure out what they're doing without me, if they spent more time... but since I'm *right there* they just ask me
+05:50:58 <gmaxwell> etotheipi_: I assume that since you're handling security sensitive things that you couldn't work some number of days a week from home with the current employer?
+05:51:11 <etotheipi_> gmaxwell: that's correct
+05:51:45 <etotheipi_> my employer does make such arrangements, but I'm not lucky enough to be on a suitable project for htat
+05:52:04 <gmaxwell> is there an unused portion of your building? or just another division thats still security cleared but where no one knows you? and perhaps you could ask to have your seat relocated?
+05:52:21 <etotheipi_> haha, interesting idea
+05:53:18 <etotheipi_> I think my supervisor really likes me where I am, since I am helping everyone else get their work done, all the time
+05:53:57 <etotheipi_> I had tried to get a secure computer in my office, so I could escape the open lab that has 10 people working together
+05:54:08 <etotheipi_> but it's been 8 months, and they still havne't approved it...
+05:55:27 <etotheipi_> maybe I just need to pester the security people about that, and that would be 50% better....not to mention I could be near an internet connection, too
+05:55:49 <etotheipi_> okay, i'm going to stop rambling about my job... I just wanted to know where I could "look around" for remote employment
+05:56:26 <doublec> etotheipi_: mozilla has many remote employees
+05:56:43 <etotheipi_> doublec: that's a good point
+05:56:59 <doublec> etotheipi_: disclaimer being I work for them
+06:00:55 <doublec> etotheipi_: not much listed in the security area but who knows http://careers.mozilla.org/en-US/
+06:01:11 <doublec> I'm sure browsers could always do with more security work
+06:01:15 <etotheipi_> meh... I'm more interested in algorithm development/optimization
+06:02:13 <etotheipi_> things like image/signal processing... I don't think Mozilla's got that for me...
+06:02:26 <doublec> hmm, how about video/audio codec development
+06:02:28 <etotheipi_> AI, datamining
+06:03:03 <etotheipi_> doublec: probably not
+06:03:18 <etotheipi_> but I haven't done it before, so who knows
+06:05:57 <etotheipi_> gah, maybe I'll just focus on getting that system approved in my office, that would improve a lot of things...
+06:05:59 <etotheipi_> for now, bedtime...
+06:06:11 <etotheipi_> thanks for listening to my rant
+10:48:43 <remiforall> hello
+13:46:24 <BitDev> hi all
+13:46:34 <BitDev> can some one help me again :)
+13:47:05 <BitDev> i dont get it, how to calculate merkle root hash
+13:48:03 <sipa> http://bitcoin.stackexchange.com/questions/1110/how-do-i-implement-a-merkle-tree
+13:50:44 <BitDev> yes, and if i have 4 hashes, then First round is: R1 = sha256(H1 + H2); R2 = sha256(H3 + H4); then next round is: result = sha256(R1 + R2) ?
+13:51:29 <BitDev> where in sources i can find how its work?
+13:51:35 <BitDev> maybe you know sipa?
+13:52:34 <phantomcircuit> BitDev, it isn't a straight sha256
+13:52:41 <phantomcircuit> iirc it's sha256(sha256())
+13:52:59 <BitDev> ow, sorry, i forget that - thnx
+13:53:01 <jeremias> hmm is there a specific reason for double sha256
+13:53:07 <sipa> indeed, bitcoin always uses sha256^2 or  ripemd160.sha256
+13:53:14 <phantomcircuit> ;;bc,blocks
+13:53:14 <gribble> 210595
+13:53:21 <sipa> BitDev: see the obscurely-named function BuildMerkleTree in main.h
+13:53:43 <BitDev> sipa thnx!!! you help me so many times, God bless you!
+13:54:38 <phantomcircuit> sipa, lol when genjix was first starting work on libbitcoin he got to the merkletree and was just like
+13:54:39 <phantomcircuit> "wat"
+13:54:47 <phantomcircuit> that code is so weird
+13:56:23 <sipa> yes, concatenating the different levels in one vector makes it kinda hard to read
+13:56:39 <sipa> also, why does that code use std::vector::reserve()?
+13:59:07 <sipa> *doesn't
+14:04:07 <BitDev> two hashes of txn must be added or some other operation?
+14:04:35 <sipa> concatenated
+14:05:00 <sipa> so the input to double-sha256 in the merkle tree algorithm is always a 64-byte structure
+14:05:02 <BitDev> how?
+14:05:25 <sipa> the 32 first bytes are the first input hash, the 32 second bytes are the second input hash
+14:06:39 <sipa> gmaxwell, jgarzik: reindexing with script check enabled everywhere until block 210000: 1h14m
+14:08:14 <BitDev> so first of all i must find out txn hash (T-hash1) then i must double this hash (cuz just 1 txn hash) (T-hash2) after that i must find hash of [T-hash1 32 bytes as high of 64 bytes + T-hash2 32 bytes if low part of 64 bytes]?
+14:08:59 <sipa> the output of sha256 is only 32 bytes
+14:09:04 <sipa> *sigh*
+14:09:18 <sipa> just concatenate the two hashes and feed it to the next hash function
+14:09:34 <sipa> gmaxwell, jgarzik: that's with 4 script verification threads; without parallellism, it was 3h22m
+14:10:08 <BitDev> so i must hash 64 bytes?
+14:10:13 <sipa> yes
+14:10:27 <sipa> 14:52:15 < sipa> so the input to double-sha256 in the merkle tree algorithm is always a 64-byte structure
+14:10:30 <BitDev> ow, its simple )
+14:10:30 <BitDev> thnx
+14:36:23 <Pucilowski> What's the correct practice in converting a user-given BTC input to satoshis in java?
+15:27:15 <abrkn> how do i make an address show in "receive coins" after i used importprivkey?
+15:27:31 <abrkn> trying to get my mywallet-address into bitcoin-qt for signing on otc
+15:27:44 <sipa> it should do that automatically
+15:27:58 <abrkn> definitely not seeing it
+15:27:59 <sipa> but maybe the Qt interface doesn't show it immediately
+15:28:05 <sipa> you may need to restart
+15:28:13 <abrkn> ok, trying that
+15:28:51 <abrkn> :D
+15:28:55 <abrkn> thanks again sipa
+15:29:07 <sipa> feel free to file a bug for that
+15:29:34 <phantomcircuit> mywallet-address ?
+15:29:58 <abrkn> phantomcircuit: yeah, a guy on otc wanted to use bitcoin address verificiation while still using blockchain.info wallet to manage his btc
+15:30:16 <abrkn> sipa: https://github.com/bitcoin/bitcoin/issues/835
+15:30:23 <sipa> i was wondering how you got to the private key of a mywallet account
+15:30:32 <sipa> but you're talking about blockchain.info?
+15:30:35 <abrkn> yes
+15:30:52 <abrkn> just used the unencrypted export on blockchain.info/wallet
+15:30:58 <phantomcircuit> abrkn, that is mildly strange but ok
+15:31:14 <abrkn> phantomcircuit: well, it's just because mywallet doesnt support signing messages that i can find
+15:31:14 <sipa> what is mildly strange?
+15:31:53 <phantomcircuit> using bitcoin private keys for message signing
+15:32:00 <phantomcircuit> i just dont see the point
+15:32:06 <phantomcircuit> but i guess other people do
+15:32:09 <sipa> proving you own an address
+15:32:15 <abrkn> i dont find it strange at all
+15:32:40 <abrkn> what better way to prove who you are than proving ownership of your money :)
+15:33:47 <abrkn> sipa: i see the issue was closed 7 months ago, but which version is that? im using 70100
+15:35:58 <sipa> abrkn: i commented
+15:38:04 <phantomcircuit> lol
+15:38:13 <phantomcircuit> it's ridiculous but i need a faster workstation
+15:38:21 <abrkn> workstation? in 2012? :-D
+15:38:29 <abrkn> i need a slower one, some kind of tablet with monitor support
+15:38:41 <phantomcircuit> yes workstation
+15:38:55 <phantomcircuit> laptops are significantly more likely to break than a desktop
+15:39:09 <phantomcircuit> and it's almost impossible to get a laptop with >8GB of ram
+15:39:51 <sipa> i'm benchmarking my parallel signature check patch for bitcoind on my laptop... i'm afraid i'm killing it, judging by the temperature of the air coming out of the fan...
+15:40:04 <phantomcircuit> yeah that's a major issue with laptops
+15:40:21 <phantomcircuit> you can only run them full bore for about a minute before they start to overheat usually
+15:40:58 <phantomcircuit> i can run this workstation totally maxed out all day and the cpu wont break 60C
+15:42:21 <sipa> temp1:        +99.0°C  (crit = +103.0°C)
+15:42:23 <sipa> :S
+15:42:42 <phantomcircuit> ahaha
+15:43:06 <phantomcircuit> that's not good
+15:43:08 <phantomcircuit> mkk?
+15:43:11 <phantomcircuit> mkkay?
+15:43:23 <sipa> if that is true, indeed it isn't
+15:43:48 <phantomcircuit> intel machine?
+15:44:00 <sipa> yes, i7-2670QM
+15:44:15 <phantomcircuit> it's right
+15:44:36 <sipa> running at 2.2 GHz now
+15:45:06 <sipa> 12k blocks left to go...
+15:45:21 <phantomcircuit> the main problem you'll have from that kind of temp isn't the temp itself but the damage from thermo-cycling a lot
+15:45:44 <sipa> yup
+15:45:55 <phantomcircuit> i have a T61 which is all screwed up because the heat from the gpu caused parts of the mobo to disconnect
+15:45:55 <sipa> it smells slightly burnt-pasticy
+15:45:57 <phantomcircuit> i uh
+15:46:00 <phantomcircuit> "repaired" it
+15:46:04 <phantomcircuit> but it's not reliable
+15:46:07 <sipa> *plasticy
+15:46:15 <phantomcircuit> yeah that smell is bad news
+15:46:15 <phantomcircuit> heh
+15:46:20 <_dr> where is the crit 103 value from?
+15:46:23 <_dr> that doesn't sound right :)
+15:49:11 <phantomcircuit> _dr, for a laptop it's right
+15:51:15 <_dr> running a laptop permanently (>5m) sounds right to you?
+15:51:25 <_dr> *at 100C
+15:52:07 <_dr> maybe i'm just pampered by my macbooks, they hardly get any warmer than 30C on the outside
+15:54:02 <phantomcircuit> _dr, 103C is the critical point for the sensor in the cpu
+15:54:13 <phantomcircuit> the case isn't going to get anywhere near that hot
+15:54:19 <sipa> i don't care about outside temperature (as long as touching the keyboard doesn't burn my fingers)
+15:54:40 <phantomcircuit> that's the point at which your cpu will start to turn off cores and/or lower the clock
+15:54:54 <abrkn> i heard that the new macbooks cant play back a dvd without getting so hot between GH keys that it's unusable =)
+15:55:28 <_dr> phantomcircuit: they can actually take much more than that
+15:55:29 <phantomcircuit> sigh
+15:55:39 <phantomcircuit> stable version of libvirt doesn't support VIR_STORAGE_VOL_RESIZE_SHRINK
+15:55:42 <phantomcircuit> oh well
+15:55:57 <_dr> intel says they can take up to 125C, but i wouldn't want it ever to actually get that hot :)
+15:56:57 <_dr> maybe it's just a psychological barrier, 100C just sounds really hot
+15:57:59 <sipa> 94C... what happened?
+16:00:01 <phantomcircuit> sipa, you probably broke 103.0 which triggered clock to scale back
+16:01:54 <sipa> gmaxwell, jgarzik: with 4 threads + Hal's optimization: 1h1m to fully verify 210k blocks
+16:02:14 <sipa> 66C !
+16:04:43 * D34TH doesn't know what that means, but it seems fast
+16:05:39 <phantomcircuit> ludicrous speed
+16:06:17 <sipa> D34TH: right now, the code only verifies scripts after block 193k
+16:06:39 <sipa> D34TH: i just did a benchmark that has it enabled everywhere, importing 210k blocks in 1h1m
+16:07:08 <D34TH> sipa, phantomcircuit: does it go plaid
+16:07:33 <sipa> before parallel verification and Hal's optimized secp256k1 verifier, that took 3h22m
+16:07:42 <sipa> plaid?
+16:07:50 <phantomcircuit> sipa, spaceballs
+16:07:54 <D34TH> sipa: spaceballs
+16:07:58 <phantomcircuit> oh god my brain is full of useless shit
+16:08:14 <sipa> i have no clue what you're talking about
+16:08:15 <D34TH> phantomcircuit, i came to that realization 6 years ago
+16:08:18 <phantomcircuit> D34TH, i was going to make that joke but i could remember how to spell plaid
+16:08:23 <D34TH> sipa: funny movie
+16:08:35 <D34TH> phantomcircuit, i had to ask someone D:
+16:08:41 <sipa> ok, small explanation of the context?
+16:08:52 <D34TH> ill get you a youtube link
+16:08:58 <phantomcircuit> sipa, millennium falcon at lightspeed
+16:09:03 <phantomcircuit> instead of the star pattern
+16:09:05 <phantomcircuit> it's plaid
+16:09:13 <sipa> eh ok
+16:09:21 <phantomcircuit> it's funnier in the movie
+16:09:29 <phantomcircuit> also it's funnier when you're 16
+16:10:27 <D34TH> sipa: https://www.youtube.com/watch?feature=player_detailpage&v=ygE01sOhzz0#t=80s
+16:13:28 <sipa> eh ok
+16:19:57 <_dr> that speedup doesn't seem too high
+16:20:06 <_dr> or does your machine only have two physical cores?
+16:20:18 <_dr> in which case it's a very nice speedup :)
+16:20:39 <D34TH> _dr isnt that like 300%?
+16:20:59 <sipa> _dr: no, but when running single-threaded, it runs at 3.1GHz, and when stressing all cores, it switches to 2.2GHz
+16:21:25 <_dr> D34TH: yeah, using 4x the hardware and some software optimization
+16:21:56 <_dr> sipa: you could try with 8 threads, crypto-foo tends to have lots of dependencies during calculations
+16:22:21 <sipa> _dr: already tried that using more than 4 doesn't seem to give any benefit
+16:22:22 <_dr> so SMT could avoid some empty blobs in the pipeline
+16:22:27 <_dr> oh, okay
+16:22:54 <_dr> did you pin the threads?
+16:23:03 <sipa> no
+16:23:55 <_dr> if only i had more time :)
+16:24:24 <_dr> i'm pretty sure you could even use simd, with avx and 32bit integers that should give another speedup of 8x
+16:24:47 <sipa> i have no idea what openssl is already using underneath, but i have no doubt further optimization is possible
+16:26:19 <phantomcircuit> sipa, you're pipelining the entire transaction verification or only the script verification?
+16:27:06 <sipa> just script verification
+16:27:40 <sipa> so there's one thread that verifies blocks, and it pushes script-verification actions to a queue, and then waits for that queue to go empty
+16:28:40 <sipa> so far from the most efficient implementation (where block verification doesn't wait for scripts to be finished processing), but certainly a less drastic change for now
+16:32:01 <_dr> ah i see, the block thread not helping with the script-queue explains the 3x speedup
+16:32:31 <sipa> yeah, i could improve things a bit by instead of waiting, also working on the queue
+16:32:39 <sipa> and only have 3 extra threads instead of 4
+16:33:05 <sipa> so there's a bit less switching overhead
+16:48:25 <_dr> mh, using additional threads for the queue means you should get a speedup of 4x nevertheless
+16:49:07 <_dr> maybe it's queue contention overhead, since the actual work is pretty small
+16:50:05 <sipa> there's certainly some queue contention, but the time for a single entry in the queue is around 0.6ms, which should be enough
+16:50:27 <_dr> i'd ditch the queue and use some sort of static scheduling. that way you don't need synchronization
+16:50:50 <sipa> the problem is that you have to wait for all threads to finish every time, so they can't remain 100% busy all the time
+16:51:15 <sipa> also, cpu speed going from 3.1GHz to 2.2GHz limits potential speedup
+16:51:44 <sipa> i think maybe 10% can be gained still
+16:52:22 <_dr> the 0.6ms is for the script verification? i'm not entirely familiar with ecdsa and how openssl handles that stuff
+16:52:38 <sipa> one script verification averages around 0.6ms here, yes
+16:52:57 <sipa> with hal's code it's around 0.45ms
+16:53:20 <_dr> does that code use openssl as well?
+16:53:25 <sipa> yes
+16:53:51 <sipa> it just precalculates some things, and preprocesses it so the actual numbers to work with are much smaller
+16:53:56 <_dr> where can i find it? maybe there's a way to ditch openssl entirely. i bet the implementation isn't that fast
+16:54:26 <sipa> i haven't seen any code anywhere faster than openssl's for secp256k1
+16:54:43 <riush> strange.. trying to sync a fresh node from a local leveldb bitcoind and it seems the database is corrupted.. but the scary thing is, it's sending me the broken stuff!
+16:54:44 <sipa> but a very specialized implementation will certainly be faster
+16:54:46 <riush> http://paste.mhanne.net/p/a217ab2bafb0a2ea4df5f94bea4b6a2512bc25bd
+16:54:57 <_dr> sipa: sure, but i bet it doesn't do simd
+16:55:53 <sipa> riush: eww :S
+16:56:12 <riush> (the corruption might likely be caused by me, but it shouldn't be sending it i guess)
+16:57:00 <sipa> riush: not sure it is sending bad data
+16:57:15 <sipa> riush: the first error is GetHash() doesn't match index... which is about data on disk
+17:03:54 <riush> sipa: but my node is receiving broken data.. the invs are ok but the blocks are somehow messed up
+17:03:57 <riush> http://paste.mhanne.net/p/238b24af637cd957e661416639ef1c724a6dd25a
+17:05:28 <sipa> i see no evidence the received data is bad/
+17:06:49 <riush> at the bottom, the ">> block" lines..
+17:07:18 <sipa> yes?
+17:07:24 <sipa> what do those mean?
+17:07:40 <sipa> it's receiving the same block over and over again?
+17:07:41 <riush> that should be the block hashes
+17:08:17 <sipa> are you sure your algorithm for calculating block hashes is right?
+17:08:21 <riush> yes, at first it seems to be random garbage (not starting with 0's) and then it's always the same
+17:08:59 <riush> well it *could* be a bug there of course, but since that always worked, and bitcoind is logging freaky stuff, i don't think that's it
+17:09:26 <riush> i can sync fine from random network nodes
+17:09:30 <sipa> oh, ok
+17:09:32 <sipa> now i get it
+17:10:03 <sipa> so in case of a corrupted index, bitcoind may be sending invalid block data (even when it's aware it couldn't read the data)
+17:10:15 <riush> yes, that's what i mean :)
+17:12:01 <BitDev> hi all, in bitcoin - how to generate my own address?
+17:12:29 <abracadabra> use bitcoin client
+17:12:35 <abracadabra> click "generate new address"
+17:12:47 <BitDev> now, i mean by my software )
+17:12:51 <sipa> BitDev: i don't mind answering questions, but if you need to ask about such basic things, perhaps you should try to do some research before trying to implement your own client
+17:13:21 <abracadabra> heh
+17:13:23 <BitDev> i was reading about it
+17:13:25 * abracadabra crawls back under rock
+17:13:35 <BitDev> i need private and public keys
+17:13:58 <BitDev> and two keys is needed for each address?
+17:14:42 <sipa> so sorry, i'll stop answering questions until you at least have looked at existing implementations and read about the technologies used (EC crypto in this case); if you don't understand something at that point, please ask
+17:14:50 * abracadabra 's irc troll spidy sense is tingling
+17:15:16 <BitDev> ok thnx
+17:16:10 * abracadabra makes note not to install any software from bitdev
+17:22:47 <sipa> _dr: seems I was wrong; the 3h22m figure is also when running at 2.2GHz
+17:37:31 <gmaxwell> sipa: I wonder how much speed you're losing to queue management? perhaps each thread thould pull out total/(par*2) items at once or something?
+17:50:23 <sipa> gmaxwell: well i prefer not to use my laptop as benchmark system anymore, now that i've seen the temperatures it reaches (and dmesg contains reports of overheating and lowering clocks, so it's probably not reliable either)
+17:51:02 <sipa> but indeed, processing multiple elements at once can certainly help
+17:53:19 <gmaxwell> sipa: how are you benchmarking? reindex with checkpoints disabled?
+17:53:54 <denisx> sipa: what model is your laptop?
+17:58:08 <_dr> i'd ditch the queue entirely and use a static scheduling
+17:58:41 <_dr> since each kind of script has a deterministic runtime it should be possible
+17:59:11 <_dr> queue management and thread synchronization using gcc is evilish slow
+17:59:49 <_dr> because GCC uses libpthread for that stuff, i.e. kernel stuff to synchronize, that's in the order of 30.000-100.000 cycles per simple synchrnization
+18:00:17 <gmaxwell> GCC???!
+18:00:31 <_dr> -openmp
+18:00:38 <gmaxwell> We're not using openmp.
+18:00:40 <_dr> or where are you getting your parallelism from?
+18:01:42 <gmaxwell> But you're probably right there... just run PAR queues and have the input side fill all of them, then have the readers run to completion.
+18:01:48 <_dr> well, the same argument hold if you're using pthreads directly, of course. synchronization is slow, thus i'd avoid a queue where possible
+18:02:01 <gmaxwell> Thats even better than my suggestion to read bigger blocks out.
+18:05:33 <_dr> could you point me to the routine that does the block chain verification? i'd like to have a look at the openssl functions involved for ecdsa
+18:05:48 <_dr> you can switch it for intel's ipp to get an idea how fast it can go with optimization
+18:06:11 <_dr> i just found out they have that particular curve in the crypto ipp
+18:11:23 <sipa> synchronization is very fast if the lock is uncontended
+18:13:40 <sipa> having a queue per worker indeed reduces contention, but does mean that when many elements need to be pushed, you need locks on more queues
+18:18:11 <sipa> _dr: also, scripts don't have deterministic runtime (most are between 500 and 700 microseconds, but some can be a lot more)
+18:20:17 <_dr> okay, that's a problem
+18:20:51 <_dr> i assume that has to do with multiplications in EC? they're somehow translated into $lower_factor additions or something iirc
+18:22:08 <sipa> yes, that, but also simply the fact that there are several types of scripts
+18:22:39 <gmaxwell> _dr: e.g. we can have a single script that does many EC signature checks.
+18:22:43 <sipa> a pubkey script is slightly easier than a pubkeyhash script (an additional sha256 + ripemd16), but that is negligable compared to EC verification
+18:23:05 <sipa> but indeed, multisig scripts can do up to 20 EC verifications
+18:24:22 <gmaxwell> This still wouldn't prevent you from doing input side roundrobbin over all the writable queues (without spinning if it's not available). A bit of imbalanace is almost certantly better than more time spent handling the locks in the readers.
+18:25:04 <gmaxwell> (doesn't boost have lock free queues available?)
+18:25:59 <sipa> right, but now the writer needs 1 lock to push many elements, and the readers need to lock once for every N/k elements (contending with eachother)
+18:26:25 <sipa> using a per-worker queue means readers only contend with the writer, but the writer needs more locks
+18:26:42 <gmaxwell> oh they're already pulling multiple elements? K.
+18:26:52 <_dr> why push many elements? you could just push a struct containing a pointer to the first script and the workers will process 100 scripts form that pointer
+18:28:04 <sipa> gmaxwell: no, they're not; i'm just comparing the two proposed changes
+18:28:30 <_dr> and implement the 'queue' as a blocking ringbuffer. since the workers will take much longer to process 100 elements than the master to push such a struct onto the other end there'll be no contention if the buffer is large enough
+18:28:58 <_dr> and if it takes one worker twice the time to process 100 scripts than another it won't matter in the long run
+18:29:29 <gmaxwell> 12/02/12 17:49:53 -> 12/02/12 18:14:05  from 0->210000 with checkpoints on, par=4, and hal on E31230.
+18:29:47 <sipa> 25 minutes? :o
+18:29:55 <gmaxwell> _checkpoints on_
+18:29:59 <sipa> oh
+18:30:43 <gmaxwell> tested that first because thats what people are actually going to see (unless we turn off the 'optimization' wrt checkpoints)
+18:31:01 <gmaxwell> thats a big improvement in any case!
+18:31:16 <gmaxwell> It was over an hour, to a lower height, a few weeks ago.
+18:31:53 <gmaxwell> ;;bc,blocks
+18:31:53 <gribble> 210625
+18:33:07 <gmaxwell> par probably needs to get hooked up to cpu count detection, and a gui option to adjust the number of CPUs that bitcoin uses for verification (for desktop users irritated that bitcoin is using all their cores)
+18:33:31 <gmaxwell> the former should be another commit, though the current code isn't really setup for runtime par changes.
+18:33:50 <sipa> shouldn't be too hard to do
+18:34:18 <sipa> keep a counter of actually active workers inside the queue object, and have some function to stop/start threads as necessary
+18:41:58 <sipa> gmaxwell: trying to the pick-several-objects strategy
+18:42:19 <sipa> small optimization: keep a counter of idle threads, and pick up to N/(idle+1)/2
+18:43:43 <gmaxwell> or N/(M+idle)  (all idle it picks N/M/2 ?
+18:44:19 <sipa> with M=?
+18:44:26 <sipa> seems better indeed
+18:44:31 <gmaxwell> executors.
+18:45:40 <gmaxwell> I'd guess that most of the benefit happens in the quantum=2-16 range or so. Above that the improvements are small and it's mostly about not making the imbalance too bad.
+18:46:43 <sipa> 16 already means 10ms
+18:55:34 <_dr> you can't work on more than one block in parallel?
+18:56:54 <sipa> i could, but that's trickier
+18:57:39 <gmaxwell> _dr: ultimately we will, but sipa's prior attempt at that had some issues and since this is now on the performance critical path having something sooner is better.
+18:58:01 <_dr> gmaxwell: i understand
+18:58:42 <gmaxwell> (making it work on multiple blocks means that you need to accept a block that you haven't checked yet... then if it fails you blacklist it and trigger a reorg off of it)
+19:03:46 <_dr> is there a function like VerifyChain(starting_from)? i'm starting to feel stupid about asking this stuff when it's all there in the code
+19:04:08 <sipa> ehh, it not as easy as that
+19:04:47 <sipa> because to verify a piece of chain, you need to have thr UTXO set corresponding to its predecessor block
+19:05:28 <sipa> SetBestChain moves the "correctly active chain tip" to a given block (wherever it was)
+19:06:44 <_dr> then i'll try to start there, thanks :)
+19:21:16 <gmaxwell> 12/02/12 18:23:46 -> 12/02/12 19:07:45 without checkpoints
+19:21:47 <gmaxwell> 44 minutes.
+19:23:32 <sipa> Nice.
+19:24:13 <gmaxwell> I'll see what it is when you post a batching patch.
+19:26:40 <sipa> pushed
+19:27:25 <sipa> changes: have a CScriptCheck::swap, so the vector in it doesn't need to be copied all the time when passing from one queue to another
+19:27:48 <sipa> use a std::vector as a stack instead of a std::deque for the actual queue
+19:27:54 <sipa> and batching up to 16 elements
+19:28:29 <sipa> ... but i have no idea whether it's actually faster
+19:33:51 <sipa> maybe it isn't actually faster, but has lower CPU usage
+19:34:05 <sipa> that would also be nice (though being faster at the same CPU usage is better)
+19:38:54 <sipa> gmaxwell: can you retry?
+19:40:09 <gmaxwell> started it seconds after you said 'pushed'
+19:40:13 <sipa> haha :D
+19:46:42 <sipa> gmaxwell: that 44 minutes... with or without Halcode?
+19:46:56 <gmaxwell> thats w/ halcode.
+19:47:15 <gmaxwell> oh crud. forgot to reapply that patch.
+19:47:47 <gmaxwell> hm its a height=178654 ... apply hal and restart or just let it finish?
+19:48:12 <gmaxwell> I guess I'll let it finish so that it doesn't do anything weird with the aborted reindex.
+19:48:31 <sipa> oh you can aboirt a reindex just fine
+19:49:18 <sipa> -reindex on commandline just means "wipe databases at startup", so it's not like any corruption from aborting could have any influence
+19:51:21 <gmaxwell> okay, restarted with halcode. (my prior 44 number was halcode too, I'd just pulled off those commits when I switched your parallel patches)
+19:51:54 <gmaxwell> I will eventually do a w/ and w/o hal number— though we know its worthwhile already, just so we have some figures to tell hal.
+19:53:05 <sipa> my test commandline is getting long though... ./bitcoind -connect=vps.sipa.be -dns -dbcache=900 -reindex -debug -logtimestamps -nodaemon -par=4 -benchmark
+19:57:41 <gmaxwell> I'm not botherhering with dbcache, though my node is in tmpfs.
+19:58:43 <gmaxwell> sipa: I wonder if disabling the sig cache when 'its unlikely to be helpful' (I'd say IBD but I'm kinda tired of making things conditional on that!) would produce a measurable improvement.
+19:59:49 <sipa> iirc i tested that once, and it didn't help (which would mean that the overhead of storing/querying is very low (expected), and the lock on the sigcache is uncontended (maybe not so expected))
+20:00:06 <gmaxwell> Yea, I don't expect it to be uncontended.
+20:00:37 <gmaxwell> (one way to do that, perhaps, would be to make it so that blocks don't add to it, and so it doesn't get tested during block validation when there is <x items it)
+20:00:47 <gmaxwell> I can try doing a run with if off entirely later.
+20:01:18 <sipa> i suppose numbers with all 8 combinations would be nice: parallelism on/off, halcode on/off, sigcache on/off
+20:01:43 <sipa> thought without parallellism, sigcache on/off won't make much difference
+20:01:59 <gmaxwell> Right.
+20:02:59 <sipa> kind of a pity that reindex now works in parallel with a running node, makes the numbers somewhat less reliable as cs_main also gets used for incoming transactions e.g.
+20:03:07 <gmaxwell> Blocks not adding to it might have a general improvement, as they add enteries which are very likely to never be checked again. So elimiating them would lower overhead (unimportant) and increase hitrate (probably more important).
+20:03:31 <gmaxwell> well I can do numbers on an isolated node too, though I'm not now.
+20:03:32 <sipa> good point
+20:04:24 <sipa> actually... there is an even better benchmarking scenario clear coins/ at startup - it will reconnect the best block in the blkindex
+20:04:39 <sipa> which also means no overhead from writing undo data or blktree data
+20:05:11 <sipa> ... except 1) it corresponds even less to a realistic situation  2) it's broken
+20:06:31 <gmaxwell> I need to head out for a bit, so I'll be a little late getting you the performance numbers on this run. (probably be gone for an hour)
+20:09:43 <sipa> no problem
+20:35:05 <korozion> I've made 8 GPUs work, but they seem to be only loading at 60%.  When I was working with 6 GPUs, they were loading around 90%.  Any ideas?
+20:39:22 <xIsalty> load balancing
+20:51:18 <korozion> how can I make them all work harder?
+21:15:24 <_dr> korozion: what are they working on? mining? how do you determine the load?
+21:16:21 <gmaxwell> 19:38:06 -> 20:22:15
+21:16:42 <_dr> korozion: usually there's an intensity parameter, try increasing it
+21:17:50 <korozion> _dr: was using GPU caps to determine the load
+21:17:59 <korozion> it also matches up with the hash/s value
+21:18:11 <korozion> I'll try intensity
+21:18:19 <sipa> gmaxwell: 44 minutes...
+21:18:59 <gmaxwell> I had the impression that the htop numbers looked more consistent, but I wouldn't really bet on that for anything.
+21:24:41 <korozion> man it's hard to make 8 GPUs stable
+21:24:45 <korozion> hrm
+21:24:58 <korozion> I wonder if it has _anything_ to do with the fact that cgminer for windows is 32bit
+21:25:14 <korozion> I know the OS has to be 64 bit for 8 GPUs, but I wonder about the problem
+21:25:19 <korozion> need to flip back to Linux and test ...
+21:25:41 <korozion> *program
+21:59:46 <gmaxwell> sipa: would probably be good if a corrupted coins had a fighting chance of triggering that.
+22:00:27 <sipa> triggering what?
+22:00:48 <sipa> rebuild the coin db?
+22:01:25 <gmaxwell> yes, sorry. .. what? you can't see my screen right now? :P
+22:01:41 <sipa> sure i can; i just pretend i don't
+22:01:58 <gmaxwell> hah
+22:08:10 <sipa> gmaxwell: that's certainly an option... there is some work left on the automatic error detection/correction front
+22:08:53 <gmaxwell> alternatively in that case perhaps it should just yell at you to run reindex and shut down... so that people actually report the problems.
+22:09:24 <sipa> something that was always missing from the old -checkblocks code was distinguishing between errors in the block tree (which basically means the blocks aren't what you hope they are, and you should just drop them from the index) and errors in the transaction state (coin state now), where you want reorganize to have a chance for recovery
+22:10:34 <sipa> i suppose in the reorganize case, if the code detects it needs to reorganize too far back, it probably is indeed better to start over
+22:10:40 <sipa> assuming all blocks are still present
+22:15:03 <gmaxwell> sipa: running with par=8 21:11:45 -> 21:52:25  (machine has SMT, so a cpu detection would likely come up with 8)
+22:15:29 <gmaxwell> interesting that it was faster.
+22:18:10 <sipa> not sure if 3 minutes is really significant
+22:18:20 <sipa> though i'd rather expect it to slow down
+22:23:01 <gmaxwell> well, 3/44 is like 6% should probably do a run with 4 again but isolated and just a coins rebuild ... may be that it was faster with the changes but noise masked it.
+22:24:22 <sipa> gmaxwell: you can try #2062 to benchmark more precisely
+22:24:51 <sipa> start with an indexed chain up to or above 210000, shut down, delete coins/ entirely, start up with whathever you want to trst
+22:24:55 <gmaxwell> yes, already doing.
+22:25:08 <sipa> LD
+22:25:09 <sipa> :D
+23:09:00 <gmaxwell> 12/02/12 22:13:56 SetBestChain: new best=00000000839a8e6886ab5951d76f411475428afc90947ee320161bbf18eb6048  height=1  work=8590065666  tx=2  date=01/09/09 02:54:25
+23:09:03 <gmaxwell> 12/02/12 22:54:27 SetBestChain: new best=000000000000048b95347e83192f69cf0366076336c639f9b7228e9ba171342e  height=210000  work=628963747775700992096  tx=9344662  date=11/28/12 15:24:38
+23:09:07 <gmaxwell> thats with par=4
+23:10:00 <gmaxwell> running again in the same config with par=8 then will run with the older version of the parallel check patch.
+23:10:39 <gmaxwell> or maybe before doing that I'll first try with the sigcache disabled.
+23:11:44 <sipa> gmaxwell: maybe it even makes sense to _remove_ entries from the sigcache when they were used in a block
+23:16:33 <etotheipi_> are the Bitcoin Foundation forums being used?  is it a good, lower-noise environment than the bitcointalk forums?
+23:17:01 <gmaxwell> sipa: ah! point, if we've already taken a lock to do the lookup and found the entry... why not remove it while we're there?
+23:17:03 <sipa> it's certainly a lot lower noise, but there's also less signal :)
+23:17:15 <sipa> gmaxwell: exactly
+23:17:20 <etotheipi_> is that perhaps a better place to start important conversations?
+23:17:31 <sipa> maybe we should try that, yes
+23:18:20 <gmaxwell> etotheipi_: I'd like it if more of the serious conversations moved there for sure. The forums feel a bit unsalvagable at times. Esp outside of the tech subforum.
+23:18:22 <sipa> but i'm worried about not reaching people... now it seems that the dev mailing lists have some number of people who have interest in contributing to discussions, but some are only on bitcointalk
+23:18:46 <gmaxwell> The dev mailing lists aren't working well. I mean— we've got client authors who aren't on them.
+23:18:55 <sipa> yes :(
+23:19:11 <gmaxwell> (and they're authors of software people use)
+23:20:11 <gmaxwell> sipa: it'll be fun to benchmark this on one of the 32-way machines here.
+23:20:20 <sipa> ha
+23:20:26 <sipa> please try :)
+23:20:43 <sipa> though i don't think the parallellism scales particularly well in this implementation
+23:20:49 <gmaxwell> I will, right now I have another job running but when it finishes (probably tomorrow) I'll run it.
+23:21:26 <sipa> "not particularly well" might mean "no use for more than 6 thread" or "no use for more than 200 threads", though
+23:21:55 <anzy_> hi ... Anyone knows how I can delete all the files that Bitchain-qt puts on a Mac? ... It's taking way too much space (Google says ~/Library/Application Support/Bitcoin/ , but the folder is not there and my diskspace is still gone)
+23:23:51 <sipa> gmaxwell: it may make sense to change the minimum number of elements taken from the queue to something higher than 1, if switching overhead is significant enough
+23:24:25 <sipa> anzy_: hmm, afaik that is where it should store them
+23:24:32 <sipa> anzy_: but i don't have mac experience
+23:26:44 <anzy_> ok, anyone else has any idea? =(
+23:27:08 <sipa> isn't there some nifty search file function in OSX?
+23:27:12 <sipa> look for a file called wallet.dar
+23:27:17 <sipa> wallet.dat
+23:28:25 <anzy_> oh geez found it ... It's really stupidly hidden in the new OS, not even searc finds it
+23:28:31 <anzy_> 5.6 GB :o
+23:29:09 <sipa> anzy_: if you find that excessive, you're problably better off running a light client
+23:30:23 <anzy_> yeah, I'll look into it ... I just have some big programs installed that I really need, so I only have like 6 gigs (including Bitcoin data)
+23:31:49 <anzy_> but thanks for the will to help ;)
+23:34:08 <anzy_> but yeah it'bb
+23:49:59 <gmaxwell> 12/02/12 22:56:50 SetBestChain: new best=00000000839a8e6886ab5951d76f411475428afc90947ee320161bbf18eb6048  height=1  work=8590065666  tx=2  date=01/09/09 02:54:25
+23:50:02 <gmaxwell> 12/02/12 23:34:10 SetBestChain: new best=000000000000048b95347e83192f69cf0366076336c639f9b7228e9ba171342e  height=210000  work=628963747775700992096  tx=9344662  date=11/28/12 15:24:38
+23:50:21 <sipa> settings?
+23:50:47 <gmaxwell> Seems that it really is faster with par=8 on this system. This isn't _that_ much of a shock, the newer ht stuff actually works, and more threads may just make the scheduler happier
+23:51:05 <gmaxwell> This is hal+new-parallel+par-8+coins rebuild.
+23:51:35 <sipa> may also be the case that now smaller chunks are used (because of a larger divider), and the switching overhead is actually really low
+23:51:49 <sipa> so the variance caused by threads not finishing at the same moment is lower
+23:52:04 <gmaxwell> (checkpoints=0)
+23:52:19 <gmaxwell> that may be the case, esp with there being lots of unfilled blocks in this test.
+23:52:31 <gmaxwell> well lemme try the old parallel code.
+23:52:38 <gmaxwell> hm wait, that changes more stuff.
+23:52:47 <gmaxwell> let me try just having it always pull 1.
+23:53:17 <sipa> i think all other changes (apart from the batch processing) are pretty much certain not to harm performance

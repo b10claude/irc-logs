@@ -1,0 +1,115 @@
+01:03:23 <rusty> bitconner: ping?
+01:39:48 <bitconner> rusty: pong!
+01:40:48 <rusty> bitconner: hey!  Sorry for flaking yesterday, was busy IRL until it was waaay too late in your TZ.
+01:41:03 <rusty> bitconner: let me review the notes and see what we still needed to coinflip on?
+01:44:11 <rusty> bitconner: I think remaining issues were: 1. type 1 byte or varint. 2. what species of varint to use. 3. exact requirements of canonicalization to use.  I *think* we had agreement to leave odd/even rule, or revisit that too?
+01:44:40 <bitconner> rusty: no worries! had plenty of other things to work on, today is better for me anyway
+01:44:58 <bitconner> yes that sounds right, tho i think even/odd still had some discussion imo
+01:45:29 <bitconner> i think we more or less agreed on using a varint (1), because nesting sounds awful
+01:46:04 <rusty> bitconner: OK.
+01:46:48 <rusty> So, #2. varint Bitcoin style avoid reinventing the wheel, but it's overkill for every imaginable scenario.
+01:47:15 <rusty> Even if we were to assign types > 64k for experimentation, it's still overkill.
+01:47:33 <bitconner> one concern was that we lose allocating everything above 64k for other purprose, couldn't we just say all types greater than 0x8000 are for that purpose?
+01:48:09 <rusty> bitconner: yeah, I think people can self-assign in a 15 bit space with in practice as few collisions as in a 64-bit space.
+01:48:56 <rusty> I think of unofficial port numbers as my metric here.
+01:49:11 <bitconner> haha ill by that :)
+01:49:12 <rusty> (TCP/UDP ports).  In practice, self-assigning works.
+01:49:13 <bitconner> buy
+01:49:44 <rusty> So, definitely overkill, so we just have the are-we-reinventing-wheel q.  Which is harder, TBH.
+01:49:46 <bitconner> cool, so now applications can listen on onion "ports"
+01:49:54 <bitconner> tor v4 coming soon lol
+01:50:19 <bitconner> it's like putting a wheel designed for a tank on a bicycle imo
+01:50:38 <bitconner> just delete some spokes, same thing more efficient for the use case
+01:51:03 <rusty> Well, it's like putting a wheel 1% off the correct size (we lose 253 and 254 as usable values).
+01:51:29 <bitconner> if we're already doing that, why not just only reserve 0xff
+01:51:52 <rusty> I worry that we'll eventually increase inter-peer message size above 64k, so I wonder if TLV length > 64k becomes a thing at that point.
+01:52:05 <rusty> bitconner: because existing code wins?
+01:52:25 <bitconner> we probably shouldn't have started building the lightning network then :)
+01:52:34 <bitconner> it's like 10 lines
+01:52:55 <bitconner> increasing message size in the future, yes i'm sympathetic to that argument
+01:53:24 <bitconner> though bolt01 will have to be rewritten entirely
+01:53:40 <bitconner> since the header only supports 65kb
+01:53:46 <rusty> bitconner: unless we come up with some fragmentation hack, yeah.
+01:54:38 <rusty> I certainly wouldn't invent bitcoin varints for this, but I'm synpathetic since it exists.  If there's even a chance we'll want it, I think that sways me?
+01:54:44 <rusty> brb
+01:57:56 <bitconner> agree that using compact size for lengths makes more sense than it does for types
+01:59:17 <rusty> yeah, and the uniformity arg carries type along too.
+01:59:28 <rusty> OK, let's discuss canonicalization: how much do we want?
+01:59:28 <bitconner> arg?
+01:59:35 <rusty> argument, sorry.
+01:59:47 <bitconner> ah, gotcha
+02:00:02 <rusty> I think the reader should insist on minimal compactint on receipt.  I'm not sure they should check ordering of TLV?
+02:00:28 <bitconner> agree on minimal encoding of varint
+02:00:43 <bitconner> i think the two sortings currently are (type) or (type, length, value)
+02:01:40 <rusty> But if they do, we need to decide up-front on whether duplicate-typed entries are allowed (and what lexical order means).  If they don't, we can punt that decision and simply say "writers MUST NOT" until/if we find a case where we want duplicate typed entries in a TLV.
+02:02:46 <bitconner> needing to inspect the encoded types to sort or validate is a big pain point imo
+02:03:23 <bitconner> i think in most cases, it should be clear when something is a vector or not?
+02:03:43 <bitconner> e.g. the arrays returned in extended_gossip_queeries
+02:04:02 <bitconner> are you imagining that would be encoded in one record or N?
+02:04:18 <rusty> bitconner: well, if it's clearly a vector we can't use duplicate TLVs, since order would not be maintained (assuming we want to insist on a canonical ordering, which I think we do).
+02:05:17 <bitconner> how would duplicate records be interpretted if not a vector?
+02:05:19 <rusty> bitconner: I can't think of any TLVs today where we want duplicates.  But I look at bolt11 where duplicates for some fields made perfect sense.  On the Other Other hand(?) they only make sense when writer can control ordering, so....
+02:05:36 <rusty> bitconner: OK, consider if bolt11 were TLV?
+02:05:55 <rusty> (as a design thought experiment, not a proposal!)
+02:06:01 <bitconner> sure
+02:06:36 <rusty> We hve the 'f' field for fallback addresses, which logically there can be more than one.  Creating some internal vector representation is harder than just allowing multiple 'f' types in the TLV.
+02:07:10 <rusty> BUT they're ordered (you're supposed to use the first one you understand), so actually the multiple f fields WOULD NOT WORK.
+02:07:33 <rusty> (sicne order would be actually dictated by our general canonicalization rules).
+02:08:16 <rusty> OTOH, route hints ('r') are unordered, and they're also variable length, so duplicate TLVs for them maps really fine.
+02:08:57 <bitconner> i'm not clear on why it's more difficult to create an internval vector representation, we already do this when writing varbytes?
+02:09:37 <bitconner> i see what you mean on how the ordering would affect things like preference, though you could skirt that by appending an integer preference at the beginning maybe?
+02:09:45 <bitconner> prepending*
+02:10:15 <rusty> Oh, we can, sure.  But obv if we didn't need to it'd win.  This thought experiment has shown me we'd want to do this anyway, so I think you're right: use internal vector representation, ban duplicate types, simplify ordering definition to type-only.
+02:11:16 <bitconner> there's also a bandwidth advantage to encoding everything in one tlv, since we only need 1 T+L instead of N (which adds up quickly for numbers greater than 253)
+02:11:42 <bitconner> awesome, yeah i found enforcing canonical ordering to be quite simple when only concerning types :)
+02:11:56 <rusty> So, should we insist that reader check canonicalization?  Advantages: writers will get this correct or GTFO.  Disadvantages: a little more code.
+02:12:37 <bitconner> when only comparing types, all that's needed is a single if statement to check that the new type is higher than the last
+02:12:53 <rusty> Old-school networking thinking was "be strict in what you send, liberal in what you accept".  But that turned out to make upgrades harder since people hack on crap until it "works", so strict readers help the ecosystem.
+02:13:02 <bitconner> if it's not done during decoding, when should it be checked?
+02:13:25 <rusty> bitconner: you wouldn't check it at all?  You'd just parse whatever.
+02:14:08 <rusty> bitconner: we have asymmetric requirements like this in the spec already in some places, where we insist writers do something, even though readers don't care.  Usually it's because we want to use the thing-it-must-not-do for future upgrades.
+02:14:12 <rusty> eg. zeroing padding.
+02:14:39 <bitconner> so then in the case of gossip messages, if i forward to someone who is enforcing canonical ordering, who's at fault?
+02:14:51 <bitconner> the neighboring peer who didn't verify, or the creater of the messge?
+02:14:54 <rusty> bitconner: good point!
+02:15:07 <bitconner> should i continue to try and validate the signature on a broken message just to figure out who sent it?
+02:15:21 <rusty> OK readers MUST validate ordering; I'm convinced.
+02:15:29 <bitconner> cool :)
+02:16:34 <rusty> bitconner: OK, is there anything else?  I have to get back to being a toxic bitcoiner on Twitter! :)
+02:16:54 <bitconner> lolol
+02:17:03 <bitconner> i think there was some more discussion on even/odd
+02:17:25 <bitconner> are there other cases you imagine where we'd want to partition the gossip network other than for upgrading signatures?
+02:17:52 <bitconner> to me that seems like a once in a blue moon event that could be enforced in a different way
+02:18:45 <bitconner> but it cuts down the number of usable small types, instead of resorting to feature bit negotation
+02:19:19 <bitconner> couldn't that equally be done using schnorr_sigs_required?
+02:22:23 <rusty> Yeah, we'll end up with a new scheme for payment keys vs payment hashes, too, whcih will be a similar network split.
+02:23:29 <rusty> I mean, you'll start by implementing backwards compat, but eventually clients will start assuming it.  Someone starting an ancient client will get " I can't understand TLV field 88!" and be able to google.
+02:24:32 <rusty> Also, funding txs which use taproot will be similar for gossip changes AFAICT.
+02:24:42 <bitconner> in both cases tho, that seems like something that should be done when sending init, rather than happening after receiving some message 10 minutes later
+02:25:29 <bitconner> i request 10k gossip message from you do all the processing and starting writing to the wire only to have the peer realize they don't know what you're talking about
+02:25:34 <rusty> bitconner: sure, but bugs happen.  Obviously, you should *never* receive an unknown even msg today.  But better to abort than continue and go bad.
+02:26:41 <rusty> OTOH some messages really are optional, so you don't want "die if you get anything unexpected!".
+02:27:08 <rusty> Consider some application-level TLV onion thingy.  Is it optional?  Depends on what they're doing, I think.
+02:27:43 <bitconner> i can see the argument applying to onion payloads, since the sender and receiver may not be directly connected
+02:27:56 <bitconner> and thus, don't have the ability to do negotiation up front
+02:29:31 <bitconner> why does the even/odd rule have to be a detail of the low-level parsing requirements?
+02:30:15 <bitconner> to me that seems like a restriction that can be applied after parsing
+03:00:05 <rusty> bitconner: We do odd/even for packet parsing between peers too, where there's similarly a "unknown even should never happen" case.
+03:04:08 <rusty> bitconner: Do you want me to write up, or do you want to?
+03:16:39 <bitconner> rusty: that's fair
+03:17:24 <bitconner> i'm happy to to amend 607 with the results of our discussions today :)
+03:17:25 <rusty> bitconner: OTOH, it's not saved us from any disasters yet.  But it still helps me sleep better at night...
+03:18:34 <rusty> bitconner: cool, thanks!  Always nice to work with you, and I think the result is something we can be pretty happy with.  I'll buy you a beer in Berlin!
+03:21:16 <bitconner> likewise! thank you for the helpful discussion, am glad to be finally wrapping this design phase up and moving on to the more fun 1.1 items :)
+03:22:41 <bitconner> beer sounds great! seems we'll have a lot of those going around with all this spec progress hehe
+03:28:30 <rusty> As always, it's been slower than we'd all like/hope, but we're kind of building an entire new industry here, so maybe it's not surprising.
+03:52:05 <bitconner> indeed, and most of it is upholding the measure-twice-cut-once philosophy, which is what we want long term
+16:09:55 <jb55> might want to add this bolt11 to your test suites: lnbc5u1pww7xm0pp5qng392qe602t0v9suu4qhgzrjrnq5n52at03yu4lvdrycvxxs53qdq8v3jhxccxqyjw5qcqp2rzjqwryaup9lh50kkranzgcdnn2fgvx390wgj5jd07rwr3vxeje0glc7zy37qqqdecqqyqqqqqqqqqqqqqqjqplmzd7ydp258l9dukn98hnjpfcxdptuen6akqqrd3qumthfe480nff3qhhnywyna5hme6wpaxk6pma7g406pzxzmpk4sd349fv9djyqpzaqg3qqqqp it's an example of the bech32 bug that was recently found
+16:10:24 <jb55> since we have lengths it should be caught as an error by parsers, but posting it here just in case
+16:11:47 <jb55> see https://github.com/sipa/bech32/issues/51
+16:12:23 <jb55> still haven't tested all variants of it (such as deletion) on bolt11s, but thought it would be worth looking into
+17:59:37 <hrofu> I thought bech32 allowed for swapping of characters and validity would be false. IIUC this is saying swapping (up to the redundancy value) is fine, but adding or deleting chars isn't?
+18:00:02 <hrofu> isn't this a larger problem for bc1 BTC addys? since bolt11 has specific lengths to bits of it?
+18:00:33 <hrofu> lengths for each part of the invoice - I meant
+18:36:09 <jb55> re: bolt11: yeah but it doesn't hurt to exercise certain code paths to be sure. I think sipa is still looking into bc1 addy issues, but but segwitv0 those are fixed width at least.
+18:36:29 <jb55> s/but but/but with/

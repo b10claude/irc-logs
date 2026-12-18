@@ -1,0 +1,48 @@
+12:53 <glozow> Notes and questions for wednesday's meeting are up: https://bitcoincore.reviews/31363
+12:54 <glozow> If you have some ramping up to do, the notes should help
+13:43 <sipa> glozow: i struggle with some of the questions!
+13:45 <glozow> sipa: oh no!
+13:45 <glozow> the whole vibe was supposed to be accessible
+13:45 <sipa> that's perhaps because i've never used git stash
+13:46 <glozow> Hm I suppose stash might also not be that accurate since you can’t just get it back
+13:47 <glozow> hit reset HEAD~1 maybe?
+13:47 <glozow> git*
+14:01 <glozow> and to be fair, some of the questions there are “i would like to know the answer to this”
+14:02 <sipa> glozow: i messaged you some questions about the questions privately
+14:13 <pyth> glozow: `git stash pop 0` can unstash last stashed changes
+14:14 <glozow> sipa: 👍
+14:14 <glozow> I think just `git stash pop` works
+14:14 <instagibbs> i didnt know it even took a numebred arg
+14:14 <glozow> But is there an equivalent for `AbortStaging`? If you `StartStaging` again do you get some of the `m_removed` stuff back? I didn't really understand that part yet
+14:15 <sipa> glozow: in txgraph, or in an envisioned analogy with git?
+14:16 <glozow> in txgraph
+14:17 <sipa> m_removed is a member of ClusterSet, so if you AbortStaging(), the m_removed variable just disappears
+14:18 <sipa> thr main ClusterSet does not change at all while staging exists (with the exception of calling the Ref destructor, which removes a transaction potentially in both main and staging simultaenously)
+14:18 <glozow> hm ok. There's a part in `AbortStaging` "Mark are removed transactions as Missing (so the stage_level locator for these transactions can be reused if another staging is created)." that I didn't really understand
+14:24 <sipa> so there are 3 states Locators can be in: (P)resent (added/existing om an actual Cluster  at this level), (M)issing: not in any Cluster at this level, but "inherited" from main if staging, (R)emoved explicitly removed in this level (only possible in staging)
+14:26 <sipa> when you only have a main graph, the possibilities are PM (for existing transactions) and MM (for.non-existing transactions)
+14:29 <sipa> when staging exists, PM means exists in main not modified in staging, PR means exists in main and removed in staging, PP means exists in main and replaced in staging, MP means added in staging
+14:33 <glozow> ah that’s super helpful!
+14:36 <sipa> when staging aborts, all PP and PR need to be converted to PM
+14:36 <sipa> and all MP becomes MM
+14:36 <sipa> the PR to PM conversion is what you're asking about
+14:37 <sipa> conversion from PM to PP is what PullIn foes
+14:37 <sipa> *does
+14:37 <glozow> ah so. it goes from PR to PM, and PM is how this transaction should start out if we make a new staging
+14:38 <sipa> right, we keep the 2nd level in locators at M when staging does not exist at all times, so that StartStaging doesn't need to do anything
+14:38 <glozow> that makes sense!
+14:42 <sipa> an alternative would be to just not care about the 2nd level when there is no staging, and set it to PM on startstaging, but that means O(n) work to start staging in n = the size of the mempool
+14:44 <glozow> right, seems better to proactively clean it up when we `AbortStaging`
+14:45 <sipa> question: when can MM exist?
+14:45 <glozow> like washing your dishes right after you eat, instead of leaving them for the next time you have a meal
+14:50 <sipa> the proper analogy would be washing the dishes after you eat before putting them back, or putting them back without washing, so that the next time you want to cook you need to go through _all_ your dishes just to find out which ones might be dirty
+14:51 <glozow> 👍 got it
+14:53 <glozow> Hm, but in `StartStaging`, we `ApplyDependencies` first...
+14:53 <sipa> that accomplishes two things
+14:54 <sipa> (1) it's just efficient to do it only once, as otherwise staging would need to inherit a copy of m_deps_to_add, and the same work may need to be done main and staging
+14:56 <sipa> the other is know conclusively before staging is created whether main is oversized or not, because after the changes in "destroying Ref means removing transaction", we don't modify main's oversizedness while staging exists
+15:02 <sipa> this is probably the part of the logic i struggled most with to make work; the problem is when staging exists, and you destroy a ref... the transaction can't remain in existence because there is no way to refer to it anymore (e.g. GetAncestors cannot return it), which means it may need to be removed from main, while staging already exists
+15:03 <sipa> but what if main was oversized, and had outstanding dependencies to be applied, but this removal from main makes it not-oversized anymore, so GetMainChunKFeerate can be called on it, which may mean merging of clusters in main, all while staging exists
+15:04 <sipa> and then someone makes a change to staging which causes a cluster to be pulled in from main to staging, except that cluster was merged with another one that was already pulled in, no you're in an inconsistent state because part of the cluster is already there and part is not
+15:05 <sipa> so the solution was: if you start staging while main is oversized, main will remain oversized until staging is removed, even if Ref destructions remove the cause of oversizedness from main, so that no cluster merging will ever happen in main while staging exists
+15:06 <sipa> (i would never have considered anything remotely as complicated at this without fuzz test...)

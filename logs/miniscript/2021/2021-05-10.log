@@ -1,0 +1,73 @@
+17:47 <andytoshi> sgeisler: if you're using PSBT you should never be touching the raw tx
+17:47 <andytoshi> what is the problem with the finalization API?
+17:47 <andytoshi> i don't even know how you could use the raw tx, PSBT does not have any ability to store witness data directly in the transaction
+17:48 <sgeisler> The satisfier API works on the raw tx (one input at a time) and can use a PSBT as a satisfier
+17:49 <sgeisler> so at that point the PSBT is not yet finalized and to work on the raw tx I have to copy it out
+17:50 <sgeisler> maybe that's wrong? but idk how else to use the descriptor satisfier API
+17:50 <sgeisler> Andytoshi: After that the question is, is the tx always completely finalized by the satisfy fn?
+17:51 <sgeisler> Or do I sometimes have to put it into the PSBT again and call satisfy (I don't think so, although it doesn't seem to hurt)
+17:51 <sgeisler> *call finalize
+17:52 <sgeisler> so essentially: is https://docs.rs/miniscript/5.1.0/miniscript/descriptor/trait.DescriptorTrait.html#method.satisfy cutting short a PSBT's lifecycle?
+17:53 <andytoshi> yeah we should drop that method
+17:54 <andytoshi> it's just a wrapper around get_satisfaction that does the wrong thing
+17:54 <andytoshi> putting the data into a mutable txin (which again, you should not be able to get from a PSBT0, and won't even exist in PSBT2) rather than into a PSBT
+17:54 <sgeisler> Uh, so instead I should put the output of get_satisfaction into the PSBT inputs?
+17:54 <andytoshi> yeah
+17:54 <andytoshi> sorry, i can see this is a really nonintuitive API
+17:55 <andytoshi> we should maybe just add a `satisfy_psbt` method beside `satisfy`
+17:55 <andytoshi> which puts the data into a (mutable) PSBT and does not take a transaction/txin at all
+17:55 <andytoshi> since it should be able to get that data out of the PSBT
+17:55 <sgeisler> exactly, that's sort of what I'd expect
+17:56 <sgeisler> maybe give the option to optionally limit it to one input
+17:56 <andytoshi> and yeah ... having this `Satisfier` trait which is a like a read-only view into transaction data is weird
+17:57 <andytoshi> i guess the `psbt::finalize` method already does this
+17:58 <sgeisler> I think satisfy_psbt should put the script_sig into the psbt input while finalize takes that and puts it into the raw tx iiuc? or was that extract?
+17:58 <andytoshi> so, "Satisfier" is not a PSBT role
+17:59 <sgeisler> yes
+17:59 <andytoshi> there is a "finalizer" which takes the signatures etc and makes witnesses
+17:59 <andytoshi> and an "extractor" which pulls out a raw tx
+17:59 <sgeisler> oh, so our satisfier takes on the finalizer role
+17:59 <andytoshi> nothing "puts data into the raw tx" except the extractor, which does so by taking everything from the PSBT and returning a non-PSBT
+17:59 <andytoshi> yeah
+17:59 <andytoshi> this is a terminology discrepancy between miniscript and PSBT, which honestly is inexcusable given that PSBT was here first..
+18:00 <sgeisler> Maybe this can be fixed in the next major version?
+18:00 <andytoshi> but "finalize" in PSBT is essentually the same as "satisfy" in miniscript
+18:01 <andytoshi> yeah... i wish sipa were here
+18:01 <sgeisler> there are a few good jokes to be made about the satisfaction API though ;)
+18:01 <andytoshi> but sanketcell what do you think about renaming `satisfy` to `finalize` everywhere throughout the lib?
+18:01 <andytoshi> hehehe
+18:01 <andytoshi> sanket1729^
+18:01 <andytoshi> is sanketcell actually used? funny that sanket is perpetually online from two places
+18:02 <sgeisler> for me both show "away"
+18:04 <andytoshi> ah! that would explain why my autocomplete always goes to the cell one, even though 1729 has most recently spokje
+18:38 <sanket1729> Hey
+18:38 <sanket1729> Sorry, I have been away for a while now. Catching up logs
+18:49 <sanket1729> sgeisler: Descriptor satisfy method and psbt finalize methods are two ways of different different things. One is when you have psbt(thereby a pstbInputSatisfier) and one is when you have a custom satisfier
+18:50 <sanket1729> Why are you using both of them? 
+18:50 <sanket1729> > I'm arguing that after calling satisfy (https://docs.rs/miniscript/5.1.0/miniscript/descri
+18:50 <sanket1729> ptor/trait.DescriptorTrait.html#method.satisfy) on all inputs there is nothing left to do for the finalizer or e
+18:50 <sanket1729> xtractor
+18:51 <sanket1729> This is correct.
+18:52 <sanket1729> But in a psbt workflow. You should deal with raw transactions. Are you looking for finalize method? https://github.com/rust-bitcoin/rust-miniscript/blob/f550b9b87a26710db9228c47e84199611ccc7aa4/src/psbt/finalizer.rs#L245
+18:53 <sgeisler> So, how would that finalize method know how to satisfy inputs without the descriptor?
+18:53 <sanket1729> It infers the descriptors
+18:53 <sanket1729> psbt has enough information in itself so that you can do it
+18:54 <sgeisler> oh, interesting! right, the script_code I guess?
+18:54 <sgeisler> or how it's called in the psbt
+18:55 <sanket1729> The script_pubkey, and witness_script/redeem_script etc are enough
+18:56 <sanket1729> The term script code is used in signing context, in most cases it same of witness_script/redeem_script. But it's not necessary
+18:56 <sgeisler> Thx a lot for clarifying. So as long as I use PSBTs I don't have to worry about the satisfyer API at all
+18:56 <sanket1729> Yes
+18:57 <sgeisler> Just include the necessary info (which I have to do anyway afaik for tx hashing iirc) and the finalizer will figure it out
+18:58 <sanket1729> Right now, it's either finalizes all inputs or none. 
+18:58 <sanket1729> So, the drawback is that if you any non-miniscript finalized inputs. It does not work :( . 
+19:07 <sanket1729> > <andytoshi> it's just a wrapper around get_satisfaction that does the wrong thing?
+19:08 <sanket1729> What is the wrong thing here?
+19:11 <sanket1729> I think we can make psbt.get_descriptor(index) https://github.com/rust-bitcoin/rust-miniscript/blob/f550b9b87a26710db9228c47e84199611ccc7aa4/src/psbt/finalizer.rs#L69 a pub method
+19:11 <sanket1729> Seems useful to have
+19:18 <andytoshi> sanket1729: i think directly modifying a TxIn is a niche thing to do (at best) and we shouldn't have a prominent API for it
+19:19 <andytoshi> at the very least it should be called `finalize` so it's obvious that its functionality overlaps with the PSBT finalizer role
+19:19 <sanket1729> +1 for removing it entirely. 
+19:19 <andytoshi> i think that API was designed to work for the liquid functionaries, which don't use PSBT (everyone has global knowledge of all descriptors so it has limited value)
+19:20 <andytoshi> but it wouldn't hurt the liquid functionaries to just implement that method themselves using get_satisfaction
+19:20 <sanket1729> Agreed

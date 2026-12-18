@@ -1,0 +1,67 @@
+00:11:24 <molz> errentazaria, you can try with lnd.fun
+00:15:44 <roasbeef> cdecker: rusty around? 
+00:15:51 <roasbeef> re the whole min fee thing 
+00:16:06 <rusty> roasbeef: yep!  What's up?
+00:16:08 <roasbeef> afaik current bitcoind mempool will even dynamically raise their min fee, so how are we even meant to agree on a static value?
+00:16:11 <roasbeef> https://github.com/bitcoin/bitcoin/blob/0264836695a2c260fcc50f25a5e9962098a84647/src/txmempool.cpp#L983
+00:16:25 <roasbeef> (based on the size of the mempool) 
+00:16:33 <roasbeef> around the time all the spammy and long chain stuff was going on 
+00:17:17 <roasbeef> i realized we were only looking at the relay fee, which can be set on the command line and will be static
+00:17:21 <roasbeef> (we as in lnd) 
+00:19:56 <rusty> roasbeef: Sigh.  I think you're right; at some point the minimum fee nodes accept may spike, and we'll end up with stuck txs again.
+00:21:40 <roasbeef> yeh, we're at a pretty chill spot atm afaik fees (1 sat/byte gets in like next block), but never know when next spike will loom 
+00:23:12 <rusty> roasbeef: we also kind of hit a deadend with the OP_TRUE output: the RBF-must-exceed-total-fees requirement makes it really nasty.  They can force us to outspend MB of txs.  I would like a mitigation where larger txs are deliberately propagated more slowly (eg. 30 seconds for a 100k tx), but I'm not sure I'll convince anyone.
+00:23:42 <roasbeef> must exceed total fees? 
+00:23:52 <roasbeef> as in needs to be the highest in the mempool to accept the bump? 
+00:24:20 <roasbeef> but thought the op_true stuff was for cpfp, not rbf 
+00:24:26 <rusty> Yeah, RBF rules say you must beat total fees of all txs you are replacing (plus a little).
+00:24:42 <roasbeef> even w/ that we need an _initial_ fee, but if this rate rises dynamically, then we're back at the same problem 
+00:24:46 <rusty> roasbeef: problem is there's an attack: someone spends the OP_TRUE with low fees, you have to RBF it.
+00:24:52 <roasbeef> ahhh
+00:25:05 <roasbeef> lol let's make it a 1 of 2? 
+00:25:19 <rusty> roasbeef: that just means your counterparty can do the same thing.
+00:25:20 <roasbeef> so p2wsh with 1-of-2 multi-sig 
+00:25:24 <roasbeef> yehhh...
+00:26:40 <roasbeef> so would seem "bring your own input" for fees is the most fool proof approach
+00:26:47 <roasbeef> so no_input, etc
+00:27:47 <rusty> roasbeef: yeah; that was my eltoo trick.  The q is: is it worth some simple workaround in the meantime, knowing the caveats?
+00:28:49 <roasbeef> the other party can only do that once though right? low ball a fee? 
+00:29:01 <roasbeef> as we'd react and then raise it, then from there it can only go up 
+00:31:57 <lndbot2> <conner> by “bring your own input”, would that mean a fee hook is a p2wkh controlled by one of the channel participants?
+00:32:10 <lndbot2> <conner> with option to add two hooks, one for each party/
+00:33:06 <errentazaria> molz, is lnd.fun on mainnet or testnet?
+00:33:57 <errentazaria> nvm I see it it's running on testnet. I actually have mine running on mainnet and wanted to test it on the main. (:
+00:37:47 <molz> errentazaria, oh.. you mentioned "faucet" so i thought you were testing on testnet, sorry but i don't want to test stuff on mainnet right now
+00:38:38 <roasbeef> conner: no fee hook at all, there's no fee on the commit, uses sighash_single+anyone-can-pay 
+00:38:41 <errentazaria> molz, okay no problem
+00:38:45 <roasbeef> when you go to broadcsat, you add your own input 
+00:38:54 <roasbeef> second level htlcs work fine as they need to use no_input 
+00:38:59 <roasbeef> or w/e other nested contracts 
+00:39:12 <roasbeef> for the nested multi-party chan stuff, could do the same thing, and would also need no_input
+00:44:40 <rusty> roasbeef: yes, they can only lowball once.  But they can create up to 10-deep dependent transactions, and we need to outspend all of them.  IN effect, they can probably do 100MB at 1 satoshi/kb, forcing us to pay 100,000 in fees.  Ofc, instead of 1 they can use "just enough it will not get confirmed in <timeout> blocks", and we end up paying a feerate of ~500,000x what they did.
+00:45:34 <roasbeef> ah, so you're saying we need to outbid the entire ancestor fee package 
+00:45:45 <roasbeef> but if they make a package w/ a high rate, aren't they just getting it in for us faster? 
+00:45:53 <roasbeef> tho i guess they could make the txns super big as you point out 
+00:57:22 <roasbeef> idk all this stuff also makes pretty strong assumptions w.r.t what the widely used mempool policy is
+00:59:50 <rusty> roasbeef: yes, they make it huge and insufficient.  The reason for the RBF-must-outbid-all is to avoid a DoS where you waste bandwidth and cycles validating txs which just get replaced.  I'm not entirely convinced that's necessary, esp. if larger txs propagate slower deliberately.
+01:00:04 <rusty> roasbeef: agreed, but that's the real bitcoin, unfortunately.
+01:00:40 <roasbeef> i mean, we don't know what settings the pools run 
+01:03:50 <roasbeef> but seems that we can restrict the attacker to just the other party by using a 1-of-2
+01:03:54 <rusty> roasbeef: yes; for a miner (assuming blocks are full) simple RBF-based-on-highest-feerate is optimal.  But everyone pretty much runs defaults.
+01:04:17 <rusty> roasbeef: the other party is most likely to attack though, since they're trying to steal from our HTLCs by timing us out.
+01:05:11 <rusty> Nobody else can really gain from this attack, AFAICT (hmm, maybe miners grabbing fees?)
+01:06:25 <roasbeef> yeh true
+01:07:22 <roasbeef> ok, guess we should all just go home then
+06:56:19 <fronti> ag     
+09:54:09 <lndbot2> <john-sr> Hey, how large are the code changes for eltoo? Should I wait for that or can I continue to use current clients? Thanks. 
+16:04:44 <errentazaria> I got a question regarding HTLCS and how they work with multi-sig escrows. So the way I understand it it's a 2/3 sig address where party A, party B, and an escrow each hold a key. Now when depositing in the address you also deposit a fee and this fee will be used by the script to send the money whereever as part of Bitcoin's transaction fee. Now my question is what happens when the 
+16:04:45 <errentazaria> transaction fee is not enough? It gets stuck in the mem pool for 3 days right? Then comes back to the escrow account? Then what? Is the money stuck there forever? Let's say Bitcoin's transaction fees exploded and never came back down enough. Would there be any way of taking out the money?
+16:05:45 <errentazaria> I hope I'm understanding this all correctly.
+16:07:57 <errentazaria> Same thing with lightning, lets say you close a channel. Now the script needs to send the money out to whoever. Who decides the transaction fee it will use? Is it predetermined when the channel was first opened? And if so can the transaction fee be adjusted?
+19:38:37 <roasbeef> john-sr: eltoo doesn't replace anything, you can continue to use the current clients, and if its deployed it'll co-exist with what's already deployed 
+20:18:00 <errentazaria> Did anyone see my question regarding HTLCS?
+20:37:30 <roasbeef> errentazaria: one would use various fee bumping techniques 
+20:37:43 <roasbeef> if it's an ecscrow htlc the ecrow is in the preimages themselves 
+20:39:24 <errentazaria> roasbeef, okay so it's never any risk of having funds stuck in a htlc where the preset original fee is not enough to perform the trasaction?
+21:09:54 <roasbeef> errentazaria: i mean you should craft things such that there are various ways to increase the fee if needed 
+21:10:09 <roasbeef> if the htlcs is like 10 sat, then yeh you prob can't claim that on-chain, which is why we don't manifest it on our end 

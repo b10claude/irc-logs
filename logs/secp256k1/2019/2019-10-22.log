@@ -1,0 +1,279 @@
+00:00 <gmaxwell> sipa: I believe I've linked here before a function for the x-only comparison needed for a 2 of 2 using a single multimult. (the x only comparison is expensive by far less than another exponentation) -- seems 2 of 2 is pretty common in those figures posted earlier.
+00:08 <gmaxwell> sipa: 2 independant ec multiplications?   hm. does dettman's x-only trick buy anything there?
+00:09 <sipa> P = (m/r)G +- (s/r)R
+00:10 <sipa> so if you multiply (m/r)G and (s/r)R independently you can compute both their sum and their subtraction
+00:12 <gmaxwell> (re, batch ecdsa: https://cse.iitkgp.ac.in/~abhij/publications/ECDSA-SP-ACNS2014.pdf  might be the paper I linked before)
+00:17 <sipa> so a multiplication with G costs 40us, a multiplication with an arbitrary point costs 50us, and both combined costs 57us
+00:17 <sipa> so you'd need k < 0.63 n
+00:17 <sipa> plus you need an extra point decompression for R
+00:19 <gmaxwell> sipa: you don't, however, need a point decompression for P.
+00:20 <sipa> how do you compute (s/r)R without decompressing r?
+00:20 <gmaxwell> You decompress R, but not the input public keys.
+00:21 <sipa> ah!
+00:21 <sipa> i parsed your sentence as "you don't [need to decompression R], however, [you] need a point decompression for P."
+00:21 <gmaxwell> (you might need two decompression's for R unfortunately, but you can try the second one only if the first one gets you no hits)
+00:22 <gmaxwell> I guess.
+00:22 <sipa> you only need two decompressions if r < p-n
+00:22 <sipa> which is ~never the case
+00:23 <gmaxwell> with sighash single bug a clown can compute ones that are! :)
+00:23 <sipa> yeah ok
+00:23 <gmaxwell> (also with the pubkey in the signature)
+00:23 <sipa> can we softfork those out?
+00:23 <sipa> the clowns
+00:24 <gmaxwell> I think we can softfork out single bug, but I think someone could still trigger that case using pubkey-in-signature.
+00:24 <sipa> right
+00:24 <sipa> i was jokingly suggesting we softfork out clowns
+00:24 <sipa> but this does worsen the worst-case analysis
+00:27 <gmaxwell> in terms of worst case attacks, I think the concern is just someone that has few witness bytes but does lots of verification time for a valid sig?  like a bunch of 1 of 20 multisigs with the match being the last one tested?
+00:27 <gmaxwell> for cases like few of many  this kind of approach is a big win, no matter what microoptimizations are implemented.
+00:28 <sipa> fair
+00:28 <gmaxwell> (I sure wish we hadn't required the drop element to be zero, and instead required it to be a bitmask of matches. :P
+00:28 <gmaxwell> )
+00:31 <gmaxwell> also why the hell are there a lot of 2-of-6?  that seems like a not very obviously useful policy. :P
+00:31 <roconnor> I only skimmed the scrollback, and correct me if I'm wrong, but in CMS each signature can have a different sighash, so it isn't guarnteed that every message signed will be the same.
+00:32 <gmaxwell> roconnor: you're right, I forgot about that, sipa corrected somewhat later.
+00:32 <gmaxwell> Usually they're the same... it sounds like it doesn't matter in any case.
+00:33 <gmaxwell> (by doesn't matter I mean there isn't in fact a useful speedup from them being the same)
+00:34 <roconnor> yes, that is my understanding.
+00:45 <sipa> indeed
+00:45 <gmaxwell> it's annoying how much speed loss there is from the loss of the multiexp.
+00:46 <gmaxwell> I guess endo would help some, since the loss of the multiexp shifts costs to doubling.
+00:53 <gmaxwell> sipa: so interestingly, I think in lots of cases you can get a nice speedup from doing something like:  Step 1. Check K of N to see if recovery based validation would be a win. If not, use ordinary validation, otherwise: Flip a coin, recover the first or the last signature.  Match it. Exclude the earlier, later part of the list. Go to step 1.
+00:54 <roconnor> oh interesting.
+00:54 <gmaxwell> in a lot of cases, the single recovery lets you throw away enough entries that ordinary validation is faster.  The random choices mean that the case where you always make the wrong one is exponeitally unlikely, moving the worst case closer to the average case time.
+00:55 <sipa> why specifically first or last? (as opposed to just a randkm one)
+00:57 <gmaxwell> well they have the maximum number they could potentially eliminate.
+00:58 <sipa> every sig needs to be valid
+00:58 <sipa> for some key
+00:58 <gmaxwell> I wasn't assuming that the signature was necessarily valid.
+00:58 <sipa> sure
+00:59 <sipa> oh, there are annoying validity rules that cause failure to parse a pubkey to result in script failure
+00:59 <gmaxwell> If you assume it's valid, I don't think it matters which order you go in... but the point remains though that if you've eliminated some it eventually becomes faster to use ordinary alidation.
+00:59 <sipa> but only if the normative algorithm ever needs that oubkey
+00:59 <gmaxwell> sipa: sure, but thats easy enough to handle.
+01:00 <gmaxwell> You just track where the matches were and check if the normative algo would have looked there.
+01:00 <gmaxwell> also when you read the pubkeys, you can drop all keys after a deserialization failure.
+01:01 <gmaxwell> ah, you still though need a tri-state falure condition which is annoying.
+01:12 <roconnor> you can drop keys after a deserialization failure?
+01:13 <gmaxwell> when it fails, that key nor any after it can be accessed by a CMS in a valid transaction.
+01:13 <gmaxwell> (this is also not an obscure corner case, there are a bunch of signatures out there with garbage 'keys' in them.. though I'm not sure all of them fail to deserialize.
+01:13 <gmaxwell> )
+01:14 <gmaxwell> I think most of the 1-of-2 in the earlier linked stats is really just a 1 of 1 with 65 bytes of garbage.
+01:15 <roconnor> So there is a consensus critical directionality to the CMS verification?
+01:16 <gmaxwell> yes, more than one. the signatures need to be in pubkey order.... they're just permitted to skip.
+01:16 <sipa> yes
+01:17 <sipa> i think you can do the parsing as a preprocessing step, and just replace the first invalid one and all subsequent ones with dummies
+01:17 <gmaxwell> like if you have a 2 of 3  andthe first signature is a valid signature for the last pubkey, then the CMS returns false regardless of what the other two signatures are.
+01:17 <sipa> ah, no
+01:18 <sipa> indeed, what gmaxwell says
+01:18 <sipa> but if the first key is unparseable instead, the script will abort
+01:20 <gmaxwell> (the ordered requirement is also why it's pretty unlikely that recovery based checking can't win for _average_ performance unless the number of threshold is quite a bit smaller than the number of keys.)
+01:34 <roconnor> oh man. I always though you could run the sig-list and pubkey-list in either direction (as long as they are the same direction).
+01:35 <roconnor> What's the definition of an unparsable pubkey?
+01:35 <roconnor> It has to be oncurve?
+01:38 <gmaxwell> No. I believe the requirement is that it has t obe it has to be 33 or 65 bytes and begin with an appropriate byte.
+01:38 <gmaxwell> (might even only be the length thats required)
+01:38 <roconnor> I'm sure I haven't implement this correctly in Haskell.
+01:38 <roconnor> or at least never considered it.
+01:51 <sipa> i believe that's exactly iy
+01:51 <sipa> no hybrid keys
+01:51 <sipa> size must match
+01:51 <sipa> and prefix must be 2 3 or 4
+01:53 <roconnor> really no hybrid keys?
+01:54 <roconnor> is this segwit v0 rules or all script?
+02:09 <sipa> bip66
+02:09 <sipa> it predates segwit, i think?
+02:09 <sipa> or am i misreading
+02:09 <sipa> i think i am
+02:09 <sipa> this is just a standardness rule
+02:10 <roconnor> right, there were a bunch of standardness rules about parsing of pubkeys.
+02:10 <roconnor> I wasn't aware of consensus rules.
+02:21 <gmaxwell> in segwit it's consensus, no?
+02:25 <sipa> i don't think so, actually
+02:26 <sipa> we have the only-conpressed standardness rule in segwit though
+08:44 <real_or_random> grr I was not aware of https://github.com/bitcoin/bitcoin/commit/a3603ac6f07966036e56554cd754a57791a3491a#diff-2c33d0ff0ed53b0902e4af9a745a152f
+08:45 <real_or_random> which fixes some of the issues in core's copy of ecdsa_signature_parse_der_lax  which is taken from the libsecp256k1 contrib/
+08:46 <real_or_random> I fixed the same in https://github.com/bitcoin-core/secp256k1/commit/ec8f20babd8595f119e642d3833ee90bacc12873 upstream
+08:47 <real_or_random> I know there's a reason why der_lax is only in contrib but code duplication is just evil ^^
+08:47 <gmaxwell> your patch was nicer.
+08:48 <gmaxwell> :)
+08:48 <real_or_random> yep, and addresses more issues :)
+08:49 <real_or_random> also we forgot to change core's copy when updating the secp256k1 subtree (becaue it's not in the subtree ^^)
+08:51 <gmaxwell> real_or_random: to be fair, the changes are certificational, and not likely to create actual issues in practice.
+08:51 <real_or_random> yes indeed
+08:52 <gmaxwell> (unless you know some real system that will sometimes allocate structs a few bytes short of the size_t boundary. :)  But indeed, good thing to note.  I /think/ there may be some automation in bitcoin core to yell at people when they edit files that come from other repors, perhaps it should be nagging on the contrib things there too.
+08:53 <gmaxwell> and sorry, I tuned out of that original PR after some dumb sub argument about the original 'intentionally openssl like' handing of large encodings.
+08:54 <real_or_random> yes i've seen it
+08:55 <gmaxwell> How'd you notice the discrepency?
+08:56 <real_or_random> I was about to reply to https://github.com/rust-bitcoin/rust-secp256k1/issues/168#issuecomment-544766667
+08:57 <gmaxwell> amusingly, for your PR in libsecp256k1 I fished for additional reviewers from bitcoin core, so several people also missed the discrepency.
+09:15 <gmaxwell> real_or_random: I dunno about what the goals of rust-bitcoin are but an extra datapoint is that MANY altcoins didn't apply strict der  like ..ever .. or at least not until much later than bitcoin and have all sorts of crazy signatures that bitcoin doesn't have.
+09:16 <gmaxwell> The laxness required for the historical bitcoin chain is much less than the laxness permitted by that code. ... but some other random altcoins need much more.
+09:17 <gmaxwell> (in fact PPcoin or peercoin or whatever its been renamed to now was even split into multiple networks via the openssl size_t behavior inconsistency)
+09:23 <real_or_random> good point. let me copy those three messages to the issue
+09:28 <gmaxwell> also, matching openssl's behavior as much as laxder parser does was quite hard. (and it intentionally didn't finish the job, because some of the openssl behavior is absurdly hard to match completely)
+09:31 <gmaxwell> I certantly wouldn't recommend anyone else spend time doing it. If someone really wants the 'safty' of rust with this code, you'd probably do humanity a better service to write a riscv bytecode interperter and sandbox and just compile and run the C code in it. :P  :P
+09:32 <gmaxwell> well okay to be fair it would be faster to rewrite by just monkey-copying code from the C version though god knows what bugs doing that might add. :P
+09:36 <real_or_random> hehe
+12:52 <elichai2> amm when I let the caller input the pubkeys, should I require the keys array to be the length of the signatures or the signatures*4? (the output will be sigs*4, i'm thinking about the input)
+12:53 <elichai2> oh hmm the list of keys should be in unrelated length then the list of signatures.
+12:53 <elichai2> so you can pass 50 keys but 2 signatures. and get back potentially up to 8 keys
+12:55 <elichai2> altough at some point it would be faster to just do gej->ge instead of checking equality against 10X more keys
+18:15 <gmaxwell> elichai2: it should return the indexes.
+18:15 <gmaxwell> not the keys
+18:17 <gmaxwell> If you say there is a maximum of 32 keys input, it can just return a bitmask.
+18:20 <sipa> gmaxwell: do you think the secp function should implement the exact consensus-critical OP_CHECKMULTISIG logic?
+18:20 <sipa> another possibility is to have a function that given a list of public keys and a list of signature/message pairs finds which ones match witch, and you leave the order/abort/parseability/... up to code in the higher layer
+18:20 <sipa> *which
+18:21 <sipa> the downside of the latter approach is that it's possible that a single signature matches multiple public keys in your list...
+18:23 <gmaxwell> yeah, thats kind of unfortunate. I think having to match all guarentees slower behavior.
+18:24 <gmaxwell> The interface is simpler if it implements the bitcoin behavior, you pass in the threshold, it returns true, or false.
+18:25 <sipa> well, it'd need to return true/false/abort
+18:25 <sipa> and the function would need to be passed byte arrays instead of public keys, i think, as things depend on which ones are parseable
+18:27 <sipa> and it would need to be passed a flag to enforce strictenc or not (standardness rule that requires more strict pubkey parsing)
+18:28 <sipa> i feel that logic is better kept on the bitcoin side of things
+18:28 <sipa> but the bitfield response works, if the function enforces correct ordering
+18:33 <gmaxwell> I don't think it needs to return abort. You can do the abort processing by getting false. and knowing you truncated the key list, no?
+18:34 <sipa> not necessarily, i think
+18:34 <sipa> say you have a 3-of-5, and the last key is unparseable
+18:35 <sipa> if the first sig doesn't match the first pubkey, the result is false, not abort
+18:35 <sipa> eh, the first sig doesn't match any of the first 3 pubkeys
+18:40 <gmaxwell> Is the unparsability check that smart?  thats kind of obnoxious.
+18:41 <sipa> yes, it is
+18:41 <sipa> when not enough signatures remain to possibly meet the threshold, the loop exits
+18:41 <sipa> and further pubkeys are not parsed anymore
+18:41 <sipa> we even have explicit tests for that
+18:42 <sipa> this is only relevant for policy rules, though
+18:43 <sipa> actually, this is not relevant in practice
+18:43 <sipa> as it is only observable when STRICTENC is set, but NULLFAIL is not set
+18:43 <sipa> but policy currently sets both, and consensus sets neither
+19:25 <roconnor> BTW, it was my hope that we would be able to remove the unparsability policy rule with key recovery.
+19:26 <roconnor> And free up funds that are currently very hard to redeem.
+19:29 <roconnor> (and as you can see the policy rule is quite akward).
+19:30 <roconnor> That said, I'm not sure about the history of this policy, so I'm not sure what benefits it is supposed to bring.
+19:53 <gmaxwell> the benefit is that there is a simply blunt rule in the consensus code that allowed you to not have to expect an underlying crypto library handles garbage keys in a consistent manner.
+19:53 <gmaxwell> And for non-CMS I think the benefit is really clear and obvious.
+19:54 <sipa> NULLFAIL made all of this a lot simpler
+19:54 <sipa> i think?
+19:54 <sipa> ah no, you can still have unused and unparseable pubkeys at the end
+19:54 <gmaxwell> But not simpler for CMS.
+19:55 <gmaxwell> or even with CMS if you don't assume that the user has some fancy cryptolibrary that is implementing CMS itself in anything but the naieve way.
+20:01 <roconnor> perhaps it is worth considering relaxing or removing this rule when it comes to CMS.  It has significant downsides.
+20:01 <sipa> heh, i
+20:01 <sipa> d i was thinking the opposite
+20:01 <sipa> requiring all public keys to be parseable seems much more sensable
+20:02 <sipa> even the "unused" ones
+20:03 <sipa> though not touching the policy is probably easiest of all
+20:04 <gmaxwell> the problem with all is that it potentially confiscates coins (if it's a consensus rule)
+20:05 <gmaxwell> not just potentially, but would actually because of really f@#$ mornic things.
+20:05 <sipa> yeah
+20:05 <roconnor> yes, it definitely confiscates counts.
+20:05 <roconnor> *coins
+20:05 <roconnor> (as a consensus rule)
+20:05 <sipa> sure, not consensus
+20:06 <gmaxwell> and not just a couple of bits of dust here and there, there are thousands of outputs with garbage 'keys' in cms.
+20:06 <gmaxwell> Unless its consensus a faster cms implementation can't how bad keys are handled.
+20:07 <gmaxwell> so any kind of faster cms is stuck following the original behavior.
+20:13 <roconnor> AFAIU the policy isn't really "these specific keys need to be parsible and these specific keys don't have to be parsible", but rather the policy is "whatever keys that our implemenation happens to parse need to be parsible", and if we change our implementation, then the specific keys that need to be parsed by the policy can change.  AFAIU there doesn't need to be agreement on the details of policy between nodes, so we don't need to
+20:13 <roconnor> worry about changing the details of the behaviour here (including dropping the whole parsibility requirement).
+21:28 <gmaxwell> it isn't that black and white.
+21:29 <gmaxwell> if the change in policy makes something people are doing stop working, than thats a complication that has to be balanced.
+21:44 <sipa> there is a reasonable argument that if we here have difficulty figuring out what the exact policy is, it's unlikely that someone is relying on those details
+21:45 <sipa> but back to the question: i think the cleanest interface is a function that takes sigs, messages, and a list of pubkeys, and it finds the subset of matching keys, in order
+21:45 <sipa> the return value can be a bitfield
+21:46 <sipa> the logic on the bitcoin side can be pretty much kept as-is then, but instead of actual sig checks, it would inspect the bitfield
+21:49 <gmaxwell> what happens if multiple keys match a signature?
+21:50 <sipa> that's captured by the in-order matching in the function
+21:50 <gmaxwell> so it has to keep executing even when it's sure it can't be successful or sure it will be successful?
+21:51 <gmaxwell> ...thats likely to be slower in the average case than the current approach.
+21:51 <sipa> i guess it can stop too, but it would still need to output bits for the already matched keus
+22:04 <roconnor> (I think I'd rephrase what I said as: the current policy is that all pubkeys must be parsible, however we won't necessarily go out of our way to enforce this, but don't count on it.)
+22:05 <gmaxwell> okay, I agree thats the 'advice' people should get.
+22:05 <gmaxwell> but the network behaves a particuar way right now, and in terms of the "number of people who surprisingly had a bad day" metric, the way the network actually works is the most important.
+22:06 <elichai2> gmaxwell: btw, I think we should also consider what performance increase are we trying to achieve, block verification(and IBD) or general me pool verification. Because block verification is usually a sunny day scenerio in terms of aborting (ie no early aborts)
+22:08 <roconnor> If a new CMS implementation ends up with a strictly laxer implementation of the policy check, I think that would be considered safe to deply.
+22:09 <elichai2> Sipa And I'm not sure I get the order rule you're talking about. Do you mean like two cursors that keep going forward on each pubkey and signature? Only on one of them? (can I have sig number 5 be valid for pubkey num 2? Can I have pubkey number 5 be valid for sig number 2?)
+22:14 <gmaxwell> roconnor: yes.
+22:15 <gmaxwell> roconnor: though you would also want keep in mind the motivation for the policy.   Though I don't know if we ever actually encountered an implementation inconsistency for anything except hybrid keys.
+22:16 <gmaxwell> elichai2: your list of possible objectives isn't the right list, I think.
+22:17 <gmaxwell> elichai2: the interesting possible objectives are the worst case time a valid block can take to be accepted;  or saving a couple minutes on initial sync.
+22:17 <elichai2> I agree with that. And that's why I'm not bothered too much about losing performance when we can "abort early"
+22:17 <gmaxwell> Acceptance time on non-confirmed transactions is that that awful in the worst case and can be addressed via standardness. Standardness cannot be used to tame the worst case of a block.
+22:18 <sipa> elichai2: i think the goal shoh
+22:18 <sipa> elichai2: i think the goal should be improving the worst case, but under the constraint of not worsening the average case (or at least not significantly)
+22:19 <gmaxwell> elichai2: if it doesn't "abort early" in the sense of learning when the checksig will pass, but instead keeps going on to find all matches,  then it will end up slowing down initial sync, perhaps considerably.
+22:19 <elichai2> I thought more in the sense of failing early. How can it know early that it will pass? Isn't there a rule that you can't provide more sigs than the threshold?
+22:19 <elichai2> (otherwise mellability etc.)
+22:21 <gmaxwell> elichai2: earlier in the discussion sipa was suggesting a design where it had to return a bitmask of all matches-- and the function didn't even get the treshold, since one singnature can match multiple keys, that behavior would require more work than a version that only had to meet the threshold.
+22:21 <gmaxwell> (and in particular, I think it would considerably slow a 2 of 3 validation.)
+22:24 <elichai2> Hmm A. Is it actually feasible that accidentally a signature will match more than one of the keys there? (if not on purpose and not just the same key tiwce). B. We're only talking about the ge<->gej comparison? Unless we should already start comparing before computing all possibilities? (ie in my code do the comparisons inside of the _four function)
+22:26 <gmaxwell> elichai2: it's trivial to construct inputs intentionally where more than one key gets matched, if the interface is defined to always return all the matches then you have to do more work in common cases to find all of them.
+22:26 <elichai2> When I think about it B will also improve the memory requirements a bit.
+22:27 <gmaxwell> but thats stupid because the actual behavior needs to only pay attention to the first match or its consensus inconsistent.
+22:29 <elichai2> gmaxwell: well with my current design it will only be about the ge<->gej cmp which in my benchmarks aren't that much time. (almost all the time is in ecmult) but if we violate the current design by moving the cmp into the calculations and returning success early then yeah it can improve performance even more (statistically probably 50% of the time I think)
+22:29 <elichai2> About consensus I currently thought more like what sipa was talking about. Just give the correct keys back and let core take care of the exact consensus means
+22:30 <gmaxwell> sipa: also, it's important to be specific that its the worst case in terms of work per byte, so e.g. making the worst case of 2 of 3 faster isn't relevant if its never on the worst case frontier.
+22:30 <sipa> gmaxwell: right, that's why i say the goal should be improving the worst case
+22:30 <sipa> which is at this point clearly 1-of-20
+22:31 <gmaxwell> sipa: right but I think that if you iteratively apply the logic, e.g. once 1 of 20 is done, repeat... you never get to 2 of 3.
+22:32 <gmaxwell> because the optimized work per byte for some other threshold is already worse than the naieve 2 of 3 worst case.
+22:32 <gmaxwell> which is important, because right now elichai2's approach looks like a substantial performance hit for 2 of 3 in practice.
+22:33 <gmaxwell> and certantly for 2 of 2..
+22:33 <gmaxwell> and those are the two most common cases.
+22:33 <elichai2> 2of2 this will never be better
+22:33 <gmaxwell> So long as the performance of those cases isn't hurt, the average performance won't meaningfully be hurt.
+22:34 <elichai2> About 2of3 you argue that most tx out there put the sigs for the first 2 keys? (ie only 2 verifications actually happen, and not 3)
+22:34 <gmaxwell> elichai2: I don't think returning the keys is good layering at all, because it exposes calling code to really surprising cryptographic vulgarities (that there can be a radically different number of potentially matching keys, for obscure reasons); but also it's not good for performance because it means you have to do extra work (including modular inversions) to return keys instead of matching them.
+22:35 <gmaxwell> elichai2: I think so, but I think given your numbers even if the missing key is uniformly distributed, it'll be a slowdown on average. (because the current code doesn't need to run the third validation 1/3rd of the time)
+22:35 <elichai2> gmaxwell: so you prefer to return an index on first success?
+22:36 <gmaxwell> I think it should probably just internalize the consensus behavior of CMS (whithout the policy stuff).  then relax the policy restriction for CMS.
+22:37 <gmaxwell> so you'd feed it N keys, M sigs. and it would return true or false if the CMS consensus logic would return true or false.
+22:37 <elichai2> gmaxwell: too late here to actually do the Calc for the timing of 2/3 on average (ie this approach a bit faster 2/3 of the times but way slower 1/3) lol
+22:37 <gmaxwell> and internally it should decide to use recovery or ordinary validation as it sees fit.
+22:38 <elichai2> That would make things easierb
+22:38 <elichai2> Because then we can easily both fail early if needed and succeed early if possible
+22:39 <gmaxwell> since AFAIK we've never actually encountered a case where implementations were inconsistent in their public key decoding (Except for hybrid keys, which the standardness rules don't protect bitcoin from) it wouldn't be a big deal to drop that policy behavior.
+22:40 <gmaxwell> elichai2: I also gave an algorithim yesturday that should be faster... where it switches from recovery to ordinary validation once ordinary validation will be faster.  E.g. say you have a 10 of 20.  You do recovery and find out the first signature matches the 10th key.  Great. Now you should do orindary validation for the next 10 signatures.
+22:40 <gmaxwell> er next 9.
+22:40 <elichai2> Ha
+22:41 <elichai2> That's 100% specific for cms, right?
+22:41 <gmaxwell> basically that algo is just to look at the threshold, decide if recovery is faster.  If so use it, then remove that signature and key and go to step 1.
+22:41 <elichai2> What's hybrid keys?
+22:41 <gmaxwell> Yes, it depends on the CMS skipping behavior.
+22:41 <gmaxwell> elichai2: https://lists.linuxfoundation.org/pipermail/bitcoin-dev/2012-June/001578.html
+22:42 <gmaxwell> elichai2: the bad space usage of uncompressed keys plus the extra complexity of compressed keys, all in one helpful nearly undocumented format!
+22:42 <gmaxwell> bbl
+22:42 <elichai2> Btw I think succeeding early can only give us half a addition skip in almost all cases. Not sure it's worth it
+22:43 <elichai2> gmaxwell: libsecp supports that? Don't think I've heard of it lol
+22:43 <sipa> elichai2: it does, because it must
+22:43 <elichai2> So if you OR both compressed flag and uncompressed flag that's what you get?
+22:43 <elichai2> Weird
+22:44 <sipa> elichai2: right, never realized that
+22:44 <sipa> but that's exactly it
+22:45 <sipa> openssl supports it
+22:45 <roconnor> I'm guessing it is just part of OpenSSL's cavalier additute to validating inputs.  As in, if the input data is illformated then we can do whatever we'd like that makes our processing faster.
+22:45 <elichai2> Ha. 0x7 and 0x6 pretty sure it doesn't exist in SEC or any other paper
+22:45 <sipa> indeed
+22:45 <elichai2> (as my naive simple impl is based on those papers and doesn't support it iirc)
+22:46 <sipa> roconnor: what do you mean it should be inacceptable to encode an integer as a 7-level-deep data structure as long as its first field is an integer?
+22:47 <elichai2> Anyway I should go to sleep. If there are any more interesting conclusions would love to hear them in the morning and I'll try to document some of this in the PR
+22:50 <elichai2> And I should really investigate and learn the exact behavior of (consensus) CMS.
+22:51 <sipa> elichai2: i'm afraid you'll have to
+23:19 <gmaxwell> elichai2: there actually is a spec that has the hybrid stuff in it.
+23:19 <gmaxwell> someone somewhere implemented it intentionally, god knows why.
+23:19 <roconnor> The existence of such a spec is incredible...
+23:20 <gmaxwell> you could imagine it to be a useful storage format for a system that might be expected to hand out keys in both compressed an uncompressed forms.
+23:22 <gmaxwell> as you can cheaply extract either from it. (keep in mind, in some groups, particularly ones with characteristic 2 fields, extracting the compression flag isn't quite so simple as it is for prime fields, it requires a trace operation)
+23:23 <gmaxwell> also keep in mind that certicom had patents on the compressed keys, at least for characteristic 2, which they used to (falsely) claim to have patents on compressed keys in general, which probably also encouraged weird behavior by implementers.
+23:28 <gmaxwell> e.g. looking at the openssl docs:
+23:28 <gmaxwell> -conv_form
+23:28 <gmaxwell>     This specifies how the points on the elliptic curve are converted into octet strings. Possible values are: compressed (the default value), uncompressed and hybrid. For more information regarding the point conversion forms please read the X9.62 standard. Note Due to patent issues the compressed option is disabled by default for binary curves and can be enabled by defining the preprocessor macro
+23:28 <gmaxwell> OPENSSL_EC_BIN_PT_COMP at compile time.
+23:29 <gmaxwell> so it might just have been someone's pithy idea of a patent workaround "we'll implement hybrid and then the user can convert to compressed and we'll be none the wiser"
+23:30 <gmaxwell> oh btw the libsecp256k1 source gives a spec citation for hybrid.
+23:30 <gmaxwell> src/tests.c:        /* Check that the X9.62 hybrid type is checked. */
+23:31 <gmaxwell> "NOTE-- The hybrid form contains information of both compressed and uncompressed forms. It allows an implementation toconvert to either compressed form or to uncompressed form."
+23:31 <gmaxwell> Gee thanks guys: "NOTE-- If hybrid form is used, an implementation may optionally check that ypand yp are consistent (see steps 5.2.1 and5.2.2)."
+23:31 <sipa> optionally ?!
+23:32 <gmaxwell> I mean, you _know_ thats how implementations were going to treat it (optionally) no matter what the spec says. :P
+23:32 <gmaxwell> it's not even just boring old crap that is inconsistent with what it accepts and rejects, ed25519 implementations are too.

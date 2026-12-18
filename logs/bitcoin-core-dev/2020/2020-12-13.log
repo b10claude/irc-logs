@@ -1,0 +1,391 @@
+00:01:39 <wumpus> achow101: great!
+00:02:43 <wumpus> let's see if python asncrypto.cms can handle this
+00:03:57 <achow101> I got something!
+00:04:23 <achow101> the tool sipa mentioned earlier seems to work if I pass the CMS data through openssl cms first
+00:08:05 <wumpus> nice
+00:09:39 <achow101> it's hard to tell where the signature is
+00:10:30 <wumpus> what *kind* of CMS structure is it?
+00:11:05 <wumpus> trying ContentInfo first as that's appearntly the normal wrapper type
+00:11:27 <achow101> ah openssl pkcs7 -in sig -inform der -print seems to come out with something usable
+00:12:49 <wumpus> bingo content = ContentInfo.load(blob_data) content['content_type']  '1.2.840.113549.1.7.2': 'signed_data',
+00:13:48 <achow101> The signed hash should be 137856b0cd53ec8e9053f3518b4edf864643138ed548ef61c400068756a2fe48
+00:14:22 <wumpus> macho binaries aren't that intimidating to me anymore :p
+00:23:13 <achow101> at least we can probably verify the signatures now
+00:24:37 <wumpus> I get three different certificatechoices
+00:25:19 <achow101> what are they?
+00:31:00 <wumpus> sha256_rsa sha1_rsa, and another sha256_rsa
+00:31:14 <wumpus> this is for 0.20.1 fwiw
+00:31:50 <achow101> should be the same for rc3
+00:32:18 <achow101> I see there are 3 embedded certs: Apple, Devloper ID Certification Authority, and Bitcoin Core Code Signing Association
+00:32:27 <achow101> presumably it's the cert chain
+00:33:13 <wumpus> oh that makes sense i guess, have to agree the nesting on this is crazy
+00:34:50 <achow101> there's also a timestamp token thing which seems to be another CMS sig that apple produces
+00:35:10 <achow101> I wonder if codesign is phoning home for every sig
+00:35:41 <wumpus> yes, it is
+00:35:58 <achow101> not surprising
+00:36:01 <sipa> that sounds annoying to replicate
+00:36:08 <sipa> depending on the protocol
+00:36:12 <wumpus> "Set up to call Timestamp server if requested"
+00:36:27 <wumpus> line 820 in signer.cpp
+00:37:08 <wumpus> it's rfc3161 iir
+00:37:28 <achow101> should we disable that?
+00:37:46 <wumpus> the timestamp is used for notarization
+00:37:57 <wumpus> so probably not
+00:38:04 <achow101> ugh
+00:38:29 <achow101> but we don't even notarize
+00:51:33 <wumpus> this looks similar https://blog.umangis.me/a-deep-dive-into-ios-code-signing/
+00:52:09 <achow101> seems so
+00:52:22 <achow101> from what I can tell, iOS binaries are macho as well
+00:53:12 <achow101> wumpus: are you currently writing a verification tool?
+00:53:34 <wumpus> searching for oid 1.2.840.113635.100.9.1 and 1.2.840.113635.100.9.2 (as appear in the CMS OIDs) gives some matches
+00:55:14 <wumpus> nah just trying to see if asn1crypto.cms in python can make sense of it, and it can, actually verifying anything is far away :): 
+00:55:36 <achow101> I'll put together something to extract the hashes so we can at least verify those
+00:56:15 <wumpus> which oid has the hashlist/hashdict?
+00:56:40 <wumpus> or is that those 9.1/9.2
+00:56:48 <achow101> 1.2.840.113635.100.9.2 probably
+00:57:09 <wumpus> they're seperate so it makes sense to be those two
+00:57:30 <achow101> 9.1 is the string for a plist file
+00:57:36 <achow101> it does contain the hashes in there
+00:58:12 <achow101> 9.2 is a sequence containing a single bye string that matches the code directory hash
+00:59:14 <wumpus> yes that makes sense if it's the same data in some legacy format and the new format
+00:59:15 <achow101> the hash in 9.1 is also trunctaed to 20 bytes
+00:59:42 <wumpus> probably fine to ignore the .1 one
+00:59:55 <achow101> yep
+01:06:03 <sipa> by tomorrow morning i'm sure you guys have a tough compatible signer
+01:06:24 <sipa> the day after i expect one that doesn't need a private key
+01:08:04 <wumpus> ok, after some more digging: 1.2.840.113635.100.9.1 is appleHashAgility/SEC_OID_APPLE_HASH_AGILITY/kCMSAttrAppleCodesigningHashAgility, .2 is appleHashAgilityV2/SEC_OID_APPLE_HASH_AGILITY_V2/kCMSAttrAppleCodesigningHashAgilityV2, .3 is appleExpirationTime/SEC_OID_APPLE_EXPIRATION_TIME/kCMSAttrAppleExpirationTime
+01:08:08 <wumpus> sipa: haha yesss
+01:09:12 * fanquake is just waiting for the  TLDR
+01:10:22 <achow101> i'm sure that once a compatible signer is written, apple will change codesigning
+01:10:58 <sipa> fanquake: apple opensource codesign_allocate code behaves differently from the used binary; we found a workaround
+01:11:23 <sipa> fanquake: now achow101 and wumpus are trying to reverse engineer the signature format
+01:11:54 <achow101> so that we can implement an independent verifier, and maybe an independent signer
+01:12:20 <fanquake> Sounds like everything is under control
+01:12:43 <fanquake> Apple being a pain in the arse as per usual 
+01:13:40 <sipa> https://twitter.com/_jonasschnelli_/status/1337693216167120902
+01:13:51 <sipa> https://twitter.com/pwuille/status/1337829501804265472
+01:21:03 <fanquake> is the dmg signature being invalid only an issue when opening the .dmg on macOS Big Sur?
+01:21:14 <achow101> it's invalid everywhere
+01:21:29 <achow101> when the verifier tries to hash the binary, it's literally the wrong hash
+01:21:48 <fanquake> what's meant to happen? The .dmg opens fine here
+01:22:07 <fanquake> or does it just fail silently / log something
+01:22:08 <sipa> the signature is on the binary, not on the dmg i think?
+01:22:08 <achow101> try opening it
+01:22:16 <achow101> the app itself
+01:22:27 <fanquake> right, not the .dmg
+01:22:52 <achow101> if you open the dmg and do the drag into Applications, it should give you the warning
+01:22:57 <fanquake> I can run the app just fine from the cmd  line
+01:23:05 <sipa> fanquake: both when doing the actual signing and when attaching the sig to the binary, some changes to the binary need to be made first; the apple tool does this *slightly* differently than their published source code, so the resulting binary after attaching isn't exactly identical to what the codesigning app produced
+01:23:34 <achow101> fanquake: do "codesign -v Bitcoin-Qt.app"
+01:23:43 <achow101> with rc3 installed
+01:25:01 <fanquake> Yea i see the invalid signature warnings.
+01:25:28 <fanquake> It seems like macOS will only stop you from opening the .app though. You can still run Bitcoin-Qt with an invalid signature
+01:25:51 <fanquake> Although that's not useful for us
+01:26:18 <fanquake> By Bitcoin-Qt I mean: Bitcoin-Qt.app/Contents/MacOS/Bitcoin-Qt
+01:26:37 <achow101> fanquake: #20638 for your enjoyment
+01:26:39 <gribble> https://github.com/bitcoin/bitcoin/issues/20638 | Mac codesign fixed alloc by achow101 · Pull Request #20638 · bitcoin/bitcoin · GitHub
+01:27:12 <fanquake> achow101: Nice. I do enjoy a good write-up
+02:37:06 <bitcoin-git> [bitcoin] fanquake pushed 3 commits to master: https://github.com/bitcoin/bitcoin/compare/b18978066d87...ade38b6ee8f9
+02:37:07 <bitcoin-git> bitcoin/master faac315 MarcoFalke: Remove unused and confusing CTransaction constructor
+02:37:07 <bitcoin-git> bitcoin/master fac39c1 MarcoFalke: wallet: document that tx in CreateTransaction is purely an out-param
+02:37:08 <bitcoin-git> bitcoin/master ade38b6 fanquake: Merge #20588: Remove unused and confusing CTransaction constructor
+02:37:26 <bitcoin-git> [bitcoin] fanquake merged pull request #20588: Remove unused and confusing CTransaction constructor (master...2012-txConstructor) https://github.com/bitcoin/bitcoin/pull/20588
+04:03:30 <bitcoin-git> [bitcoin] theStack opened pull request #20640: wallet, refactor: return out-params of CreateTransaction() as optional struct (master...202012-refactor-wallet-createtransaction-return_out_params_in_optstruct) https://github.com/bitcoin/bitcoin/pull/20640
+06:24:53 <bitcoin-git> [bitcoin] MarcoFalke closed pull request #20639: doc: fix case of GitHub (master...fix-case-of-github) https://github.com/bitcoin/bitcoin/pull/20639
+06:50:15 <dhruvm> Networking question: Are legal CIDR netmasks always 1s followed by 0s? i.e. mask=255.96.0.0 is an illegal mask?
+06:56:33 <dhruvm> I am trying to reason whether given two CIDR subnet representations, it is possible to have partial address overlap between them.
+06:57:07 <sipa> no, either they don't overlap at all, or one is a subset of the other
+06:57:21 <sipa> or identical to it
+06:58:53 <dhruvm> I see. So, the mask is always 1s followed by 0s then?
+07:00:01 <dhruvm> They seem to be represented as /32 /24 in most places, but some places I've seen 255.255.0.0 etc which has me confused
+07:00:47 <sipa> yeah, in CIDR the netmask has to be 1s and then 0s
+07:00:59 <sipa> you can have netmask that are not CIDR though
+07:01:16 <sipa> those aren't used in practocr afaik though
+07:01:23 <sipa> *practice
+07:03:35 <dhruvm> thanks sipa
+07:10:05 <sipa> yw
+08:50:50 <jonasschnelli> I upgraded my system and my gitian LXC console can no longer access the internet (it can fetch via apt-cacher-ng, but not the depends packages). Any idea?
+08:51:22 <jonasschnelli> sudo lxc-execute  -n gitian -f var/lxc.config -- sudo -u root -i -- ping 8.8.8.8                  <- times out
+08:54:17 <sipa> jonasschnelli: there is that snippet of code you need to run to set up network interfaces
+08:54:43 <jonasschnelli> sipa: I guess you'r refering to https://github.com/bitcoin-core/docs/blob/master/gitian-building/gitian-building-setup-gitian-debian.md#setting-up-debian-for-gitian-building
+08:54:45 <jonasschnelli> I did that
+08:58:02 <sipa> ok
+08:58:08 <jonasschnelli> sipa: what do you have in gitian-builder/var/lxc-config for the key lxc.net.0.ipv4.address?
+08:58:37 <sipa> i just followed the docs, on a fresh debian install
+08:59:12 <jonasschnelli> and my br0 has inet 10.0.2.2?! shouldn't it be 10.0.3.1?!
+11:27:04 <wumpus> on my gitian host the host br0 is 10.0.3.2
+11:57:17 <wumpus> though as long as they're used consistently throughout it doesn't really matter what the exact addresses are
+12:57:58 <wumpus> achow101: phantomcircuit: FWIW here's my (very makeshift) python script from last night that uses macholib and asn1crypto to extract and print the signature information from a macos binary: https://gist.github.com/laanwj/a0e00bcd3fe4cd2aa1c0803e91310495
+13:03:04 <wumpus> all dependencies are pure python as it is now; but for actual verification it's hard to get around openssl i'm afraid
+13:14:53 <Talkless> Anyone using QtCreator to work with bitcoin core? It's code model does not find any of bitcoin core includes, all underlined. I've created project as Autotools.
+13:37:44 <wumpus> i think you need to manually configure somehow what paths to look in for include files 
+14:02:24 <wumpus> https://github.com/wbond/certvalidator "A Python library for validating X.509 certificates or paths" maybe this is useful
+14:09:29 <wumpus> some examples https://github.com/wbond/certvalidator/blob/master/docs/usage.md, iwonder if the simple example simply works
+14:22:36 <wumpus> oh that only validates the certificates, not the CMS SignerInfo
+14:25:17 <wumpus> this handles *some kinds of* SignerINfo, but not the CMS one: https://github.com/ralphje/signify/blob/master/signify/signerinfo.py
+14:27:49 <wumpus> though rfc2315 and rfc5652 look very similar
+14:29:45 <wumpus> wait, CMS is RFC 5652
+14:31:51 <bitcoin-git> [bitcoin] hebasto opened pull request #20641: depends: Use Qt top-level build facilities (master...201213-top) https://github.com/bitcoin/bitcoin/pull/20641
+14:32:01 <wumpus> it's just the pyasn naming instead of asn1crypto, because of course, crypto can never be confusing enough
+14:33:55 <jamesob> hm, when importing a watch-only wallet, is there any risk to using `scantxoutset` to find the oldest UTXO, and then using that as the base block to pass to `rescanblockchain` for that wallet? you might miss the transactions for some spent coins, but wondering if that even matters.
+14:34:26 <wumpus> we'll get there, apparently it is a very similar mechanism as PE authenticode (windows code signing)
+14:35:38 <wumpus> jamesob: you'd say the resulting balance and utxo set should be the same, would definitely test though
+14:35:54 <jamesob> wumpus: right, that's what I'd think
+14:40:34 <bitcoin-git> [bitcoin] hebasto opened pull request #20642: depends: Drop unneeded patches for qt package (master...201213-patch) https://github.com/bitcoin/bitcoin/pull/20642
+14:45:11 <harding> jamesob: you'd have to guess the range for scantxoutset, though.  If you guess too low then it'll look like the wallet is empty.
+14:46:18 <jamesob> you mean the upper end of the range? I'd just assume go to tip; I'm just thinking you could use `scatxoutset` to truncate the lower bound
+14:47:04 <harding> jamesob: sorry, I meant the derived address range, which I think non-Bitcoin Core software usually calls the gap limit.
+14:47:36 <jamesob> harding: oh! gotcha; yeah I was talking about the rescan range in height units
+14:47:38 <harding> $ bitcoin-cli help scantxoutset | grep '"range"'
+14:47:38 <harding>          "range": n or [n,n],    (numeric or array, optional, default=1000) The range of HD chain indexes to explore (either end or [begin,end])
+14:48:05 <wumpus> maybe the best way forward is to add apple macho verification support to signify and upstream it; conceptually it's similar and there's bound to be so much shared code, e.g. this is the signature extraction and check for signed PE files: https://github.com/ralphje/signify/blob/master/signify/signed_pe.py
+16:48:24 <wumpus> okay, scrap that, of couuurse pyasn1 (in contrast to asn1crypto) can't parse the signature data, well let's see if i can get it to work with that
+17:07:31 <michaelfolkson> Will we want a BIP 44 coin type index for Signet? 
+17:07:40 <michaelfolkson> The default Signet
+17:08:36 <michaelfolkson> Looking at the registered coin types for BIP 44. Sooooo many s***coins https://github.com/satoshilabs/slips/blob/master/slip-0044.md
+17:09:12 <michaelfolkson> Perhaps too early. Perhaps should only be considered once Signet is more stable/mature
+17:27:26 <wumpus> wow i got it to validate
+17:29:54 <wumpus> michaelfolkson: the consensus seems to be that new testnets will simply use testnet's parameters
+17:35:39 <michaelfolkson> wumpus: Are there any parameters (descriptors, HD wallet, network etc) where this could pose problems? I guess it only gets complicated if the user is switching between testnet and signet
+17:36:01 <michaelfolkson> And presumably not many will be doing that
+17:36:50 <michaelfolkson> (regularly switching back and forth I mean)
+17:36:51 <luke-jr> michaelfolkson: signet is for testing only. any problems, you get to pick up pieces ;)
+17:37:33 <luke-jr> user is assumed to know what he is doing
+17:39:37 <michaelfolkson> luke-jr: I guess... would still be nice to help them avoid unnecessary gotchas perhaps
+18:05:33 <achow101> wumpus: nice! does it rely on openssl for the validation?
+18:06:19 <wumpus> achow101: it uses oscrypto.asymmetric, no idea what that uses internally
+18:06:38 <achow101> can you update the gist?
+18:07:45 <wumpus> sure
+18:12:13 <wumpus> achow101: updated, note that it doesn't verify the intermediate certificate chain yet, only the final signatures on the SignerDatas
+18:12:27 <achow101> great
+18:14:34 <wumpus> I tried to use certvalidator to do that, but it gets into problems, even when manually providing the sorted certificate chain to the path validator it barks on some apple-specific extension *shrug*
+18:16:03 <wumpus> it's cool to find so much code that *almost* does what i want but is just that little bit off
+18:50:24 <wumpus> ok, updated gist again, it can now optionally validate the certificate chain (however, this required a one-line patch to certvalidator unfortunately)
+18:54:30 <sipa> awesome
+18:55:17 <jonasschnelli> shall I try to gbuild and detach-sign 20638?
+18:56:03 <jonasschnelli> or are you guys in the middle of fixing the internet?
+18:57:41 <sipa> #20638
+18:57:43 <gribble> https://github.com/bitcoin/bitcoin/issues/20638 | build: Fix macOS code signing by pre-allocating space for the code signature during gitian build by achow101 · Pull Request #20638 · bitcoin/bitcoin · GitHub
+18:57:50 <sipa> jonasschnelli: yeah, try please
+18:59:14 <wumpus> jonasschnelli: i guess we're working on a tool that checks the signature (i wrote the part that validates the CMS envelope, achow101 the part that checks hashes against the binary), this doesn't replace or delay #20638
+18:59:15 <gribble> https://github.com/bitcoin/bitcoin/issues/20638 | build: Fix macOS code signing by pre-allocating space for the code signature during gitian build by achow101 · Pull Request #20638 · bitcoin/bitcoin · GitHub
+19:00:24 <achow101> wumpus: are you sure that it's validating the right thing? the data being passed into verify is more than just the hash of the CodeDirectory
+19:00:32 <achow101> it also seems like it hashes the data too
+19:01:12 <wumpus> I'm pretty sure it validtes the right thing, the SignerInfos contain signed_attrs that has the list of hashes
+19:01:50 <wumpus> my script doesn't validate the actual hashes against the binary of course
+19:01:59 <achow101> right, that's the part I'm adding to it
+19:02:27 <sipa> do you know where to find the page sizes used?
+19:02:43 <achow101> i'd be surprised if the verify is able to pull out the hashes from the "signed_attrs" because that seems like some apple specific stuff
+19:02:51 <achow101> sipa: it's embedded in CodeDirectory
+19:02:57 <achow101> or do you mean in the source?
+19:04:10 <sipa> achow101: just wondering if you can account for that (so that it'd keep working if a different page size is used at some point)
+19:04:22 <achow101> yep, definitely accounting for that
+19:04:48 <sipa> wumpus, achow101: easy to test if it's validating the right thing; if you damage the signature, does it fail?
+19:05:08 <sipa> or better, damage the message being signed
+19:06:36 <wumpus> to get out your hashes data you need for attr in signerinfo['signed_attrs']: if attr['type'].native == SEC_OID_APPLE_HASH_AGILITY_V2: print(attr['values'][0].contents)
+19:07:27 <wumpus> that gets the byte data, which i guess is simply concatenated hashes
+19:08:22 <wumpus> it can extract everything, it's of no help parsing it of course
+19:10:46 <achow101> there's a field named "message_digest" that I'm trying to grab
+19:10:55 <achow101> that's not an apple specific thing apparently
+19:11:20 <achow101> apparently the hash is in the sig 3 times in 3 different fields
+19:12:22 <wumpus> attr['type'].native == 'message_digest'
+19:12:40 <achow101> also, oscrypto uses openssl in the backend
+19:12:51 <wumpus> yes it seems so, on linux
+19:14:03 <jonasschnelli> achow101: 6b2c9ac15da01cc4fa3951059fdf44c4eebd432288af6691ef94604f601b9ab9  bitcoin-6753b74195d8-osx-unsigned.tar.gz
+19:14:59 <wumpus> in any case if you can find something else that does the "rsa_pkcs1v15_verify" i guess it'd be straightforward to replace
+19:15:57 <wumpus> sipa: yes, damaging either the signature or data makes it fail
+19:16:12 <jonasschnelli> bad new
+19:16:14 <jonasschnelli> +s
+19:16:28 <jonasschnelli> dist/Bitcoin-Qt.app: invalid or unsupported format for signature
+19:16:40 <jonasschnelli> when calling ./detached-sig-create.sh -s "Bitcoin"
+19:16:43 <jonasschnelli> ^ achow101 
+19:16:47 <sipa> ugh
+19:16:52 <achow101> eh?
+19:16:55 <achow101> damnit
+19:17:01 <sipa> it detects that too much space was added?
+19:17:09 <jonasschnelli> probably
+19:17:19 <sipa> or that it has too much space which isn"t 0x2000 aligned?
+19:17:20 <achow101> no, it tries to parse existing signatures
+19:17:26 <sipa> oh
+19:17:28 <achow101> it's all 0's, so obviouslyu it doesn't parse
+19:17:46 <achow101> I thought the -f option we give it ignores that
+19:19:48 <jonasschnelli> The file has a MP_EMPTY_SPACE of size 8, then MP_CODE_SIG with size 256208
+19:20:26 <jonasschnelli> achow101: -f option?
+19:20:37 <achow101> --force
+19:20:47 <sipa> what binary is called that fails?
+19:21:20 <jonasschnelli> sipa: I ran  ./detached-sig-create.sh but I guess the one that matter is the dist/Bitcoin-Qt.app/Contents/MacOS/Bitcoin-Qt
+19:21:29 <jonasschnelli> achow101: but your PR doesn't add --force or -f
+19:21:37 <achow101> it's already there
+19:21:42 <achow101> look at the codesign command in detached-sig-create
+19:21:43 <sipa> jonasschnelli: i mean what tool is called that gives that error
+19:21:56 <jonasschnelli> let me look...
+19:22:08 <sipa> is it codesign or something else
+19:22:35 <jonasschnelli> set -x tells me: + codesign -f --file-list sign.temp/signatures.txt -s Bitcoin dist/Bitcoin-Qt.app
+19:22:52 <achow101> it's codesign
+19:23:40 <jonasschnelli> stupid question: why can't we just use the open source variant of codesign (if that exists)? to match codesign_allocate?
+19:23:41 <achow101> mmm, what if we cut off the allocated space?
+19:24:16 <achow101> jonasschnelli: there's no open source variant of codesign. codesign also requires codesign_allocate to be signed by apple, so we can't use the open source variant of that either
+19:24:24 <sipa> jonasschnelli: codesign only accepts apple-signed versions of codesign_allocate
+19:24:39 <achow101> "If the CODESIGN_ALLOCATE environment variable is set, it identifies a substitute codesign_allocate tool used to allocate space for code signatures in Mach-O binaries. This is used by Xcode SDK distributions to provide architectural support for non-native platforms such as iPhones.
+19:24:39 <achow101>      The system will not accept such substitutes unless they are specially signed (by Apple)."
+19:24:40 <jonasschnelli> hmm.. apple style again
+19:25:01 <sipa> we can also try patching our codesign_allocate to roubd to 0x2000
+19:25:17 <sipa> it's a bit more brittle, but i don't see how it can fail
+19:28:33 <jonasschnelli> should we also file a bug at apples issue tracker for a long term fix of this?
+19:29:08 <achow101> they have one?
+19:29:57 <achow101> hmm, what if we put in an empty SuperBlob?
+19:35:15 <achow101> jonasschnelli: if you do "printf "\xfa\xde\x0c\xc0" | dd of=dist/Bitcoin-Qt.app/Contents/MacOS/Bitcoin-Qt bs=1 seek=26391600 count=4 conv=notrunc" and then try to sign, does it work?
+19:35:28 * jonasschnelli doing...
+19:36:09 <jonasschnelli> still getting: dist/Bitcoin-Qt.app: invalid or unsupported format for signature
+19:36:39 <achow101> darn
+19:37:33 <jonasschnelli> what if we overwrite the bytes with an "valid" signature we extract from a successful signing?
+19:38:06 <bitcoin-git> [bitcoin] sipa opened pull request #20644: Add patch to make codesign_allocate compatible with Apple's (master...202012_codesign_allocate_segalign) https://github.com/bitcoin/bitcoin/pull/20644
+19:38:25 <sipa> jonasschnelli: can you try that? ^
+19:38:30 <sipa> (entirely untested)
+19:38:34 <achow101> jonasschnelli: would probably work
+19:38:36 <jonasschnelli> okay.. I'll clear the cache and run it
+19:39:07 <jonasschnelli> achow101: I mean you could probably replace the zero signature (the allocation) with the largest signature you find in 0.12
+19:39:38 <jonasschnelli> maybe the tool only validates the header or so,.. so combining with the allocation hack might work?
+19:39:47 <jonasschnelli> trying sipa patch now
+19:40:08 <achow101> with the -f option, codesign will only warn if the existing sig is invalid. but I guess it needs to be properly formatted first
+19:40:13 <achow101> maybe not even warn
+19:40:35 <achow101> so you could try to apply the rc3 sig to the pr's build and then sign that
+19:41:09 <jonasschnelli> achow101: what does codesign_allocate do with the existing sig? Just expand?
+19:41:15 <jonasschnelli> (I mean in your PR)
+19:41:19 <achow101> yes
+19:41:29 <jonasschnelli> that could work...
+19:41:40 <achow101> wumpus: huh, I guess it does sign the whole "signed_attrs" thing and not just the message digest as I previously thought
+19:41:41 <jonasschnelli> But how would I apply the sig?
+19:42:01 <achow101> run detached-sig-apply.sh locally
+19:42:34 <jonasschnelli> yes... I could try that
+19:44:44 <sipa> my PR doesn't work
+19:44:46 <sipa> fixing
+19:46:30 <jonasschnelli> achow101: can I take a unsigned.tar.gz from master,... manually apply the sig (detached-sig-apply.sh) on linux, execute your patch ${CODESIGN_ALLOCATE} -i ${BINARY_RESULT} -a x86_64 ${SIG_SIZE_EST} -o ${BINARY_RESULT} and then try to sign on OSX?
+19:46:40 <jonasschnelli> without gitian at all?
+19:46:50 <jonasschnelli> I can take the same cc_tools (form the cache)
+19:47:13 <achow101> to test, the sig creation, yes
+19:47:27 <jonasschnelli> sipa: so 6e9f0fa7f7ce95cc4ddf0e5cc4c49ab75361efe7 is it?
+19:48:19 <sipa> jonasschnelli: yup
+19:48:43 <sipa> unfortunately, this working isn't a guarantee it will always work
+19:48:56 <sipa> because the build may randomly be 0x2000 aligned
+19:49:12 <jonasschnelli> sipa: could we detect this easly?
+19:49:28 <jonasschnelli> (well,... wumpus verification tool would)
+19:49:28 <achow101> jonasschnelli: is there some kind of dev testing code signing cert? I'd like to be able to test this stuff
+19:49:50 <jonasschnelli> achow101: sure. I can try to make you one
+19:50:04 <achow101> There's no apple default?
+19:50:13 <jonasschnelli> I don't know
+19:50:31 <achow101> ah, i'll look into it later
+19:50:35 <jonasschnelli> I guess if I hand you out a different certificate, end uses would have no plan/idea to differenciate those
+19:50:52 <achow101> yeah
+19:51:00 <sipa> you won't have a certificate chain leading back to apple
+19:51:32 <sipa> or perhaps one which doesn't convey codesigning rights
+19:52:25 <achow101> I wouldn't be surprised if apple didn't let you sign with such a cert
+19:52:56 <jonasschnelli> sipa: so your cctools patch is only relevant for the signing step? I don't need to rebuild the actual unsigned release build?
+19:53:14 <jonasschnelli> it only affects detached-sig-apply.sh, right?
+19:53:18 <achow101> yes
+19:54:02 <sipa> jonasschnelli: right
+19:54:59 <achow101> ah, there's instructions for a self signed cert. this may work
+19:55:55 <jonasschnelli> but! gitian-osx-signer.yml does not build the depends? So I need to clear the cache and do the release build anyways
+19:56:11 <sipa> ah right
+19:56:29 <sipa> you need it because the signing step uses the binaries produced in the unsigned build step
+19:56:38 <jonasschnelli> yes
+19:57:42 <sipa> ugh
+19:57:44 <sipa> my patch fails
+19:58:08 <sipa> sorry i will test this more and get back
+19:58:15 <jonasschnelli> sipa: sure. No hurry
+20:04:24 <achow101> at this point it feels like the long term solution is to write our own codesigning tool
+20:06:07 <sipa> sounds like you're well on the way to do that :)
+20:06:18 <sipa> if you have a tool that can verify signatures, signing doesn't sound too far away
+20:06:41 <achow101> signing is probably 2 orders of magnitude harder than verification
+20:07:00 <achow101> the current unknown things being how to generate Info.plist, CodeResources file, and the internal requirements blob
+20:07:56 <jonasschnelli> achow101: fatal error: /home/jonasschnelli/bitcoin-depends2/depends/x86_64-apple-darwin20/native/bin/x86_64-apple-darwin20-codesign_allocate: size for '-a x86_64 258611375' not a multiple of 16
+20:08:08 <sipa> round up to a multiple of 16
+20:08:19 <jonasschnelli> stat -c %s signed-app/Bitcoin-Qt.app/Contents/MacOS/Bitcoin-Qt 
+20:08:23 <jonasschnelli> -> 26698160
+20:08:27 <achow101> oh, I totally forgot about that didn't I
+20:09:02 <jonasschnelli> ((((26698160 / 4096) + 1) * 32) + 50000) == 258611375
+20:09:21 <sipa> use 51200 instead of 50000
+20:09:27 <sipa> 50*1024
+20:09:32 <sipa> or so
+20:09:36 <jonasschnelli> can I round up to 258611376?
+20:09:48 <jonasschnelli> 26698160 to
+20:09:48 <jonasschnelli> 258611376
+20:09:52 <jonasschnelli> ahm.. no
+20:10:03 <sipa> how do i see files inside lxc?
+20:10:10 <jonasschnelli> lxc-attach
+20:10:41 <sipa> hmm?
+20:11:06 <sipa> my build failed and it created a file with the rejected patch description
+20:11:11 <jonasschnelli> sudo lxc-attach -n gitian -f var/lxc.config
+20:11:20 <jonasschnelli> (and you should get a shell of your lxc container)
+20:11:33 <jonasschnelli> make sure you are in the gitian-builder dir
+20:11:52 <sipa> 1095 failed to get init pid
+20:12:02 <jonasschnelli> oh.. dunno
+20:12:26 <jonasschnelli> sudo lxc-start -n gitian -f var/lxc.config   (maybe that first)
+20:12:44 <sipa> thanks, works!
+20:16:25 <sipa> it just fails to apple the patch
+20:16:28 <sipa> that makes no sense
+20:16:51 <achow101> seems to be very apple-y
+20:17:15 <sipa> lol
+20:17:19 <sipa> that was a typo
+20:17:23 <jonasschnelli> achow101: still getting dist/Bitcoin-Qt.app: invalid or unsupported format for signature
+20:18:00 <jonasschnelli> (when manually apply the signature on linux with /detached-sig-apply.sh, adding the codesign_allocate thing and trying to sign again
+20:18:33 <achow101> do codesign_allocate first then detached sig apply?
+20:18:47 <jonasschnelli> no.
+20:18:51 <achow101> codesign_allocate might be overwriting the sig with 0s
+20:23:23 <jonasschnelli> achow101 the other way around work for signing...
+20:23:37 <jonasschnelli> (I mean for successful signing on my mac)
+20:23:43 <achow101> yay
+20:23:50 <jonasschnelli> dist/Bitcoin-Qt.app: replacing existing signature
+20:24:00 <achow101> this is such a stupid workaround
+20:24:37 <jonasschnelli> shall I try to use this detached signature to build the release?
+20:24:38 <achow101> to be clear, you did codesign-allocate with the overestimate, applied some other signature, then signed
+20:24:58 <achow101> yes, try that
+20:25:12 <jonasschnelli> yes...
+20:25:29 <jonasschnelli> I did: /home/jonasschnelli/bitcoin-depends2/depends/x86_64-apple-darwin20/native/bin/x86_64-apple-darwin20-codesign_allocate -i dist/Bitcoin-Qt.app/Contents/MacOS/Bitcoin-Qt -a x86_64 258611376 -o dist/Bitcoin-Qt.app/Contents/MacOS/Bitcoin-Qt
+20:25:46 <jonasschnelli> tar -czf bitcoin-0.21.0rc3-osx-unsigned.tar.gz ./
+20:26:04 <jonasschnelli> ./detached-sig-apply.sh bitcoin-0.21.0rc3-osx-unsigned.tar.gz ../bitcoin-detached-sigs/osx (<--- the git repo for the signatures)
+20:26:23 <sipa> ok it seems copy-pasting the "git diff" output introduced some space/tab changes...
+20:26:29 <achow101> jonasschnelli: awesome
+20:26:37 <jonasschnelli> let me 2bl check first
+20:27:49 <jonasschnelli> Yes. I think I have done that correctly
+20:28:19 <jonasschnelli> I mean I can just try to apply this signature I created on my mac no on linux with  ./detached-sig-apply.sh
+20:28:23 <jonasschnelli> right?
+20:28:27 <jonasschnelli> no need for gitian
+20:28:46 <sipa> i believe so
+20:28:55 <achow101> yea
+20:34:31 <sipa> jonasschnelli: ok gitian manages to compile native_cctools with my patch now
+20:34:48 <jonasschnelli> The dbl-signing approach seems not to work
+20:34:59 <sipa> if you want to try (if the other approach works, also fine of course)
+20:35:11 <achow101> jonasschnelli: how so?
+20:35:22 <jonasschnelli> What I did:
+20:35:50 <jonasschnelli> 1. I replace the signature in the detached-signtaure local repo with the one I just successfully did on my mac (after codesign_allocate on linux
+20:36:12 <jonasschnelli> 2. on linux, I executed      ./detached-sig-apply.sh bitcoin-0.21.0rc3-osx-unsigned-2.tar.gz ../bitcoin-detached-sigs/osx
+20:36:27 <jonasschnelli> (bitcoin-0.21.0rc3-osx-unsigned-2.tar.gz is from the rc3 release, unsigned, untouched)
+20:36:42 <jonasschnelli> (../bitcoin-detached-sigs/osx hold the new signature)
+20:37:04 <jonasschnelli> then downloaded signed-app/Bitcoin-Qt.app to my mac
+20:37:04 <achow101> jonasschnelli: for the final apply, you need to use the one that had the codesign-allocate and bad sig thing
+20:37:15 <jonasschnelli> achow101: ah... 
+20:37:19 <jonasschnelli> okay.. let me try that
+20:38:50 <jonasschnelli> achow101: still getting /Users/jonasschnelli/Desktop/Bitcoin-Qt.app: invalid Info.plist (plist or signature have been modified)
+20:39:08 <jonasschnelli> Maybe I did something wrong...
+20:39:17 <jonasschnelli> let me upload some files so you can test it
+20:40:45 <achow101> you started with the original rc3?
+20:40:51 <jonasschnelli> https://bitcoin.jonasschnelli.ch/bitcoin-0.21.0rc3-osx-unsigned-dbl-sign.tar.gz   (<--- the 1. codesign_alloc, apply rc3 sig)
+20:43:00 <jonasschnelli> https://bitcoin.jonasschnelli.ch/signature-osx-dbl-sign.tar.gz (<--- the output from detach-sig-create on my mac which run successful on the output above)
+20:46:05 <sipa> jonasschnelli: ok, gitian unsigned build with my patch works (which doesn't mean much, aS the codesign_allocate tool hasn't been invoked)
+20:46:32 <achow101> jonasschnelli: somehow the Info.plist hash doesn't match.
+20:46:58 <jonasschnelli> sipa: okay... I try that asap
+20:47:16 <achow101> jonasschnelli: I'm going to fixup my pr and I think we should try again from scratch
+20:47:25 <jonasschnelli> achow101: yes. Lets do that.
+20:47:38 <jonasschnelli> I think I mixed up your PR with rc3 (different version numbers)
+20:47:44 <achow101> possible
+20:48:52 <jonasschnelli> okay.. gbuilding a4118c6e200e02e7560f8bc213697aa2909d95b1
+20:57:24 <jonasschnelli> I can't use the rc3 sig for the cctool patch test,.. since it's master now and has different version numbers.
+20:57:30 <jonasschnelli> So trying to sign independent
+20:58:30 <jonasschnelli> I hoped by deleting the cctools only in the cache, I can avoid rebuilding the whole dependencies.... but it looks like it builds everything again
+21:02:01 <jonasschnelli> I have to continue tomorrow (10pm here,... will start again in 11h)...
+22:06:11 <achow101> updated wumpus's script to do hash checking https://gist.github.com/achow101/fef2415d99965de66ac083b54b83df6e
+22:37:35 <bitcoin-git> [bitcoin] jonatack opened pull request #20646: p2p: do not disconnect post-verack sendaddrv2 on signet (master...signet-keep-post-verack-sendaddrv2-peers) https://github.com/bitcoin/bitcoin/pull/20646
+23:07:14 <achow101> sipa: does your pr gitian build? I have a self signed cert so I can test codesigning now
+23:13:37 <sipa> achow101: yes
+23:13:56 <sipa> i did a gitian build of the unsigned stage myself

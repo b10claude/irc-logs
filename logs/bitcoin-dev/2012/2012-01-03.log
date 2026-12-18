@@ -1,0 +1,1704 @@
+00:00:21 <sipa> seems it's indeed the other way around
+00:01:05 <sipa> but that still doesn't make sense
+00:02:16 <sipa> as the original code was correct, in that case
+00:03:19 <gmaxwell> Might if have been one of the _other_ callers that was wrong?  I mean, I don't know that I saw proof that dnsseed was the cause of the deadlock, only that it was stuck at the same time.
+00:03:59 <sipa> it's always this way
+00:04:35 <gmaxwell> e.g. AddressCurrentlyConnected calls addrdb.WriteAddress while holding cs_mapAddresses.
+00:05:42 <sipa> damn, i was only checking calls to AddAddress
+00:05:48 <sipa> i'm too tired for this now
+00:06:54 <gmaxwell> sorry, I'd try to fix it but I have basically no mental model about any of the locking in bitcoin. I ignored it while reading the code. I am absolutely I'd be a completely liability touching any of this code.
+00:33:37 <sipa> gmaxwell: care to try once more? 6ceeb3e
+00:34:07 <sipa> i found two places where database locking occurred inside the mapaddresses cs
+00:40:17 <gmaxwell> okay!
+00:42:31 <gmaxwell> oh hey, I see it concurrently adding addresses while getting blocks now, don't think it did that before.
+00:43:19 <sipa> may well be, i shrank the critical sections
+00:44:24 <gmaxwell> survived 6 restarts so far.
+00:50:36 <gmaxwell> sipa: okay, so I added a sleep(30) right above the loopkup in dnsseed.. and now I don't see any AddAddress while it's waiting on it.. but it's still happily connected to its peer and working.
+00:50:58 <gmaxwell> sipa: this is less bad then getting stuck, but I think its still not the right behavior unless lookup can't block.
+00:50:59 <sipa> that's to be expected
+00:51:02 <gmaxwell> (for long)
+00:51:23 <sipa> wait
+00:51:29 <gmaxwell> sipa: we don't want nodes with screwed up dns behaving any worse due to dnsseed...
+00:52:09 <sipa> there is no locking going on at all, the line above Lookup()
+00:52:29 <gmaxwell> sipa: oh. wtf.
+00:52:36 <gmaxwell> why am I not seeing AddAddress then?!
+00:52:41 <sipa> if you don't see any AddAddress happening, sure that you're not expecting AddAddress'es from thr dns seeds?
+00:53:25 <sipa> Sleep(30) means 30ms by the way
+00:53:37 <CIA-100> bitcoin: p2k * r794e23d73337 ecoinpool/ (3 files in 2 dirs): Web Frontend Bugfix http://tinyurl.com/74pomgm
+00:54:04 <gmaxwell> sipa: sleep not Sleep?
+00:54:28 <sipa> sleep(30) is 30s :)
+00:54:40 <gmaxwell> Yes. I'm sleep(30). Intentionally. :)
+00:54:46 <sipa> let me try myself
+00:54:59 <gmaxwell> I have a peer, I'm getting blocks from it. So I expect to get addresses from it.
+00:55:41 <gmaxwell> I've synced up 130 blocks by the first time AddAddress runs (I assume thats when the 30 second timer runs out).
+00:55:55 <sipa> i see AddAddress'es all righgt
+00:56:07 <sipa> while the dns thread is blocked on a sleep above Lookup
+00:56:41 <gmaxwell> hm. Am I misremebering the protocol? I thought it exchanged addresses before doing anything else?
+00:56:54 <sipa> it sends a getaddr very early, yes
+00:57:06 <sipa> but the reply may come not that early
+00:57:18 <sipa> iirc
+00:57:36 <sipa> i added a sleep(1000), and i am seeing new addresses and connections being made
+00:57:54 <gmaxwell> I'm trying something like that now.
+00:58:56 <gmaxwell> I'm not... odd.
+00:59:04 <sipa> wait a bit?
+00:59:18 <sipa> maybe the addresses your peer knows, are already in your addr.dat ?
+00:59:36 <gmaxwell> no, blowing away addr.day at every startup.
+00:59:52 <gmaxwell> killall -9 bitcoind ; sleep 1 ; killall -9 bitcoind ; rm -Rf ~/.bitcoin/ ; mkdir ~/.bitcoin ; cp bitcoin.conf ~/.bitcoin/bitcoin.conf ; ./bitcoind ; tail -f ~/.bitcoin/debug.log
+01:00:24 <gmaxwell> hm. maybe some --connect behavior I'm unaware of.
+01:00:47 <gmaxwell> ah
+01:00:49 <gmaxwell> there it goes..
+01:01:09 <gmaxwell> happened at block height 500.. I guess it processed it after the getblocks
+01:01:15 <gmaxwell> yippie
+01:01:23 <gmaxwell> sipa: Your code is perfect. Ship it.
+01:02:11 <BlueMatt-mobile> Still havent fixes that deadlock?
+01:02:22 <gmaxwell> BlueMatt-mobile: sipa fixed it.
+01:02:35 <BlueMatt-mobile> Without Sleep?
+01:02:37 <gmaxwell> BlueMatt-mobile: or at least, changed it into something I can't reproduce. :P
+01:03:06 <gmaxwell> yea, restarted it 20 times without the sleep in there... no deadlocks.
+01:03:16 <gmaxwell> And with the sleep in there it behaves okaydokie.
+01:03:28 <sipa> i made three critical blocks for cs_mapAddresses smaller, so concurrency should have improved as well
+01:03:45 <BlueMatt-mobile> Fair enough
+01:03:46 <gmaxwell> sipa: it appears to be _clearly_ faster, yes.
+01:03:54 <sipa> noticably? nice
+01:04:22 <BlueMatt-mobile> (as long as you arent hacking around with Sleep to fix deadlocks...)
+01:04:39 * BlueMatt-mobile was reading oo
+01:04:44 <gmaxwell> BlueMatt-mobile: nah, the purpose of the sleep stuff was to simulate slow/unresponsive dns to make sure it wasn't getting stuck there.
+01:04:51 <BlueMatt-mobile> logs, saw sleep and was concerned
+01:05:09 <BlueMatt-mobile> Oh ok, yea didnt think so
+01:05:18 <gmaxwell> One of sipas patches did.
+01:07:38 <CIA-100> bitcoin: Pieter Wuille master * ra75d706 / src/net.cpp : Fix some address-handling deadlocks ... https://github.com/bitcoin/bitcoin/commit/a75d7066b824eb1e70fb5b0e0e7c3c122e00c4b6
+01:07:38 <CIA-100> bitcoin: Pieter Wuille master * r4231eb2 / src/net.cpp : Merge pull request #738 from sipa/dnsseed-fix ... https://github.com/bitcoin/bitcoin/commit/4231eb217ca06e93cfb0875924b4383f92baf134
+01:09:50 <gmaxwell> luke-jr: ^ thats a bug fix that should probably be pulled into whatever stable versions you have (at least after it seasons in head for a bit)
+01:10:47 <luke-jr> gmaxwell: I'm looking at it now
+01:10:56 <luke-jr> it looks like there's a non-fix tacked on the end of it tho
+01:11:06 <luke-jr> specifically, it looks like it disables DNS seeds if IRC connects
+01:11:42 <sipa> luke-jr: no
+01:11:47 <BlueMatt-mobile> Dnsseed should still run if irc connects
+01:11:54 <sipa> that code was already there, inside the critical block
+01:12:00 <BlueMatt-mobile> Irc sucks and should be phased out...
+01:12:00 <sipa> and it is about the hard-coded seeds, not dns seeds
+01:12:06 <gmaxwell> Are you just mistaking an indenting change?
+01:12:18 <sipa> it's a code-move-and-indent
+01:12:20 <luke-jr> ah
+01:12:26 <luke-jr> ok nm
+01:13:07 <sipa> except for increasing concurrency a bit, there should be no functional changes
+01:13:18 <luke-jr> k
+01:13:40 <luke-jr> I'll push to 0.4.x for now, and merge up to 0.5.0.x and 0.5.x later
+01:13:46 <CIA-100> bitcoin: Pieter Wuille 0.4.x * rb52b6f2e3801 bitcoind-stable/src/net.cpp: Fix some address-handling deadlocks http://tinyurl.com/6w9eqyx
+01:16:27 <gmaxwell> Can CIA be made to report issue creation in here?
+01:16:46 <BlueMatt-mobile> No afaik
+01:16:58 <BlueMatt-mobile> Though an rss bot could pretty easily
+01:17:36 <BlueMatt-mobile> (Github private feed following bitcoin/bitcoin)
+01:18:23 <luke-jr> gmaxwell: great idea, but no thanks to GitHub
+01:56:47 <luke-jr> sigh, bzr really does have a much saner design
+02:33:09 <gmaxwell> sipa: so on tmpfs on the same system, the keypool fill takes 15 seconds.. so thats still insanely slow, but a big improvement from almost 40.
+02:39:13 <jrmithdobbs> gmaxwell: w/e, i just had to wait for 1.44M to write at 17K/s I don't want to hear you're whining about slow
+02:39:16 <jrmithdobbs> ;p
+02:40:02 <taipres> heh
+03:09:51 <Acciaio> hi all,how can I autenticate to mtgox api? example found here -> https://mtgox.com/api#Authentication dont work  :-(
+03:11:36 <pumpkin> #mtgox
+03:15:32 <Acciaio> #mtgox :Cannot join channel (+r) - you need to be identified with services
+03:15:46 <Acciaio> :-(
+03:16:19 <pumpkin> then register and then identify :) it takes a couple of minutes
+03:21:17 <Acciaio> where I have to register? on mtgox? I have an account on mtgox and how can i identify?
+03:37:32 <nanotube> Acciaio: with nickserv. ,,(sl freenode nickserv registration)
+03:37:33 <gribble> http://freenode.net/faq.shtml | ? Just plug your nickserv ... the one you've got registered use ...
+03:45:44 <Joric> guys do you mind
+03:46:00 <Joric> check out this private key 5KFKMNB2P989YqLZKoWGLNdFvMPA2K7x3GY6cWiF1jGCGKDuvq
+03:46:22 <Joric> the address should be 1DrGossc3QidjzgDXzveCAQGiPWsoiDZ8C
+03:46:42 <Joric> neither pywallet nor bitaddress.org won't understand this key
+03:47:01 <Joric> it might be something with base58 padding? i can't tell
+03:47:56 <Joric> nevermind it was just a typing error
+03:48:05 <rjk2> lol
+03:48:10 <rjk2> sorry you can't use it now
+03:48:14 <rjk2> :p
+03:49:34 <Joric> meh 400 btc you can have it
+03:50:05 <Joric> price falls anyway
+03:55:33 <finway> So, No OP_EVAL, and no 15th Jan deadline ?
+04:35:55 <AlonzoTG> om
+04:36:18 <AlonzoTG> I just tried to build bitcoin yet again, same error I've been getting for many many months now: headers.h:39:20: fatal error: db_cxx.h: No such file or directory
+04:36:22 <AlonzoTG> =|
+04:36:53 <AlonzoTG> << gentoo linux; Yes, I have the correct library, Yes it's in a perfectly reasonable location, NO, bitcoin still doesn't have a build system that can find it.
+04:41:45 <gmaxwell> AlonzoTG: Bitcoin has a makefile, not an automatic buildsystem. If you can't handle modifying it for your system, then perhaps you shouldn't be using gentoo.
+04:42:26 <gmaxwell> And I seem to recall that you didn't, in fact, have the correct versions of the db-cxx headers when we last spoke.
+05:04:39 <luke-jr> AlonzoTG: emerge bitcoind
+05:04:55 <luke-jr> gmaxwell: there should be no need to modify the makefile anymore
+05:05:13 <luke-jr> gmaxwell: also, his problem is not Gentoo-specific, but occurs in most distros
+05:05:33 <luke-jr> (because bdb++ headers are not in the default include path)
+06:09:53 <gribble> New news from bitcoinrss: TheBlueMatt pushed to master at bitcoin/gitian.sigs
+06:14:40 <SomeoneWeird> heh
+06:15:01 <BlueMatt> ;;bitcoinrss
+06:15:01 <gribble> TheBlueMatt pushed to master at bitcoin/gitian.sigs <https://github.com/bitcoin/gitian.sigs/compare/33e5c35329...70b232f00d>
+06:17:56 <nanotube> BlueMatt: i've changed config, so now the announcements will include url
+06:18:09 <BlueMatt> nice
+06:18:18 <BlueMatt> thanks nanotube
+06:18:49 <nanotube> np. let's see how it works out :)
+06:25:03 * BlueMatt -> bed
+06:44:19 <gmaxwell> so... ltrace is interesting.
+06:44:37 <gmaxwell> I set bitcoin to generate 1000 new keys then quit, ran it in ltrace:
+06:44:37 <gmaxwell>  92.01 1969.537721      280121      7031 mlock
+06:44:38 <gmaxwell>   1.23   26.424516         533     49547 pthread_mutex_lock
+06:44:53 <gmaxwell> ------ ----------- ----------- --------- --------------------
+06:45:01 <gmaxwell> % time     seconds  usecs/call     calls      function
+06:49:03 <gmaxwell> commenting out all mlock in the source makes it ~instantly fast.
+06:49:15 <gmaxwell> jesus christ that was a pain in the ass to figure out.
+06:49:20 <gmaxwell> oprofile sees nothing there.
+06:49:32 <gmaxwell> valgrind/callgrind sees nothing (unsurprising)
+06:49:47 <gmaxwell> strace saw nothing (I'm not sure why).
+06:50:16 <gmaxwell> but ltrace sees it. mlock is #@$@# expensive, I assume because it has to twiddle the page tables then flush the tlbs.
+06:50:37 <Diablo-D3> what are we doing?
+06:50:53 <luke-jr> gmaxwell: in case you missed it, someone informed me that bitcoind mlocks *everything*
+06:51:09 <Diablo-D3> who the fuck uses locks goddamnit
+06:51:24 <Diablo-D3> no, luke just steals the namecoins
+06:51:28 <gmaxwell> luke-jr: it does?
+06:51:37 <luke-jr> gmaxwell: apparently
+06:51:51 <Diablo-D3> I dont really doubt it
+06:52:01 <Diablo-D3> DURR HURR, WE HAVE THREADS, LETS USE LOCKS
+06:52:01 <luke-jr> gmaxwell: some Linux security framework complains about it mlocking too much, is how he noticed
+06:52:26 <Diablo-D3> LOCKS LOCKS LOCKITY LOCKS
+06:52:35 <gmaxwell> well doing so is enormously stupendously slow. if you really want all mlocked you do a mlockall(MCL_FUTURE) .. but the program will crash it it can't mlock more.
+06:52:44 <gmaxwell> Diablo-D3: mlock isn't a lock.
+06:52:52 <gmaxwell> Diablo-D3: man mlock
+06:52:56 <Diablo-D3> gmaxwell: its a memory lock
+06:52:58 <Diablo-D3> erg, m lock
+06:53:16 <Diablo-D3> its part of the suite of functions that people think are legitimate to EVER USE
+06:53:36 <gmaxwell> omg
+06:53:41 <gmaxwell> block chain syncup is 1000x faster.
+06:53:47 <SomeoneWeird> hah
+06:54:00 <gmaxwell> seriously, ... what took >3 hours before just finished in 30 seconds.
+06:54:11 <gmaxwell> omg
+06:55:38 * gmaxwell cries because its so beautiful
+06:58:29 <Diablo-D3> 3 HOURS?!
+06:58:33 <Diablo-D3> what the fuck takes 3 hours!
+06:59:07 <gmaxwell> Diablo-D3: syncing part of the blockchain.
+07:01:39 <gmaxwell> synced from zero to 140000 in seven minutes!
+07:02:20 <gmaxwell> (it got somewhat slower after that— I assume because it's doing signature validations again, though its still processing many blocks per second)
+07:02:24 <Rabbit67890> PONG :VERNE.FREENODE.NET
+07:02:31 <Diablo-D3> gmaxwell: wait wait wait
+07:02:33 <Diablo-D3> as in
+07:02:38 <Diablo-D3> downloading the blocks?
+07:02:42 <Diablo-D3> in 7 minutes?
+07:03:02 <gmaxwell> Diablo-D3: yes.
+07:03:09 <Diablo-D3> godfuckingdamnit
+07:03:17 <Backburn> i just host the block chain on my CDN heh
+07:03:19 <gmaxwell> well, the last bit is going to take somewhat longer... it's still going.
+07:03:45 <gmaxwell> Backburn: network speed was never the issue, I've been saying this for months.
+07:04:27 <gmaxwell> (well, fsync is _still_ an issue even with the mlock problem removed, but right now I'm syncing to media that its not a problem on)
+07:05:04 <Diablo-D3> gmaxwell: its better than 9000 fucking hours
+07:05:22 <gmaxwell> only up to 144000 now.
+07:06:06 <Diablo-D3> stil, a total of what, 10 minutes? 15?
+07:06:18 <Diablo-D3> it took me 3 hours to just do about 5000 blocks
+07:07:15 <gmaxwell> Yea, I'll say when its done. Maybe 20 minutes.
+07:08:36 <gmaxwell> anyways.. removing mlock completely isn't an actual solution... (well, it's a workaround esp for nodes that don't deal with private data)
+07:13:54 <gmaxwell> :-/
+07:13:55 <gmaxwell> class CDataStream
+07:13:55 <gmaxwell> {
+07:13:55 <gmaxwell> protected: typedef std::vector<char, secure_allocator<char> > vector_type;
+07:14:18 <gmaxwell> I'm C++ incompetent, is _that_ how everything under the @#$@#$@ sun is ending up mlocking?
+07:18:35 <gmaxwell> BlueMatt: !
+07:20:56 <TuxBlackEdo> not sure if this is the right channel to ask, but anyone here know of/use ga-bitbot?
+07:21:42 <BlueMatt> gmaxwell: was just reading logs, wtf?
+07:21:56 <BlueMatt> gmaxwell: so removing the one mlock call in bitcoin makes chain download 10000x faster?
+07:23:35 <BlueMatt> (sorry, 4 mlock calls)
+07:23:41 <midnightmagic> mlock is being applied to incoming block data, or mlock is being applied to keygen?
+07:23:41 <gmaxwell> COMPLETE SYNC IN 28 minutes!!!
+07:23:50 <BlueMatt> no way in hell
+07:23:54 <gmaxwell> Yep!
+07:24:07 <gmaxwell> midnightmagic: to *
+07:24:30 <BlueMatt> how did it not used to be that fast (before we added encryption?)
+07:24:39 <BlueMatt> also, why is everyone finding bugs in my code today
+07:24:45 <midnightmagic> it makes sense to apply it to private data, else key recovery can retrieve it with swap tricks
+07:24:48 <BlueMatt> also, why are there so many bugs in my code that no one found until today
+07:24:50 <BlueMatt> also, wtf???
+07:25:03 <BlueMatt> midnightmagic: its written to only apply to private data...
+07:25:06 <gmaxwell> Because I started testing again.
+07:25:12 <gmaxwell> I have this effect on code bases.
+07:28:10 <BlueMatt> can anyone duplicate gmaxwell's results?
+07:28:37 <midnightmagic> as luck has it, I am *exactly right now* just raising up a fresh vm and about to compile stock btc on it.
+07:28:49 <midnightmagic> what's the patch
+07:29:21 <BlueMatt> in serialize.h and crypter.cpp, comment out mlock calls
+07:29:28 <BlueMatt> should be a total of 5
+07:29:49 <midnightmagic> k i'll head towards that..
+07:29:52 <BlueMatt> gmaxwell: well heres your damn bug, who the fuck put secure_allocator in CDataStream???
+07:30:06 <BlueMatt> oh, probably for key export...
+07:30:07 <BlueMatt> wtf?
+07:31:04 <gmaxwell> https://people.xiph.org/~greg/omg_go_fast.patch
+07:31:16 <gmaxwell> BlueMatt: thats what I said above!
+07:31:42 <gmaxwell> Keep in mind, that patch just removes all the mlock.. bad for encrypted wallet security.
+07:32:19 <BlueMatt> gmaxwell: what the stuff about CDataStream?
+07:32:21 <midnightmagic> bad for any private data security, including txn
+07:32:26 <gmaxwell> And you're not going to get the _28 minute_ sync unless you're on a fast network and have a fs/media where fsync doesn't hurt.  but it still should be enormously faster. (or at least it is for me even with a slow disk)
+07:32:33 <BlueMatt> midnightmagic: txn are not private...
+07:33:04 <gmaxwell> BlueMatt: see up 23:10 < gmaxwell> class CDataStream
+07:33:07 <midnightmagic> retrieving txn origins would be uncomfortable for someone who expected his swap not to be contaminated with evidence of txn sends..
+07:33:11 <midnightmagic> unenecrypted..
+07:33:14 <BlueMatt> gmaxwell: oh...sorry cant read apparently
+07:33:23 <gmaxwell> midnightmagic: well, that would be exposed already.
+07:33:40 <midnightmagic> where?
+07:33:43 <gmaxwell> midnightmagic: tons of stuff is _not_ mlocked.
+07:34:04 <gmaxwell> There is just enough stuff mlocked to create horiffic performance, but not enough to e.g. hide your addresses.
+07:34:28 <midnightmagic> assumption on my part then.
+07:34:31 <gmaxwell> midnightmagic: e.g. non of the bdb memory is mlocked for sure, plus lots of other stuff.
+07:35:19 <midnightmagic> mm
+07:35:30 <gmaxwell> midnightmagic: if that were a goal, I'm afraid the first step would be to throw out the software and rewrite it all.
+07:36:12 <gmaxwell> (there are allocations all over the @#$@ place, so the only way to do it would be to mlockall(mcl_future) — and that would crash on all systems because we use _far_ too much memory for that)
+07:36:28 <midnightmagic> i guess i'd assumed that similar practices to openssh/et al would be in satoshi's radar. guess he just wanted to get the software written.
+07:36:33 <BlueMatt> midnightmagic: txn are not encrypted in wallet
+07:36:54 <gmaxwell> hm. Res side of bitcoind of 70m now too.
+07:37:15 <gmaxwell> midnightmagic: ssh doesn't hide your identity in memory.. or the hosts you connect to.. only keying data.
+07:38:25 <midnightmagic> no, because there's not a lot of point in hiding a one-hop connection txn, and state must be preserved to help detect host key changes.
+07:39:00 <BlueMatt> gmaxwell: https://github.com/bitcoin/bitcoin/commit/223b6f1b#diff-18
+07:39:05 <BlueMatt> commit that killed it
+07:40:06 <gmaxwell> Thanks, I was just starting to look.. the bitcoin-qt stuff made a @#$@ mess of the history.
+07:40:27 <gmaxwell> oh no, that didn't do it.
+07:40:29 <BlueMatt> why the fuck were any functional changes made in that commit???
+07:40:39 <BlueMatt> it changed to secure_allocator in CDataStream
+07:40:53 <gmaxwell> No it didn't.
+07:40:54 <BlueMatt> oh, nope Im a dumbass
+07:40:55 <Joric> how to get back to old db version? i hate qt
+07:41:04 <gmaxwell> -    typedef vector<char, secure_allocator<char> > vector_type;
+07:41:04 <gmaxwell> +    typedef std::vector<char, secure_allocator<char> > vector_type;
+07:41:07 <BlueMatt> god why can I not focus at all today...
+07:41:37 <gmaxwell> yea, I'm trying to find it, but that commit is off on some crazy branch where Wladimir wrote every line of code.
+07:42:21 <BlueMatt> wait, nope I have that secure_allocator was in a commit by s_nakamoto
+07:42:31 <BlueMatt> (before secure_allocator mlocked)
+07:42:43 <BlueMatt> so its when secure_allocator was changed to mlock
+07:43:52 <gmaxwell> Yea, which is what you did, I guess.
+07:44:00 <BlueMatt> no, that wasnt me
+07:44:05 <BlueMatt> that is when SecureString was added
+07:44:35 <BlueMatt> c1aacf0b
+07:45:03 <gmaxwell> c1aacf0b
+07:45:05 <gmaxwell> yea.
+07:45:05 <BlueMatt> oh, but it was part of the encryption pull
+07:45:08 <BlueMatt> that I wrote...
+07:45:10 <BlueMatt> goddamit
+07:45:25 <BlueMatt> alway my goddamn fault of late it seems...
+07:45:39 <gmaxwell> This is what you get for being productive.
+07:45:48 <gmaxwell> If you were more like me you'd insert no faults!
+07:46:29 <BlueMatt> while you are being productive and benchmarking code, do you feel like benchmarking and faul-testing something Ive been working on?
+07:47:03 <midnightmagic> new machine raised, patch committed, building bitcoind
+07:47:04 <gmaxwell> In any case, options seem to be: write our own malloc() that uses a pre-mlocked arena... and/or seperate off the 'secure_allocator' with a 'really_secure_allocator' which is only used on the the keying material.
+07:47:17 * BlueMatt votes for #2
+07:47:39 * BlueMatt goes to implement
+07:48:31 <gmaxwell> Yea. Thats my preference too.. though, ... seeing how CDataStream works.. meh, it's already a performance problem even without the mlock making it horiffic. (it's creating a LOT of allocator calls)
+07:48:46 <BlueMatt> though can I ask why CDataStream gets secure_allocated to begin with?
+07:49:05 <gmaxwell> I don't know.
+07:49:10 <BlueMatt> dealloc used to clear it, but thats also a waste if we dont need it...
+07:49:48 <gmaxwell> yea, ... well. the code should be carefully audited to make sure private keys never get stored in one (e.g. in the process of signing) I guess.
+07:49:55 <gmaxwell> if not, then I don't think they need to clear.
+07:50:00 <gmaxwell> and yes, that should be a lot faster.
+07:50:13 <BlueMatt> does key export use CDataStream?
+07:50:19 <gmaxwell> But just going back to the old behavior would last least make us no less secure than we were.
+07:50:41 <BlueMatt> not a big deal, Ive got a plane ride to audit tomorrow
+07:51:08 <gmaxwell> probably, but if you're exporting.. you're probably getting that data all over unlocked memory in any case. ::shrugs:: .. though clearing is kinda prudent.. though oy, bad for performance:
+07:51:42 <gmaxwell> ends up freshinging it in cache just to throw it away.
+07:51:54 <midnightmagic> downloading blockchain.
+07:52:03 <midnightmagic> curheight 22k
+07:52:39 <BlueMatt> fix: https://github.com/TheBlueMatt/bitcoin/commit/03f238d86e497315e595f74cc4721a57a4b63dd0
+07:52:47 <BlueMatt> (to be pull-requested after audit)
+07:52:59 <gmaxwell> midnightmagic: 14:20 < gmaxwell> hmph. weird. seeing really slow syncup off the network. Three hours and twenty five minutes and it only made it up to block 36448,  with very low cpu/disk IO the whole time.
+07:53:19 <BlueMatt> CDataStream does not exist in wallet.*, thats a great sign
+07:53:53 <midnightmagic> curheight 43k
+07:55:03 <gmaxwell> midnightmagic: it'll slow down some and become cpu bound at 140k or so. (wherever the highest checkpoint is)
+07:55:54 <gmaxwell> (the code doesn't do ECDSA validation below the highest checkpoint)
+07:57:49 <gmaxwell> BlueMatt: the secure allocator probably need to be changed some too, but its less urgent.
+07:59:23 <gmaxwell> mlock is damn slow (0.28 seconds per call for me, according to ltrace).. that slow enough that its making keypool refill take too darn long.
+07:59:55 <BlueMatt> ok, only place CDataStream needs to be secure: reading wallet.dat in db.*
+08:00:14 <gmaxwell> BlueMatt: why does it need to be secure there?
+08:00:25 <BlueMatt> oh wait, it doesnt
+08:00:29 <gmaxwell> :)
+08:01:11 <gmaxwell> but if only a very few things are mlocking ... we can fix that pretty easily.
+08:01:59 <BlueMatt> https://github.com/bitcoin/bitcoin/pull/740
+08:02:31 <gmaxwell> BlueMatt: we really need to get the jenkins setup performing automated tests.. e.g. having it run a build that times bringing up a new node.
+08:02:51 <BlueMatt> gmaxwell: it does, but the vm is too unreliable to rely on chain download times
+08:03:09 <gmaxwell> It would have caught this.
+08:03:18 <BlueMatt> gmaxwell: it does that exact test...
+08:03:19 <gribble> New news from bitcoinrss: TheBlueMatt opened pull request 740 on bitcoin/bitcoin <https://github.com/bitcoin/bitcoin/pull/740>
+08:03:32 <BlueMatt> thanks gribble ,,(botsnack)
+08:03:33 <gribble> Forget the snack, just send me some bitcoins at 1MgD6rah5zUgEGYZnNmdpnXMaDR3itKYzU :)
+08:03:45 <midnightmagic> curheight 97k, 30% cpu
+08:03:57 <luke-jr> BlueMatt: that patch would be much nicer if you just typedef std::vector<char> vector_type; :P
+08:04:10 <BlueMatt> luke-jr: yea, but the resulting code wouldnt be
+08:04:18 <luke-jr> yes it would :p
+08:04:21 <BlueMatt> (or would be more standard with other bitcoin code)
+08:04:58 <luke-jr> the typedef means you don't need to change 20 lines if it every changes type
+08:05:15 <luke-jr> actually, that one should probably be a template with a typedef on it
+08:05:18 <BlueMatt> but you are defining std::vector<char>
+08:05:25 <luke-jr> …
+08:05:37 <BlueMatt> meh
+08:06:47 <BlueMatt> luke-jr: changed, happy?
+08:08:21 <gribble> New news from bitcoinrss: TheBlueMatt commented on pull request 740 on bitcoin/bitcoin <https://github.com/bitcoin/bitcoin/pull/740#issuecomment-3337231>
+08:08:21 <gribble> New news from bitcoinrss: luke-jr commented on pull request 740 on bitcoin/bitcoin <https://github.com/bitcoin/bitcoin/pull/740#issuecomment-3337214>
+08:08:26 * BlueMatt -> actually to bed instead of reading irc logs right before going to bed and waking up thanks to gmaxwell's crazyness...
+08:08:33 <luke-jr> :p
+08:08:44 <midnightmagic> crazIness
+08:08:49 * midnightmagic ducks
+08:09:12 * BlueMatt cant spell, especially after a crazy day where his mental facilities have been so far off its not even funny, plus hes tired
+08:09:37 <BlueMatt> (on that subject can someone check my CDataStream grepping?)
+08:09:38 <midnightmagic> BlueMatt should go to sleep and stop worrying about things that can wait until tomorrow. :)
+08:13:54 <midnightmagic> slowing now. 111k
+08:13:55 <gribble> New news from bitcoinrss: gmaxwell commented on pull request 740 on bitcoin/bitcoin <https://github.com/bitcoin/bitcoin/pull/740#issuecomment-3337245>
+08:14:00 <midnightmagic> very very low cpu usage.
+08:14:34 <gmaxwell> midnightmagic: cpu use won't go up until 140xxx
+08:15:26 <gmaxwell> You might just be getting network throughtput bound now with the bigger blocks.
+08:21:24 <gmaxwell> BlueMattBot: alas, your pull doesn't actually build for me.
+08:21:24 <BlueMattBot> gmaxwell you may not issue bot commands in this chat!
+08:24:37 * gmaxwell reminds BlueMattBot of The Second Law.
+08:24:51 <midnightmagic> +1
+08:27:12 <gmaxwell> I'm betting that this mlock fix will also improve the performance I've had with mining..
+08:27:32 <gmaxwell> had some annoyance with bitcoin being unresponsive for a second or so when a new block comes in...
+08:28:10 <midnightmagic> 123k and I am definitely not running into bandwidth issues..  total incoming b/w is like 120k
+08:28:41 <midnightmagic> how big's your mining wallet?
+08:29:50 <gmaxwell> midnightmagic: many inputs.
+08:30:39 <midnightmagic> disk i/o is... 4MB/s and so on..
+08:30:56 <gmaxwell> midnightmagic: well, time to fix the _next_ issue.
+08:30:58 <gmaxwell> :)
+08:30:59 <midnightmagic> 125k, total bog.
+08:31:35 <midnightmagic> when i mine into an empty wallet, i don't have to worry about wallet flushes gumming me up
+08:31:55 <midnightmagic> accidental getinfo by some script i wrote that i never disabled.. etc.
+08:32:22 <gmaxwell> setting up an empty wallet node to mine aagainst was actually what inspired me to setup another node eariler today and I've been finding bugs since then. :)
+08:33:11 <midnightmagic> i only ever noticed the problem because my minin return during the merged-mining initial rush was..  pathetic. like.. 1% of what it should have been.
+08:33:39 <midnightmagic> totally screwed me because i'd calculated in advance what i was going to make a pre-sold them, expecting a crash in the price.
+08:34:05 <gmaxwell> midnightmagic: yea, I expected a crash too.. came much later than expected!
+08:34:18 <midnightmagic> wayyyy later. i didn't understand that at all
+08:34:39 <gmaxwell> I sold a bunnnnch and then it went way up later.
+08:34:46 <midnightmagic> lol
+08:34:56 <midnightmagic> stupid weird namecoin dynamics anyway
+08:37:01 <midnightmagic> kvm is way faster than i expected it to be
+08:37:15 <gmaxwell> midnightmagic: if you get bored of watching that node... undo the patch and nuke it... I'd not expect it to be synced before 12 hours was up. :)
+08:37:25 <gmaxwell> midnightmagic: yea, KVM is fast.
+08:37:33 <midnightmagic> ok, nuking.
+08:37:59 <midnightmagic> need a pristine base for qcow2 branchpoint anyway
+08:39:10 <cjdelisle> on any modernish processor, kvm is essentially native speed
+08:39:10 <gmaxwell> midnightmagic: Did I tell you I'm running p2pool now? I'm quite impressed with it. It's come a long way.
+08:40:04 <midnightmagic> very nice. :) i forget now, the individual payouts are by the individual right?
+08:40:25 <midnightmagic> forrestv isn't doing centralized payouts like i think he used to be?
+08:40:36 <gmaxwell> midnightmagic: Correct. It's eligius style payouts.
+08:40:52 <gmaxwell> The pool uses a merged mining chain to agree on shares for a PPLNS decision.
+08:41:13 <gmaxwell> The coinbase txn pays according to the consensus (and if not, your shares aren't valid for the pool)
+08:41:29 <midnightmagic> i must've asked this before..  how does it stop me from sending along non-solve shares but keeping the winnings for myself?
+08:41:37 <gmaxwell> the merged chain has a mean time of 10 seconds.. so lots of stales on it, but all that matters is your relative stale rate.
+08:42:09 <gmaxwell> midnightmagic: same way any pool does: you send your peers the failed candidates that prove that you were trying to pay according to the consensus.
+08:43:06 <gmaxwell> where 'failed' means not difficulty enough to be a solution but at least the p2pshare difficulty (adapts to keep the mean time to 10 seconds)
+08:44:01 <gmaxwell> Works ducky with namecoin merged mining too, though the merged mining part is just solo.  Even easier to setup than any other merged mining solution.
+08:44:04 <midnightmagic> and the solve has a pool midstate or whatever, so if you do find a solve, it already belongs to the pool
+08:44:13 <gmaxwell> midnightmagic: right.
+08:44:59 <midnightmagic> nice.  so I guess there's no more reason not to switch to p2pool..  all my original objections are gone. no more central payouts..
+08:45:18 <midnightmagic> and the more of us there are, the stronger our shared anonymity
+08:45:31 <gmaxwell> Indeed. I'm .. kind of identifyable on it right now.
+08:45:40 <midnightmagic> you are
+08:45:42 <midnightmagic> ?
+08:45:46 <midnightmagic> for your hashrate?
+08:46:07 <forrestv> currently 38% of the p2pool hashrate is going to .. 14ezpf2E6pK3A4EWibdPYWZSs442NtX1Ft
+08:46:10 <forrestv> i wonder who that is :P
+08:46:33 <gmaxwell> yea....
+08:46:35 <midnightmagic> is it possible to chew through addresses for shares?
+08:47:08 <gmaxwell> right now it pulls an address at startup, though I don't see any technical reason you couldn't split it up or rotate.
+08:47:39 <midnightmagic> lol so what is your p2pool hashrate then? :)
+08:47:40 <gmaxwell> would be kinda lame if enough was done to bloat the coinbase, but ::shrugs::
+08:48:14 <forrestv> midnightmagic, currently 25GH/s
+08:48:41 <midnightmagic> for the whole pool?
+08:48:58 <gmaxwell> midnightmagic: well, only have about 9GH/s on it. I guess I'll move the rest soon.
+08:49:36 <gmaxwell> Yea, it's currently small. But hey, improvement on solo.. but you still retain the same amount of txn selection autonomy. And you get fees, and the confidence that a pool operator isn't robbing you blind.
+08:50:00 <midnightmagic> mmm.. fees!  yeah for sure.
+08:50:12 <forrestv> midnightmagic, yeah, see http://u.forre.st/p2pool/600.png for history
+08:50:31 <midnightmagic> cool!
+08:50:37 <gmaxwell> you can see where I recently came in. :)
+08:51:04 <midnightmagic> i'll have to put some on it, but i guess i keep saying that and doing nothing..
+08:51:51 <midnightmagic> lol  yeah IMO that's the future of mining. at a certain point, really this or something like it should be integrated into -main
+08:53:01 <midnightmagic> apparently i have some miners somewhere still working on deepbit, but you think i can find them? trickling along..
+08:53:36 <forrestv> it's not yet a complete solution - the share difficulty is proportional to the pool size, which will make it difficult for small miners
+08:53:44 <forrestv> i'm working on techniques to make it more scalable, though
+08:54:09 <gmaxwell> forrestv: yea... and unfortunately the use-p2pool as a pool doesn't work great due to the fast chain's stales.
+08:54:33 <gmaxwell> otherwise I'd say that p2pool would be a boon for small centeralized pools too..
+08:56:09 <gmaxwell> forrestv: in any case, as is it's pretty much an ideal solution for someone who is big enough to be on the fence about solo mining.
+08:57:19 <forrestv> a separate p2pool with a share period of something like a minute would make using it as a pool work...
+08:57:47 <midnightmagic> can i set my own difficulty in it?
+08:58:24 <forrestv> midnightmagic, you mean in current-p2pool? no, it's automatically set to regulate the time between shares
+08:58:32 <midnightmagic> ok
+08:58:38 <midnightmagic> ah, so attractive.
+08:59:16 <gmaxwell> it's at 51 right now.
+09:04:05 <gmaxwell> Okay, way late to bed... hopefully I'll wake tomorrow to find all kinds of wonderful fixes and more things to measure.
+09:04:12 <midnightmagic> :)
+09:04:14 <gmaxwell> midnightmagic: how's that resync going?
+09:04:14 <midnightmagic> night man
+09:04:27 <midnightmagic> oh, I nuked it, it bogged down around 120k
+09:05:03 <midnightmagic> it would be nice if I could tell it to leech off my local trusted node so i didn't have to shut it down and copy the blockchain
+09:05:21 <gmaxwell> --connect but it still validates. :)
+09:15:45 <midnightmagic> LOL "Now FPGA mining at a whole 25 MHash/sec. Wow!" (makomk sig) awesome!
+09:16:31 <Diablo-D3> http://naurunappula.com/748185/tehosekoitin.jpg
+09:21:31 <midnightmagic> uh..  forrestv did you merge the getauxblock patches successfully with luke's coinbase uniqueless bugfix patch?
+09:22:13 <forrestv> midnightmagic, getauxblock is only present in namecoin. are you talking about getmemorypool?
+09:22:37 <midnightmagic> woops.
+09:22:55 <forrestv> pretty sure his patch wouldn't affect getmemorypool, because getmemorypool doesn't create a coinbase transaction, it just returns what you need to construct one
+09:23:37 <midnightmagic> no, i'm tired of being blocked by my procrastination in merging vince's bitcoind patch with the ongoing march of main bitcoind progress
+09:24:58 <midnightmagic> okay then.. hrm..
+10:28:14 <sipa> q wait what
+10:28:46 <sipa> CDataStream used the secure allocator?
+10:29:00 <sipa> since always?
+10:29:48 <sipa> why didn't we notice a performance regression when mlock was introduced?
+10:31:33 <sipa> and 28 minutes for block sync
+10:32:18 <sipa> it was way more than that before mlock was introduced, no?
+11:05:08 <gribble> New news from bitcoinrss: laanwj commented on issue 734 on bitcoin/bitcoin <https://github.com/bitcoin/bitcoin/issues/734#issuecomment-3338486>
+11:05:08 <gribble> New news from bitcoinrss: laanwj closed issue 734 on bitcoin/bitcoin <https://github.com/bitcoin/bitcoin/issues/734>
+11:05:08 <gribble> New news from bitcoinrss: laanwj opened pull request 741 on bitcoin/bitcoin <https://github.com/bitcoin/bitcoin/pull/741>
+11:35:27 <CIA-100> DiabloMiner: Patrick McFarland master * r0b8a06b / src/main/java/com/diablominer/DiabloMiner/DiabloMiner.java : Fix silly bug in multipool pool advancing - http://git.io/ImNT3Q https://github.com/Diablo-D3/DiabloMiner/commit/0b8a06b9f648a6b033acc722ea271833c603c948
+12:49:55 <luke-jr> sipa: since always
+12:50:49 <luke-jr> forrestv: actually, getmemorypool *strips* the coinbase from a normal work…
+12:51:18 <luke-jr> midnightmagic: I'm not sure why anyone would merge vince's patch :P
+14:28:53 <mega_p2k> hi, got a specific protocol question: can someone tell me under what conditions a valid transaction will be removed from the transaction pool while building a block?
+14:37:09 <lianj> mega_p2k: not sure, but a valid tx should not be removed
+14:38:45 <mega_p2k> lianj: I'm asking because I'd like to skip the getmemorypool call in my software and get the transactions off the p2p protocol instead
+14:39:35 <mega_p2k> is it also true that a bitcoind will only relay valid blocks and valid transactions to a connected peer?
+14:40:37 <mega_p2k> that way I could skip validation in my software knowing that I'm connected to a local - and therefore trusted - client
+14:40:58 <lianj> yes, to extend that it will only forward to types of valid tx script types atm. but protocol spec wise the other tx scripts are also valid
+14:41:30 <lianj> depends on how you define valid in your case but yes
+14:42:32 <mega_p2k> I would define valid as being allowed in a block
+14:43:34 <mega_p2k> but a valid tx should be a tx for which the inputs are valid
+14:43:38 <lianj> then the current client might not forward all valid ones to you, as it check for is_standard txs and only forward these
+14:43:59 <mega_p2k> well, how would I get other transactions then?
+14:44:22 <mega_p2k> just by examining a block?
+14:45:14 <lianj> yes, just wait for them to show up in latest blocks. for the official client i dont know how to get them. using the wire protocol on your own you would just get them (and have to validate them on your own)
+14:45:32 <mega_p2k> in all cases, I don't see any problem for me.
+14:45:39 <lianj> but non is_standard txs are rare cases
+14:45:50 <lianj> yep, you should be fine
+14:46:09 <mega_p2k> in case you don't know, I'm the author of a new pool mining software called ecoinpool
+14:46:55 <lianj> ah ok, hehe then you might what those other valid, but non is_standard txs too. but its not a must
+14:46:59 <mega_p2k> so for creating a block, I should be fine just taking any transactions the official client relays to me and putting them in a new block
+14:47:01 <lianj> *want
+14:47:42 <mega_p2k> yes, my point is that I don't require to get or validate non standard txs at all
+14:48:12 <lianj> aw :( but yes, then youre fine with the official client
+14:48:33 <mega_p2k> I just want to build a block, that's the single purpose of a pool software
+14:49:45 <lianj> i was under the impression that most mining pools still accept valid txs even though they are not is_standard ones
+14:50:29 <gavinandresen> There are three places where transactions are accepted:  when relaying, when deciding what to put into blocks, and when validating blocks...
+14:50:46 <gavinandresen> Most mining pools do not relay or mine non-standard transactions, but will accept them if somebody else has mined them
+14:50:50 <mega_p2k> lianj: yes, but how should non-standard txns find their way into a block that a mining pool software?
+14:52:01 <lianj> gavinandresen: ah, thanks. so makes the chance very low/hard for these non-standard txs to get mined at all
+14:52:10 <mega_p2k> gavinandresen: well yes, sure, they are accepted. but they won't be integrated into a new block per se.
+14:53:14 <gavinandresen> lianj: yes, it is hard to get non-standard transactions accepted into the block chain (unless you own a big mining pool or can convince a big mining pool to accept them)
+14:53:38 <mega_p2k> to my rationale, a non-standard txn can only find its way into a block if the mining software itself creates it and places it into a new block
+14:54:29 <gavinandresen> mega_p2k: that's not true, I believe the Eligius pool will mine non-standard transactions as long as they include a fee.
+14:54:29 <mega_p2k> the "mining software" could also just be bitcoind via getwork
+14:55:18 <mega_p2k> gavinandresen: does this imply that eligius' bitcoind will also forward non-standard transactions?
+14:55:20 <lianj> gavinandresen: aw :(  oh, now i like eligius even more
+14:55:42 <gavinandresen> mega_p2k: I think so.  You'd have to ask luke-jr for a definitive answer.
+14:55:48 <mega_p2k> ok
+14:56:32 <gavinandresen> mega_p2k: you might want to use getmemorypool instead of getwork, depending on how much control your pool software wants to have.
+14:57:47 <mega_p2k> gavinandresen: you joined a bit late. I was talking to lianj that I want to leave out calling an RPC call at all and instead take the forwarded transactions directly via the p2p protocol.
+14:58:26 <gavinandresen> mega_p2k: that'd work, too, if you trust the node forwarding you transactions to validate them before relaying them (the standard client always does).
+14:59:09 <mega_p2k> yes, the node which you can configure in my software must be a trusted one, preferably running on localhost
+14:59:20 <mega_p2k> this is a precondition, ofc
+15:00:10 <mega_p2k> this is until I implement the complete validation in my software
+15:02:11 <mega_p2k> but given that a local or trusted bitcoind will only forward valid blocks and valid transactions, I can skip validation for now
+15:03:22 <mega_p2k> I just need to calculate the fees based on the referenced transactions, which should be easy
+15:05:08 <mega_p2k> gavinandresen: just to be sure: is there really no way that a forwarded transaction from a trusted node will become invalid at some point?
+15:06:09 <gavinandresen> If it was part of a double-spend, and the "other" spend gets into the block-chain, then it will be invalid.
+15:07:36 <mega_p2k> I see. is it easy to detect that?
+15:07:58 <mega_p2k> I just have to compare inputs, right?
+15:08:19 <gavinandresen> Yes, txin[i].prevout.hash/prevout.n
+15:08:25 <[Tycho]> Hello.
+15:08:50 <gavinandresen> When a new block is created, remove any transactions that you were thinking of including that have matching prevout.hash/n ....
+15:09:14 <gavinandresen> (when you see a new block message from the network....)
+15:09:20 <gavinandresen> Hi [Tycho]
+15:09:27 <mega_p2k> gavinandresen: yep, sonds easy enough to me
+15:10:19 <mega_p2k> gavinandresen, lianj: thanks a lot
+15:11:02 <mega_p2k> gavinandresen: btw. we know each other, I'm p2k on github. looks like my mac deploy script did its job well.
+15:11:48 <gavinandresen> mega_p2k: yes-- I need to pull your updated doesn't-depend-on-macdeployqt version....
+15:12:40 <mega_p2k> I'm still to lazy to ask github's support for moving around my forks :)
+15:22:00 <sipa> ;;later tell BlueMatt your perf fix do't compile here
+15:22:00 <gribble> The operation succeeded.
+15:24:38 <CIA-100> bitcoin: Gavin Andresen master * r0fcf91e / (src/init.cpp src/irc.cpp src/net.cpp src/util.cpp src/util.h): Fix issue #659, and cleanup wallet/command-line argument handling a bit - http://git.io/Rwa9fQ https://github.com/bitcoin/bitcoin/commit/0fcf91ea1e23697736032caadc8e487e0ba6cfef
+15:25:19 <gribble> New news from bitcoinrss: gavinandresen pushed to master at bitcoin/bitcoin <https://github.com/bitcoin/bitcoin/compare/4231eb217c...0fcf91ea1e>
+15:25:20 <gribble> New news from bitcoinrss: gavinandresen merged pull request 726 on bitcoin/bitcoin <https://github.com/bitcoin/bitcoin/pull/726>
+15:26:15 <CIA-100> bitcoin: Gavin Andresen master * rdaad9a9 / (5 files in 4 dirs): Merge branch 'gitianfix' of https://github.com/TheBlueMatt/bitcoin - http://git.io/rlZnAw https://github.com/bitcoin/bitcoin/commit/daad9a9a71e9efc42e43245e374b4466dca6ebe6
+15:28:10 <CIA-100> bitcoin: Gavin Andresen master * r73e86ee / (src/script.cpp src/test/multisig_tests.cpp): Merge branch 'bugfix_multisig' of https://github.com/coderrr/bitcoin - http://git.io/czTgFA https://github.com/bitcoin/bitcoin/commit/73e86eedd5703e43bb8770a62acbb7c589a1905a
+15:30:22 <gribble> New news from bitcoinrss: gavinandresen pushed to master at bitcoin/bitcoin <https://github.com/bitcoin/bitcoin/compare/daad9a9a71...73e86eedd5>
+15:30:23 <gribble> New news from bitcoinrss: gavinandresen merged pull request 733 on bitcoin/bitcoin <https://github.com/bitcoin/bitcoin/pull/733>
+15:30:23 <gribble> New news from bitcoinrss: gavinandresen pushed to master at bitcoin/bitcoin <https://github.com/bitcoin/bitcoin/compare/0fcf91ea1e...daad9a9a71>
+15:30:24 <gribble> New news from bitcoinrss: gavinandresen merged pull request 728 on bitcoin/bitcoin <https://github.com/bitcoin/bitcoin/pull/728>
+15:31:23 <sipa> do we need both gribble and cia reporting pulls here?
+15:35:23 <gmaxwell> 02:28 < sipa> it was way more than that before mlock was introduced, no?
+15:35:39 <gmaxwell> ^ it was, but gavin removed the ecdsa sig validation before the highest checkpoint.
+15:35:48 <gmaxwell> thats why I note it gets slower after ~144k.
+15:37:44 <gmaxwell> And why didn't we notice?  I expect that we need to further improve the development process... we're not often resyncing nodes, and people expect it to be slow and getting slower.
+15:38:11 <gavinandresen> gmaxwell: I'm not going to regret pulling "no secure allocator for CDataStream" am I?  My rationale is: it is at BEST a teeny-tiny-marginal improvement in security, if it even has any effect at all...
+15:40:35 <gmaxwell> gavinandresen: I haven't personally audited the usage of CDataStream.  So long as it's not being used to handle private keys, I think the difference is pretty inconsequential.  Though Matt's patch goes further than the behavior before mlock made everything suck since it removes the post-zeroization.
+15:41:26 <gmaxwell> (this is also probably good for performance but I hadn't measured it— when I checked out matt's patch didn't build for me and I didn't spare even a moment to try fixing it)
+15:41:38 <gavinandresen> Doesn't build for me either....
+15:42:57 <gmaxwell> If we wanted to be more security conservative we could replace all that with a properly performaing mlocked allocator (e.g. mlock in big infrequently allocated blocks and provide our own allocator on top of it), but I think that carries non-trivial software bug risk.
+15:43:57 <sipa> whatever we try to mlock, there will always be data leaking
+15:44:08 <sipa> so it is never more than a best-effort attempt, imho
+15:44:15 <gavinandresen> Not zeroing freed memory makes me nervous, that's a good building block for a remote code injection exploit
+15:44:49 <sipa> we could have a secure_alocator which zeroes, and a very_secure_allocator which mlocks
+15:44:54 <gmaxwell> yea, use after free...
+15:45:00 <user_> if i die. is it possible bitcooin automaticaly send my coins to a predefinied address
+15:45:14 <sipa> user_: how will bitcoin know you died?
+15:45:35 <justmoon> sipa: it will know ...if it killed him!!
+15:45:39 <gmaxwell> user_: It's possible to constrct arrangements like that but you need a trusted agent to confirm that you died.
+15:46:14 <gmaxwell> justmoon: I think if bitcoin was going to kill you it would start by sending all your coins to another address long before it got to the stabbing killing stage.
+15:46:21 <justmoon> sipa: unrelated question, are there any bitcoin meetups in belgium?
+15:46:29 <sipa> justmoon: not that i know of
+15:46:38 <justmoon> gmaxwell: lol, help, somebody make a patch!
+15:46:55 <sipa> gavinandresen: i prefer keeping the zeroing-freed-memory property as well
+15:47:19 <justmoon> sipa: do you want to maybe come to a swiss one sometime? I've got a belgian guy living in geneva who's a fan of yours :D
+15:47:47 <sipa> maybe, i even have family in switzerland :)
+15:48:06 <sipa> not sure exactly where, never visited them there
+15:48:23 <justmoon> sipa: switzerland is very small, they are probably my neighbours
+15:48:38 <justmoon> sipa: I'll put you on swiss meetup mailing list
+15:48:43 <sipa> good
+15:50:38 <gribble> New news from bitcoinrss: gavinandresen commented on pull request 740 on bitcoin/bitcoin <https://github.com/bitcoin/bitcoin/pull/740#issuecomment-3341417>
+15:51:42 <gmaxwell> Boost apparently does have an allocator, which you can override how it gets memory: http://www.boost.org/doc/libs/1_47_0/libs/pool/doc/interfaces/user_allocator.html
+15:52:29 <sipa> gmaxwell: looks exactly like what we need
+15:55:09 <gmaxwell> if we want to be properly security paranoid, and we're using a library allocator, we could potentially add canary functionality just like the stack protection in addition to the zeroize. I'd have to dump the allocator usage data to see how much overhead that might have.
+15:55:41 <gmaxwell> (e.g. add a word after (and perhaps before) every allocation which is checked on free)
+15:56:38 <gavinandresen> sounds like a very good idea, maybe turned on by compile-time or run-time debug switch....
+15:57:23 <gavinandresen> (if performance matters)
+15:58:10 <CIA-100> bitcoin: Gavin Andresen master * r112b0e9 / (15 files in 2 dirs): Merge pull request #741 from laanwj/typo734fix ... https://github.com/bitcoin/bitcoin/commit/112b0e97d47709f9f7fd0d9aad62a9063ba541f3
+15:59:18 <sipa> can anyone on OSX try to build my netbase patch?
+16:00:43 <gribble> New news from bitcoinrss: gavinandresen pushed to master at bitcoin/bitcoin <https://github.com/bitcoin/bitcoin/compare/73e86eedd5...112b0e97d4>
+16:00:43 <gribble> New news from bitcoinrss: gavinandresen merged pull request 741 on bitcoin/bitcoin <https://github.com/bitcoin/bitcoin/pull/741>
+16:00:44 <gribble> New news from bitcoinrss: sipa commented on pull request 740 on bitcoin/bitcoin <https://github.com/bitcoin/bitcoin/pull/740#issuecomment-3341582>
+16:00:56 <gavinandresen> sipa: ok, I'll try...
+16:01:05 <sipa> gavinandresen: thanks
+16:05:04 <gavinandresen> sipa:  I'm doing the rebasing work as I go... (I pulled an fTOR cleanup this morning)
+16:05:44 <gribble> New news from bitcoinrss: gmaxwell commented on pull request 740 on bitcoin/bitcoin <https://github.com/bitcoin/bitcoin/pull/740#issuecomment-3341703>
+16:08:59 <sipa> gavinandresen: ok, let me know if you have troubles
+16:09:09 <gavinandresen> sipa: compiling....
+16:11:31 <jgarzik> sipa: bdb ugh...  a75d7066b824eb1e70fb5b0e0e7c3c122e00c4b6
+16:11:47 <jgarzik> sipa: better to build a list, then shove it all into bdb with a single transaction
+16:12:02 <jgarzik> sipa: that _dramatically_ increases the db load, for the normal case (quick DNS lookups)
+16:12:53 <jgarzik> sipa: there is a reason why bdb txn commit was designed as it was, prior to a75d7066b824eb1e70fb5b0e0e7c3c122e00c4b6
+16:13:16 <sipa> jgarzik: that's possible, but it increases the time before you have any seeds
+16:13:23 <sipa> especially when there is a problem with one
+16:14:51 <sipa> anyway, i'm thinking about redoing the CAddress-database entirely
+16:15:16 <jgarzik> sipa: the normal case blasts a bunch of ~100-byte flushes to your disk
+16:15:20 <jgarzik> sipa: that's a regression
+16:16:32 <sipa> yes, but seeds come faster and with less contention on the db db lock
+16:16:41 <CIA-100> bitcoinjs/bitcoinjs-lib: booo master * r7675cf1 / src/wallet.js : src/wallet.js: retab file - http://git.io/M42BgQ https://github.com/bitcoinjs/bitcoinjs-lib/commit/7675cf14e4bd7643af61a95aa5231863434c5e0e
+16:16:41 <CIA-100> bitcoinjs/bitcoinjs-lib: booo master * r57d2695 / src/wallet.js : src/wallet.js: remove console.log statements - http://git.io/75AsGA https://github.com/bitcoinjs/bitcoinjs-lib/commit/57d26950b9e4835090f153e81f4d90e4f534380f
+16:16:41 <CIA-100> bitcoinjs/bitcoinjs-lib: booo master * r3445ae2 / src/wallet.js : src/wallet.js: use jshint - http://git.io/X5Znlw https://github.com/bitcoinjs/bitcoinjs-lib/commit/3445ae2a3649e40a4ec639654defed1113e3980a
+16:16:42 <CIA-100> bitcoinjs/bitcoinjs-lib: booo master * ref903ba / src/wallet.js : src/wallet: getNextAddresss: add new address if necessary - http://git.io/JsuzvQ https://github.com/bitcoinjs/bitcoinjs-lib/commit/ef903bae07c600bb0eb1e17e406646a494205f43
+16:16:42 <CIA-100> bitcoinjs/bitcoinjs-lib: Stefan Thomas master * ra5f9afd / src/wallet.js : Merge pull request #3 from booo/master ... https://github.com/bitcoinjs/bitcoinjs-lib/commit/a5f9afde5a587d0a1721595a6ec86f6dc259ae8a
+16:18:10 <jgarzik> sipa: not quite true -- it is noticeably slow here, because disk flush takes a longer than average time
+16:18:49 <sipa> hmm, would it help moving the CAddrDb declaration out of the loop?
+16:19:17 <sipa> i really prefer not needing to wait for all dns seeds
+16:19:52 <jgarzik> sipa: one commit per seed is better than one commit per address
+16:20:08 <sipa> so, it's one commit per seed noz
+16:20:16 <jgarzik> noz?
+16:20:18 <gmaxwell> jgarzik: Even on a super slow writing cheap ssd there didn't appear to be any performance problem from that change... though yea, one commit per seed would not insert any horrible delays.
+16:20:18 <sipa> now
+16:20:26 <gmaxwell> oh.
+16:20:56 <gribble> New news from bitcoinrss: gmaxwell commented on issue 739 on bitcoin/bitcoin <https://github.com/bitcoin/bitcoin/issues/739#issuecomment-3341895>
+16:21:03 <CIA-100> bitcoin: Gavin Andresen master * r8677f9c / src/init.cpp : I broke -testnet with my TOR option-parsing fixes. - http://git.io/soaXkQ https://github.com/bitcoin/bitcoin/commit/8677f9c751b397476593f60c747709c61d5b8f19
+16:22:22 <jgarzik> sipa: hrm, so it is.  will have to benchmark this performance regression further.  new bitcoin is definitely hitting db hard and flushing a lot more, making it noticably slower.  zero activity from other processes on the machine.
+16:22:49 * jgarzik had assumed that that was the only notable bdb txn commit change, but perhaps that was an invalid assumption
+16:22:53 <sipa> we're talking about *three* more db commits; in total
+16:23:00 <jgarzik> nod
+16:23:16 <jgarzik> sipa: any non-seed-related db changes come to mind, perchance?
+16:23:22 <jgarzik> otherwise it's bisect time :/
+16:23:55 <sipa> jgarzik: in the same git commit i moved some things out of db-locked code
+16:24:05 <gmaxwell> I expect with the mlock fix syncup will be fsync limited again. So sounds like a good time to think about reducing the db load independant of whatever regression jgarzik is seeing.
+16:24:37 <sipa> jgarzik: though it's hard to see how that could reduce performance
+16:24:47 <jgarzik> yeah
+16:24:52 <gavinandresen> I've thought several times of using a different DbEnv for wallet.dat versus the other .dats-- sync is really only important for wallet.
+16:24:59 <gmaxwell> jgarzik: sipa's patch creates much greater concurrency.. e.g. it doesn't sit blocked waiting on dns seed before it beging pulling blocks from a peer. Make it noticably faster to start syncing for me.
+16:25:01 <jgarzik> gavinandresen: that would be nice
+16:25:32 <sipa> gavinandresen: ACK, it's even required if we want to have multiple-wallets and wallets loaded from user-defined locations one day
+16:25:57 <jgarzik> gmaxwell: agree that sipa's commit no longer -appears- to be the source of a flush-based performance regression
+16:25:59 <gribble> New news from bitcoinrss: gavinandresen pushed to master at bitcoin/bitcoin <https://github.com/bitcoin/bitcoin/compare/112b0e97d4...8677f9c751>
+16:27:22 <sipa> gavinandresen: any result from compiling netbase?
+16:28:14 <gavinandresen> sipa: compiles fine after fixing merge conflicts
+16:28:48 <gmaxwell> gavinandresen: so the other advantage of that seperation would be that they could have seperate transaction logs.. right now you can think you're being clever and putting your wallet on a more reliable medium and get hosed by not taking the txn logs with it.
+16:29:11 <gavinandresen> sipa:  but I managed to get myself into merge/rebase hell by fixing an unrelated bug in the middle....
+16:29:30 <gmaxwell> gavinandresen: e.g. you've put datadir on tmpfs but symlinked the wallet onto a raid array. Works great until you have a power outage while it was writing the wallet.
+16:29:33 <sipa> ah
+16:29:53 <gavinandresen> gmaxwell: good point.
+16:30:38 <gmaxwell> Of course, without all the fsync crap on everything else— there would be a lot less reason to run from tmpfs. :)
+16:33:43 <CIA-100> bitcoinjs/bitcoinjs-gui: booo master * re0eef3c / scripts/exitnode.js : scripts/exitnode: log socketio errors - http://git.io/6oXWSA https://github.com/bitcoinjs/bitcoinjs-gui/commit/e0eef3c4f07dd1268d5a4fa02044554be713da08
+16:33:43 <CIA-100> bitcoinjs/bitcoinjs-gui: booo master * ra5c6be5 / scripts/desktop/index.js : scripts/desktop/index: use wm instead of walletMan; changed call to createWallet - http://git.io/B-bZ5w https://github.com/bitcoinjs/bitcoinjs-gui/commit/a5c6be522e09b23d5136515f26d413f325797bd3
+16:33:44 <CIA-100> bitcoinjs/bitcoinjs-gui: booo master * racddc7b / scripts/vendor/bitcoinjs-lib : update bitcoinjs-lib submodule - http://git.io/eoFeFg https://github.com/bitcoinjs/bitcoinjs-gui/commit/acddc7bb43f5865e426b32d3ed34aac76b518ca1
+16:33:44 <CIA-100> bitcoinjs/bitcoinjs-gui: booo master * r6fc98c6 / scripts/desktop/index.js : scripts/desktop/index: fix wallet initialisation/update - http://git.io/zqkZEA https://github.com/bitcoinjs/bitcoinjs-gui/commit/6fc98c607f0809234b520355d3409e8d62eecec6
+16:33:44 <CIA-100> bitcoinjs/bitcoinjs-gui: Stefan Thomas master * r710a56d / (3 files in 3 dirs): Merge pull request #4 from booo/master ... https://github.com/bitcoinjs/bitcoinjs-gui/commit/710a56dc8f2c9b6949866a219a2b7e8f8f70249d
+16:34:13 <justmoon> aw man, why do I always hit exactly five commits, where it spams like crazy... sorry :(
+16:35:01 <luke-jr> gavinandresen: Why does 0fcf91e change net.cpp?
+16:35:24 <luke-jr> actually, I think I understand the reasoning now…
+16:37:14 <sipa> gavinandresen: in 0fcf91e, in net.cpp: you declare fTOR locally, but don't use it anymore?
+16:37:32 <gavinandresen> sipa: oops
+16:38:02 <gavinandresen> You guys shouldn't let me write code any more, I'm going senile.....
+16:41:08 <sipa> gavinandresen: i've rebased my netbase now
+16:41:40 <sipa> ah damn, don't have the ssh key there to push
+16:41:53 <gavinandresen> sipa:  that's funny, I just finished rebasing....
+16:42:07 <sipa> don't worry; it wasn't much work :)
+16:44:34 <gavinandresen> sipa: rebased netbase compiles and runs fine on my mac
+16:46:28 <sipa> good!
+16:46:52 <sipa> ming/win may be a bit more trouble, as it uses getaddrinfo now, which requires some extra/other headers
+16:50:38 <justmoon> gavinandresen: has anyone thought of a good name for your proposal? (the OP_EVAL alternative with a magic scriptPubKey)
+16:50:47 <sipa> gavinandresen, jgarzik, gmaxwell: what do you think about this new handling of CAddress'es: classify each address in one of 64 buckets, based on Hash(nonce + addr >> 16); for each bucket, keep at most 64 already-succesfully-connected-to addresses (ordered by last succesfull try), and at most 64 not-yet-tried addresses
+16:51:18 <sipa> that means at most 8192 addresses, which are just kept in memory all the time, and occasionally (not synchronously) written to disk
+16:51:19 <gribble> New news from bitcoinrss: gavinandresen commented on pull request 735 on bitcoin/bitcoin <https://github.com/bitcoin/bitcoin/pull/735#issuecomment-3342374>
+16:51:42 <gavinandresen> justmoon: It needs a good name-- PayToScriptHash is the best I've been able to come up with
+16:52:04 <justmoon> k, I'll use that until further notice
+16:55:40 <gavinandresen> sipa:  do we have any data on how many connection attempts it takes to find a working peer if you haven't connected in a day/week/month ?
+16:56:13 <gavinandresen> sipa:  ... or, in other words, I'm not sure how we'd know if 8192 is too many or too few.
+16:56:25 <sipa> gavinandresen: stats from bitcoin-crawler:
+16:56:27 <sipa> 1641/16549 available (16268 tried in 1620s, 257 new, 24 active), 301029 banned;
+16:56:51 <sipa> that means it knows about 16500 sometimes-reachable nodes, of which 1641 are very reliable
+16:57:20 <sipa> and it also knows about 300000 nodes that have awful reliability (probably not reachable at all)
+16:57:35 <gmaxwell> sipa: I feel a little uneasy about the >>16 just because I don't like the fact that your neighbor can spin up 64 hosts and knock you out of nodes tables.
+16:58:01 <sipa> gmaxwell: he could only poison one of the 64 buckets
+16:58:11 <sipa> that's exactly the reason for the shift
+16:58:44 <sipa> oh, addr is in network byte order, so it should be <<
+16:59:02 <sipa> anyway, i just meant: the higher-order 16 bits of the IPv4 address
+16:59:22 <phantomcircuit> i still think the connection strategy needs to be updated
+16:59:30 <sipa> phantomcircuit: explain
+16:59:32 <phantomcircuit> 4 stable connections 4 roaming connections
+16:59:46 <sipa> hmm
+16:59:54 <gmaxwell> Yes, I agree but thats seperate.
+17:00:55 <gmaxwell> (I actually think it should be something like 'keep the 'best' two peers where best means they give you the most good blocks and txn' and roam the single oldest connection... but whatever, seperate subject)
+17:02:22 <phantomcircuit> well actually
+17:02:23 <gmaxwell> sipa: thats a great assumption if you assume that a single /16 is an administrative domain, but thats a poor assumption.  I wasn't disagreeing with the shift, I know why you have it there. I just feel uneasy about the amount.
+17:02:40 <phantomcircuit> i would say have about 100 roaming connections
+17:02:51 <phantomcircuit> but that will break on windows and destroy many NAT setups
+17:03:06 <gmaxwell> ugh. no. 8 connections is already a _lot_ from a graph connectivity perspective.
+17:03:19 <sipa> gmaxwell: no, i assume most administrative domains are smaller than a /16
+17:03:25 <phantomcircuit> gmaxwell, yeah i understand
+17:03:51 <phantomcircuit> if you had lots of roaming connections you would need to change the notification algorithm
+17:04:02 <phantomcircuit> doing so would obviously be dangerous though
+17:04:16 <gmaxwell> sipa: right, which means that I can zot out neighboring admin domains. How about something morally like this:
+17:04:59 <sipa> gmaxwell: not following
+17:05:26 <sipa> gavinandresen: i'll try to gather some real statistics, butbased on what i've seen with my crawler, i'd guess that 100 addresses is enough to find a good one after a week
+17:05:47 <sipa> but that's really just a guess based on how many different addresses i've seen in +- a week
+17:05:49 <phantomcircuit> sipa, if the average admin domain is smaller than a /16 then you can get neighboring domains blocked
+17:06:25 <gribble> New news from bitcoinrss: gavinandresen commented on issue 739 on bitcoin/bitcoin <https://github.com/bitcoin/bitcoin/issues/739#issuecomment-3342682>
+17:06:33 <gmaxwell> e.g. I can get hosted 'next door' to mtgox and get them blocked.
+17:06:41 <sipa> phantomcircuit: but all addresses under your control will for everyone always end up in only one bucket
+17:06:58 <phantomcircuit> uh
+17:07:00 <phantomcircuit> no
+17:07:24 <phantomcircuit> spammers are getting better
+17:07:26 <gmaxwell> Well I controll addresses on multiple 16s just fine. :)
+17:07:33 <phantomcircuit> i've got stuff here where the sa score is 1.7
+17:07:34 <phantomcircuit> :(
+17:07:49 <gmaxwell> sipa: (ignoring byteswap) hash(nonce + addr>>16 + hash(nonce+address&((1<<16)-1)&3)  e.g. /16 goes into 4 bins.
+17:07:58 <gmaxwell> ^ what do you think of something like that.
+17:08:04 <sipa> hmm, maybe the buckets for not-yet-tried-addresses should be based on where you got them from
+17:08:11 <sipa> instead of the addresses themselves
+17:08:16 <gmaxwell> yea, I think that someone suggested that before.
+17:08:24 <sipa> yes, i think i did
+17:09:00 <sipa> gmaxwell: looks good, a bit of spreading in it as well
+17:09:22 <gavinandresen> I'd be a much happier camper if somebody was simulating all this under plausible attack scenarios....
+17:09:50 <gavinandresen> (but I agree the addr message handling / addr.dat is broken enough to warrant fixing)
+17:10:02 <gmaxwell> gavinandresen: the problem with that is 'attacker gets a bunch of /16s and denies incoming to some nodes is plausable but we can't stop it.
+17:11:21 <gmaxwell> sipa: perhaps always take a few bits from where you learned it.
+17:14:48 <sipa> as soon as you go to using where you got an address from, a single address can of course end up in several bins
+17:17:23 <gmaxwell> meh. yea.
+17:17:49 <sipa> not really a problem, but that may warrant somewhat larger bins for the not-yet-tried ones
+17:17:54 <sipa> as they will have overlap
+17:18:20 <gmaxwell> Hm. Well, you need to lookup to see if you have it already... so you can just use the first you heard it from, no?
+17:18:45 <sipa> that's also possible
+17:18:55 <gmaxwell> though overlap might not be so bad.
+17:18:59 <sipa> and probably the easiest way
+17:19:13 <sipa> on the other hand: you can use overlap in your advantage: as a scoring function
+17:19:21 <sipa> that was suggested before as well, iirc
+17:19:27 <gmaxwell> (makes it harder to slay an address if there is some chance it'll stick around in an overlap)
+17:20:38 <sipa> what about: for tried addresses: use mostly upper bits of address itself, with a small influence from the lower-order bits (like your example above)
+17:21:14 <sipa> for non-tried addresses: use mostly upper bits of source, with a small influence from the address itself
+17:23:08 <sipa> meh, becomes hard if you want to do it right
+17:23:15 <gmaxwell> I wonder how much attack resistance we'd gain by using random eviction that can actually evict the new entry.
+17:23:46 <sipa> eviction when the bins get full, you mean?
+17:23:52 <CIA-100> bitcoin: Gavin Andresen master * raf8c56f / (src/bitcoinrpc.cpp src/main.h): Merge branch 'getblock' - http://git.io/reg12g https://github.com/bitcoin/bitcoin/commit/af8c56f8be7f01136c88e665c7580daf6f9c9d7d
+17:24:01 <gavinandresen> gribble, be quiet.
+17:24:04 <gmaxwell> e.g. when you're full and you go to add a new one pick one of the 65 possible addresses at random to evict. This way someone trying to flood out your bin can only increase their chances with more attacks.
+17:24:56 <sipa> sounds good
+17:25:02 <gmaxwell> (they might just evict themselves over and over agai.. and as they get closer to all of the bin they'll spend most of their time doing that)
+17:25:15 <sipa> i like having random factors in the algorithm, makes it hard to control by others
+17:25:35 <luke-jr> gavinandresen: wasn't the older dumpblock more powerful/useful? O.o
+17:26:51 <gribble> New news from bitcoinrss: gavinandresen pushed to master at bitcoin/bitcoin <https://github.com/bitcoin/bitcoin/compare/8677f9c751...af8c56f8be>
+17:26:51 <gribble> New news from bitcoinrss: gavinandresen merged pull request 727 on bitcoin/bitcoin <https://github.com/bitcoin/bitcoin/pull/727>
+17:27:28 <rjk2> when did gribble get spam capabilities?
+17:28:16 <gmaxwell> sipa: I dunno, seems easy enough, especially if you allow duplication in the ones that include the source... just don't bother to check if you've already got an address before adding it to the waiting pool.
+17:28:26 <CIA-100> bitcoin: Gavin Andresen master * r96d3bcb / (4 files): Merge pull request #731 from laanwj/txshowfix ... https://github.com/bitcoin/bitcoin/commit/96d3bcb99690726d4c0e28355cc87c25e14f4c8d
+17:28:41 <gmaxwell> Check the addresses against connected.. fails that stuff it in the waiting pool
+17:28:51 <CIA-100> bitcoin: Wladimir J. van der Laan 0.5.x * r20e3f2aefc60 bitcoind-stable/src/qt/ (15 files in 2 dirs): Fix typo (#734) http://tinyurl.com/8yhtqu9
+17:28:54 <CIA-100> bitcoin: Luke Dashjr 0.5.x * ra2e9767225d3 bitcoind-stable/src/ (7 files in 2 dirs): Merge branch '0.5.0.x' into 0.5.x http://tinyurl.com/6rf58sv
+17:29:10 <luke-jr> rjk2: BlueMatt
+17:30:10 * luke-jr wonders what "EV_EVAL" is  :p
+17:30:48 <gmaxwell> rjk2: if it bugs you, filter it out.
+17:31:05 <rjk2> nah i like to hear from him occasionally
+17:31:30 <justmoon> you could filter on "news from bitcoinrss"
+17:31:52 <gribble> New news from bitcoinrss: gavinandresen pushed to master at bitcoin/bitcoin <https://github.com/bitcoin/bitcoin/compare/af8c56f8be...96d3bcb996>
+17:31:53 <gribble> New news from bitcoinrss: gavinandresen merged pull request 731 on bitcoin/bitcoin <https://github.com/bitcoin/bitcoin/pull/731>
+17:31:53 <gribble> New news from bitcoinrss: Stemby opened issue 742 on bitcoin/bitcoin <https://github.com/bitcoin/bitcoin/issues/742>
+17:32:16 <rjk2> it just seems a little more verbose than expected =)
+17:32:16 <sipa> wow, it's mergin' day!
+17:32:27 <rjk2> ill look into a special ignore rule
+17:33:25 <luke-jr> gavinandresen: am I correct in assuming that coinbaser and signmessage are waiting on jgarzik and wumpus at this point?
+17:33:38 <gavinandresen> luke-jr: yup
+17:36:33 <luke-jr> wumpus: Does 56c6e36 hold true (not all tx'es with "from"/"to" field are necessarily IP tx'es) before OP_EVAL?
+17:37:13 <gribble> New news from bitcoinrss: gmaxwell commented on issue 739 on bitcoin/bitcoin <https://github.com/bitcoin/bitcoin/issues/739#issuecomment-3343118>
+17:39:05 <gavinandresen> luke-jr: I hate to feature-creep.... but I wonder if -blocknotify aught to pass the block hash to the command being run.  That'd make it play nicely with getblock.
+17:39:22 <luke-jr> gavinandresen: it does, if you put %s in the command
+17:40:13 <gavinandresen> So it does.... cool
+17:42:25 <justmoon> gmaxwell: do you have a branch where I can pull your secure allocator test version?
+17:42:39 <luke-jr> gavinandresen: don't suppose you know the answer to "from"/"to" since wumpus seems to not be here?
+17:42:46 <justmoon> (secure allocator disablement to be precise)
+17:42:51 <gmaxwell> justmoon: Er, I have a stupid patch that removes all the mlocks.
+17:43:01 <sipa> justmoon: just re-#define mlock/munlock in serialize.h
+17:43:04 <gmaxwell> BlueMatt: has the disablement but it doesn't build.
+17:43:19 <gmaxwell> https://people.xiph.org/~greg/omg_go_fast.patch
+17:43:21 <sipa> the real patch won't do that though; but is broken currently
+17:43:48 <gmaxwell> (that leaves the zeroization in.. which is what I expect we'll do long term)
+17:44:00 <gmaxwell> justmoon: if you'd like to benchmark it w and w/o that be fun.
+17:44:13 <sipa> 12000
+17:44:21 <justmoon> gmaxwell: i just want to run it on my standard benchmark system so I can get a sense where it is in comparison w/ bitcoinjs
+17:44:22 <gmaxwell> It might be that it was more of a speedup for me (due to cpu/kernel/libc version) than others.
+17:44:49 <gmaxwell> justmoon: oh well, there are still a lot of low hanging fruit in bitcoind.
+17:45:08 <sipa> 15000
+17:45:18 <shadders> luke-jr: miss me?  hope you've finally released yr toy pool sw while I was awol...
+17:45:24 <justmoon> gmaxwell: such as?
+17:45:31 <sipa> gmaxwell: still, you did a full sync in half an hour?
+17:45:34 <luke-jr> shadders: not really, but the other pool ops were getting desperate.
+17:45:36 <gmaxwell> justmoon: all the crazy pointless fsync behavior.
+17:45:37 <sipa> over lan?
+17:45:42 <luke-jr> shadders: they're all defecting to an Erlang pool :P
+17:45:42 <gmaxwell> sipa: yes sir.
+17:45:54 <sipa> gmaxwell: that's by far faster than any number i've ever seen
+17:46:17 <shadders> luke-jr: so I hear... Now I know how Moses felt after a few weeks on a mountain
+17:46:19 <gmaxwell> sipa: as I mentioned earlier, gavin made it faster recently with the ecdsa disabling.
+17:46:38 <sipa> yes, but still.. a few hours for a sync, no?
+17:46:52 <justmoon> gmaxwell: that doesn't do too much, 4.5 million ecdsa verifications take about 8 minutes of cpu time
+17:46:57 <sipa> not sure i tested it after that check was disabled
+17:47:16 <sipa> 21000
+17:47:31 <gmaxwell> Yes, thats what it's been.. but back in march? before the mlock stuff it was taking a half hourish on a system with a slower cpu. (If I go through logs I can probably find where I benchmarked it)
+17:48:00 * sipa dinner
+17:48:01 <sipa> cya
+17:48:24 <justmoon> gmaxwell: wait, so the 30 min figure - is it for the current chain or back then?
+17:48:42 <gmaxwell> current chain.
+17:49:14 <gmaxwell> (This isn't surprising, as mentioned: faster system)
+17:49:26 <gmaxwell> (plus improvements)
+17:49:43 <justmoon> alright, I gotta run this for myself
+17:49:45 <justmoon> thanks for the help
+17:49:52 <gmaxwell> gavinandresen: Then perhaps we have another bug because I see it become obviously slower at about 140k
+17:50:19 <nanotube> well, i can filter out the 'pushed' rss items, since they're duplicated by cia. leaving the issue comments and pull requests that are not covered by cia ?
+17:50:25 <nanotube> what do you guys think?
+17:51:02 <gavinandresen> new pull requests are valuable.  I think issue comments are too much
+17:51:09 <gmaxwell> lemme run a syncup with timestamps.
+17:51:26 <gmaxwell> Can we make it just do new issues?
+17:51:54 <nanotube> yes we can
+17:51:59 <nanotube> just ... decide what you guys want :)
+17:52:06 <nanotube> gribble is here to serve
+17:52:38 <justmoon> gmaxwell: here is a partial download with bitcoinjs (with timestamps) if you're curious: https://gist.github.com/1556051
+17:53:24 <justmoon> i broke something that makes it run out of file descriptors, once that's fixed I'll run a full one
+17:53:44 <justmoon> (and no I'm not leaking file descriptors just opening too many...)
+17:56:41 <gmaxwell> Why aren't timestamps on in the debug log by default? They're very handy.
+17:56:58 <gmaxwell> (would be more handy if they had subsecond precision, but hey)
+17:57:28 <nanotube> ok, gribble will now only mention new pull requests and issues, and ignore comments and commits
+17:58:40 <gavinandresen> gmaxwell: they're not on by default for probably-paranoid-and-ill-considered privacy reasons:  what if an attacker gathered debug.logs from a bunch of machines and used the timestamps to figure out.... stuff....
+17:58:55 <gmaxwell> meh, they still preserve total otder.
+17:58:56 <gmaxwell> er order.
+17:59:31 <gavinandresen> ... so you're saying we should randomize OutputDebugStringF a little bit... I'll get right on that.
+17:59:33 <gavinandresen> :)
+17:59:50 <gmaxwell> god no. hah. I should watch what I say.
+18:00:16 <gmaxwell> too often in #bitcoin/forums I'll make a joke and someone will say "thats a fantastic idea!"
+18:01:36 <gmaxwell> Looks like I might beat my prior record...
+18:02:18 <luke-jr> gmaxwell: you were going to implement deterministic wallets, right?
+18:02:21 <luke-jr> :P
+18:09:09 <gmaxwell> I'll have cool syncup graphs in a bit.
+18:12:05 <justmoon> gmaxwell: I got 80000 blocks in ten minutes so far - that would still be significantly slower than bitcoinjs (about 50%)
+18:12:12 <justmoon> obviously the real test will be the larger blocks
+18:12:34 <justmoon> gmaxwell: have you run the unmodified client on the same system? how long does that take?
+18:23:35 <gmaxwell> justmoon: you're slow, I took 100 seconds to get 80k blocks.
+18:23:54 <justmoon> gmaxwell: how long does the unmodified client take for you?
+18:24:36 <justmoon> I think you are testing on >3 times faster hardware than I am :)
+18:24:57 <justmoon> I got to 110000 blocks after 20 minutes (bitcoinjs does it in 6)
+18:25:44 <gmaxwell> 01/03/12 17:51:33 SetBestChain: new best=00000000839a8e6886ab  height=1 work=8590065666
+18:25:47 <gmaxwell> 01/03/12 18:21:04 SetBestChain: new best=00000000000004c0de2c  height=160458 work=201667296186438652831
+18:25:56 <gmaxwell> Just finished measuring patched with timestamps.
+18:26:11 <forrestv> luke-jr, oh yeah, forgot about that, but that's just an implementation detail :P
+18:27:14 <justmoon> gmaxwell: unmodified client, how long does it take on that same system you're testing the patch on - seems like a percentage improvement would be a useful figure, even a rough one
+18:28:06 <gmaxwell> justmoon: stop!
+18:28:13 <gmaxwell> justmoon: :) you're asking the same question over and over again.
+18:28:26 <justmoon> gmaxwell: I'm known to be persistent :)
+18:28:27 <gmaxwell> justmoon: I'm measuring that now. But it takes a while to sync up in order to answer!
+18:28:35 <justmoon> gmaxwell: kk, sorry
+18:28:53 <gmaxwell> ask again _tomorrow_ thats how slow it is without the patch for me.
+18:28:54 <gmaxwell> :)
+18:29:02 <justmoon> hmm, weird
+18:29:04 <gmaxwell> (I'll give some halarious partial results in a bit)
+18:31:18 <luke-jr> gmaxwell: instead of comparing time from block 1 to 160458, compare number of blocks in 30 minutes ;)
+18:31:47 <luke-jr> maybe not perfect, but still a general idea
+18:32:27 <justmoon> I got 120000 blocks in 30 minutes with gmaxwell's patch and 145000 for bitcoinjs
+18:32:40 <imsaguy> gmaxwell: you're lucky vragnaroda only just now joined :p
+18:33:26 <vragnaroda> imsaguy: I still smacked him in #bitcoin.
+18:36:27 <justmoon> gmaxwell: OS and system specs would be good to know
+18:36:40 <justmoon> gmaxwell: maybe your OS has a bug in mlock/munlock?
+18:46:16 <luke-jr> IMO, mlock is basically useless so long as we're not secure-deleting unencrypted wallet files ;)
+18:48:50 <justmoon> kind of interesting, with node-bitcoin-p2p I don't care about zeroing memory, because it doesn't handle any secrets
+18:49:19 <luke-jr> wumpus: wumpus where are you? :P
+18:49:19 <BlueMatt> the reason for the memory zeroing is to prevent use-after-free attacks
+18:49:26 <BlueMatt> not to clear secrets
+18:49:31 <midnightmagic> luke-jr: unless someone cares about whether their swap is vulnerable to analysis, though right?
+18:49:32 <BlueMatt> (CDataStream never handles secrets
+18:49:33 <BlueMatt> )
+18:49:36 <BlueMatt> have to board bbl
+18:51:02 <justmoon> so what if an attacker uses-before-free...
+18:53:10 <BlueMatt-mobile> justmoon then zeroing wont help
+18:54:02 <LightRider> Is it possible to construct a bitcoin transaction such that anyone can spend the result?
+18:54:19 <BlueMatt-mobile> Yes very easily
+18:54:31 <BlueMatt-mobile> (With nonstd txn)
+18:54:33 <gmaxwell> justmoon: http://people.xiph.org/~greg/bitcoin-sync.png
+18:54:44 <gmaxwell> http://people.xiph.org/~greg/bitcoin-sync-speed.png
+18:55:05 <justmoon> lol
+18:55:14 <BlueMatt-mobile> Heh oh god
+18:55:21 <justmoon> gmaxwell: there is more to the story than just zeroing memory
+18:55:39 <luke-jr> midnightmagic: swap isn't special
+18:55:41 <BlueMatt-mobile> Kinda depressing that no one noticed that...
+18:55:42 <gmaxwell> justmoon: it's not zeroing memory thats the issue, it's calling mlock.
+18:55:45 <justmoon> for me your patch does maybe a 40% improvement
+18:55:54 <justmoon> at most
+18:55:55 <gmaxwell> justmoon: and mlock blows up the TLB.
+18:56:07 <justmoon> so something is going on on your system that isn't on mine
+18:56:12 <BlueMatt-mobile> gmaxwell can you benchmark how much time zeroing takes?
+18:56:15 <gmaxwell> justmoon: may be worse on AMD vs intel. ... though, I'm also pulling from an mlocked fixed node.
+18:56:21 <gmaxwell> (I'm still zeroing in mine)
+18:56:42 <BlueMatt-mobile> Can you test nonzerod
+18:56:54 <gmaxwell> BlueMatt-mobile: I would, but your patch didn't compile as was.
+18:56:58 <justmoon> gmaxwell: right... pulling from a fixed node would probably be a good idea, wouldn't it.... *facepalm*
+18:57:00 <gmaxwell> and I didn't feel like fixing it.
+18:57:09 <BlueMatt-mobile> gmaxwell fixed now
+18:57:23 <gmaxwell> okay. I'll let the embarassing mode run for a bit longer..
+18:57:29 <BlueMatt-mobile> (I REALLY need to stop coding at night
+18:57:31 <gmaxwell> justmoon: I'm also just a lot faster than you for some reason.
+18:57:31 <BlueMatt-mobile> )
+18:58:09 <justmoon> gmaxwell: hardware maybe? mine is a four year old core duo with a 5400rpm hard drive on its last leg :)
+18:58:42 <gmaxwell> oh. yea, you're getting fsync bound.
+18:59:17 <gmaxwell> This is on a X6 1055T with a super fast ssd and fs logging disabled.
+18:59:40 <justmoon> lol
+19:00:46 <gmaxwell> https://people.xiph.org/~greg/with.fix.debug.log.xz  < here is the debug log from that run.
+19:01:11 <gmaxwell> justmoon: but hey, 40% is still nice on a system that is otherwise 'slow'
+19:01:43 <justmoon> gmaxwell: yeah, I was just freaking out because if it was faster than bitcoinjs, then I just wasted two months of my life :)
+19:01:50 <luke-jr> lol
+19:02:09 <gmaxwell> justmoon: oh well, you may be in trouble if someone takes out the fsync crap. ;)
+19:02:44 <luke-jr> :D
+19:02:46 <justmoon> gmaxwell: maybe you could run bitcoinjs on your beastmachine sometime - I need to fix some bugs of my own first though
+19:02:58 <justmoon> also: challenge accepted :P
+19:03:35 <BlueMatt-mobile> justmoon tmpfs?
+19:05:05 <justmoon> BlueMatt-mobile: that machine has 2GB of memory - might work, but tight
+19:05:23 <justmoon> also tmpfs is kinda cheating :P
+19:05:25 <BlueMatt-mobile> Oh...
+19:05:36 <BlueMatt-mobile> Buy a new machine?
+19:05:52 <gmaxwell> BlueMatt-mobile: pull 740 gives me b92bbfce3fab46a79b5f06c746761a59891a3b9e which still doesn't build for me
+19:06:03 <justmoon> my desktop is faster - but... it's complicated
+19:07:05 <justmoon> although...
+19:07:20 <justmoon> if I run on tmpfs anyway I could use a livecd
+19:07:26 <justmoon> brb
+19:07:40 <BlueMatt-mobile> gmaxwell i never tested it just fixed the function that looked culprity
+19:08:25 <gmaxwell> the explody part is
+19:08:25 <gmaxwell> serialize.h:934:10: error: ‘void CDataStream::insert(CDataStream::iterator, std::vector<char>::const_iterator, std::vector<char>::const_iterator)’ cannot be overloaded
+19:08:36 <gmaxwell> (and since it's a C++ ism I'm not touching it)
+19:08:42 <BlueMatt-mobile> Arg.. .
+19:09:09 <BlueMatt-mobile> Oh come on that is the simplest error ever...just remove the func in question
+19:12:35 <gmaxwell> BlueMatt-mobile: oh that was easy. I guess I should have looked.
+19:12:51 <BlueMatt-mobile> Yep
+19:19:01 <gmaxwell> BlueMatt-mobile: measurably faster, but it might end up taking longer because the keypool gen is still slow. :)
+19:19:10 <gmaxwell> Graphs when it finishes.
+19:20:28 <sipa> gmaxwell: new idea: for tried addresses, 256 buckets of 64 addresses, each based on high bits + 4 possibilities per low bits
+19:21:16 <sipa> gmaxwell: for non-tried addresses, 256 buckets of 64 addresses, where in a first step 64 buckets are selected based on high bits of source, and in a second step one of those is selected based on the address itself
+19:21:44 <sipa> this means that an attacker will have to send from many many source before he can cover all 256 buckets, as each source only covers 64 of them
+19:26:10 <luke-jr> oh ugly!
+19:26:16 <luke-jr> Devcoin uses version 0 for their addresses too
+19:26:18 <gmaxwell> I think thats quite attractive.
+19:26:27 <luke-jr> gmaxwell: then you fail
+19:26:28 <gmaxwell> oh
+19:26:39 <gmaxwell> I thought you were responding to sipa
+19:26:40 <luke-jr> :p
+19:26:41 <gmaxwell> yea that sucks.
+19:27:01 <sipa> luke-jr: their problem
+19:27:08 <luke-jr> yeah
+19:27:28 <luke-jr> I was considering spending the 12 BTC to mine up to their merged mining block
+19:27:38 <luke-jr> but I've decided to treat it like any other scamcoin :P
+19:29:16 <sipa> gmaxwell: that would add up to about 1.3 MiB memory for all addresses... acceptable i think
+19:29:23 <sipa> max
+19:29:24 <gmaxwell> sipa: I assume still using a randomized hash function for all this? that sounds pretty good.
+19:29:30 <sipa> yes
+19:29:41 <sipa> with a nonce that should be unknown to attackers
+19:30:40 <sipa> maybe use only 64 buckets total for the known addresses - you prefer not to use those, but need them to find a stable connection
+19:30:48 <gmaxwell> Plus with random eviction... oh la la. I like this.
+19:32:22 <gmaxwell> sipa: make known smaller, but make eviction from known insert into unknown again?
+19:32:41 <gmaxwell> (or perhaps only do so probablistically)
+19:33:14 <gmaxwell> (I guess the latter since we do want nodes to forget about addresses eventually)
+19:33:48 <CIA-100> bitcoin: p2k * r76696d3caae2 ecoinpool/ (README.md apps/ecoinpool/rebar.config): Fixed Issues on Erlang R15B http://tinyurl.com/7n8ttk4
+19:33:50 <gmaxwell> oh I guess insert into unknown if there is room in unknown and then only insert into unknown with low probability.
+19:33:51 <CIA-100> bitcoin: p2k * r64dfcb915142 ecoinpool/ (41 files in 10 dirs): Web Frontend for ebitcoin http://tinyurl.com/6v6a46p
+19:34:04 <sipa> i'd rather remove them if evicted from known
+19:34:35 <sipa> if you hear from it again, it gets re-added to unknown anyway
+19:35:49 <sipa> of course, you don't want to make eviction forget you about too many good nodes
+19:36:38 <sipa> you could say: if unknown is X% full, eviction from known has (100-X)% chance to cause a move to unknown, otherwise remove
+19:36:39 <gmaxwell> oh, when a unknown node connects... swap it with the node it would evict if it would evict one.
+19:37:00 <sipa> how do you ever forget about a node then?
+19:37:14 <gmaxwell> it'll get replaced by new unknown nodes you learn about.
+19:37:15 <sipa> ah, by eviction caused by new unknowns
+19:37:22 <sipa> sounds good
+19:37:38 <sipa> what if a known node fails to connect?
+19:38:14 <gmaxwell> well, we don't want to evict your whole good pool just because your network burped.. so two issues.. how to measure failure and what to do about it.
+19:38:33 <gmaxwell> if you've measured failure in (some) reliable way, then I think you could just toss the node.
+19:38:41 <sipa> just try another? or do we want to keep stats, and after N subsequent failures just remove it
+19:39:48 <gmaxwell> thats the obvious thing to do.. count the failures.. fails n times toss it so long as the good pool is at least half full or whatever.
+19:39:58 <gmaxwell> if it's not half full, then leave it there.
+19:40:52 <sipa> with a random pre-selection based on source IP, you need about 20 (high bits of) sources to get a reasonable chance at poisoning the entire cache
+19:41:24 <sipa> if the pre-selection is only 32 nodes, you need about 40 sources
+19:41:46 <sipa> would be nice if you'd need >256 sources, as that would mean a /8 doesn't suffice
+19:41:51 <sipa> but that's unreasonable
+19:43:55 <gmaxwell> sipa: might want to reserve a bin to only be reachable by dnsseed.
+19:44:36 <gmaxwell> e.g. so you'd have to have your 40 sources plus a dnsseed.
+19:46:29 <sipa> and other fixed sources, like -addnode, or builtin seed ips
+19:47:32 <gmaxwell> (though I think when the good nodes list is ~empty it should just be directly populated with dnsseed, but thats mostly a seperate matter)
+19:51:23 <gmaxwell> BlueMattBot: you're 12 seconds faster.. which is good if you consider that you take 16 seconds longer for the keypool additions.
+19:51:23 <BlueMattBot> gmaxwell you may not issue bot commands in this chat!
+19:51:34 <gmaxwell> damnit
+19:53:01 <Backburn2> i heard gavin is giving away free hats here in about an hour
+19:53:51 <sipa> hmm the OP_EVAL discussion is in 10 minutes?
+19:54:21 <Backburn2> 21:00 UTC is in hour and 10 right?
+19:55:02 <nanotube> whatever happens with op-eval, i'll just say, let's give it plenty of time to cure, before pushing it out into a client release.
+19:55:19 <Backburn2> discussion started early XD
+20:00:55 <gmaxwell> new graphs: http://people.xiph.org/~greg/bitcoin-sync.png
+20:01:01 <gmaxwell> http://people.xiph.org/~greg/bitcoin-sync-speed.png
+20:01:10 <gmaxwell> http://people.xiph.org/~greg/bitcoin-sync-speed-smooth.png
+20:02:26 <Backburn2> yummy
+20:03:12 <gmaxwell> (so it _is_ 1000x faster.. but only for the first few blocks. :) )
+20:03:17 <marf_away> wow
+20:03:22 <marf_away> is that in 0.6?
+20:03:36 <sipa> it will be
+20:03:38 <gmaxwell> marf_away: not merged yet, but I'm sure some form of it will be.
+20:04:01 <gmaxwell> marf_away: YMMV, some systems may not suffer from mlock as much as this one does.
+20:04:16 <marf_away> was it a bug or is it now less secrue?
+20:04:51 <gmaxwell> It was a bug. Some reasonable security improvement also changed a whole bunch of non-security-relevant stuff.
+20:05:48 <gmaxwell> bluematt's patch arguably hurts security a little.. but its also not that much faster.. e.g. 30 seconds out of 30 minutes of work.
+20:07:02 <luke-jr> marf_away: that being said, stuff has been "will be in 0.5" that wasn't either
+20:08:57 <gmaxwell> luke-jr: you really think _that_ is going to miss the next release, whatever the heck it is? :)
+20:09:13 <luke-jr> gmaxwell: who knows
+20:09:51 <luke-jr> does anyone know if the bug fixed in 56c6e3696d0f8e222395be00f9e532412781b339 affects 0.4 or 0.5?
+20:09:57 <luke-jr> or if it just applies to OP_EVAL?
+20:10:32 <luke-jr> (I don't mean "does the code merge" - it does - but whether the problem it's "fixing" is actually a problem before OP_EVAL)
+20:10:57 <BlueMatt> luke-jr: anything post encryption, if you are talking about the gmaxwell-found slowness
+20:11:30 <genjix> why do people prefer tor over i2p?
+20:11:39 <genjix> is it because tor has exit nodes?
+20:11:48 <gavinandresen> i2p has exit nodes....
+20:12:34 <gavinandresen> luke-jr: I'm pretty sure 56c does apply to old releases, but you'd have to ask wumpus to be absolutely sure (I think if you used RPC send commands you could confuse the GUI wallet)
+20:12:40 <genjix> ah they are called out proxy... still why is tor more preferred?
+20:12:51 <gavinandresen> genjix: better marketing?
+20:13:25 <gavinandresen> tor definitely has better packaging than i2p
+20:13:43 <gmaxwell> genjix: http://www.i2p2.de/how_networkcomparisons
+20:14:14 <genjix> gmaxwell: yeah i'm reading that and the benefits of i2p seem far better than tor
+20:14:17 <genjix> "Designed and optimized for hidden services, which are much faster than in Tor"
+20:14:33 <genjix> "Fully distributed and self organizing"
+20:14:45 <genjix> tor's argument is just "we are more popular because."
+20:14:53 <luke-jr> "Java, not C (ewww)" <-- why I2P sucks
+20:15:33 <welterde> (and vice-versa ;)
+20:15:40 <luke-jr> no, C is great
+20:15:49 <genjix> 1 good java coder is better than 100 bad c coders
+20:16:06 <genjix> a good artist doesnt blame his tools
+20:16:12 <BlueMatt> yay religious wars
+20:16:20 <gavinandresen> If I had infinite time, I might learn a whole lot more about network programming and i2p-ize bitcoin....
+20:16:27 <genjix> note: i dislike java
+20:16:27 <luke-jr> genjix: maybe, but nobody wants to *use* Java ;)
+20:16:35 <helo> 1 good c coder is better than 1024 bad java coders
+20:16:39 <luke-jr> Java-the-language isn't too bad
+20:16:46 <luke-jr> but Java-the-VM sucks
+20:17:06 <welterde> luke-jr: still better than all other VMs
+20:17:08 <genjix> i dunno. infinite namespace recursion is pretty bad :p
+20:17:19 * BlueMatt gets popcorn
+20:17:29 <genjix> and fuzzy lifetime for objects is horrid
+20:17:29 <luke-jr> welterde: not true
+20:17:35 <genjix> means RAII is not possible
+20:17:40 <luke-jr> only Java manages to eat tons of memory for nothing
+20:17:49 <sipa> please
+20:17:51 <luke-jr> the only other language close to that is PHP and IIRC it's interpreted
+20:18:02 <welterde> luke-jr: uh.. perl is worse than that
+20:18:09 <luke-jr> welterde: no way, perl is ultra-light
+20:18:22 <rjk2> gavinandresen: don't say that too loud, otherwise you might get druggies breathing down your neck for it to happen RIGHT NOW OMG
+20:18:22 <welterde> luke-jr: not true ;)
+20:18:33 <luke-jr> welterde: very true
+20:18:53 <luke-jr> Perl programs use a tiny fraction of the memory used by PHP and PHP uses a fraction of the memory used by Java
+20:18:57 <luke-jr> for the same tasks
+20:18:57 <welterde> luke-jr: maybe just on my systems.. dunno
+20:19:19 <phantomcircuit> we should be using PHP for network stuff
+20:19:24 <phantomcircuit> seems to work well for webs
+20:19:29 * phantomcircuit runs
+20:19:29 <rjk2> lol
+20:19:46 <Backburn2> <3
+20:20:00 <luke-jr> I agree with phantomcircuit: let's rewrite Bitcoin in all Perl.
+20:20:01 <welterde> phantomcircuit: seen people try that.. worked.. really.. well.. ;)
+20:20:33 <luke-jr> including redefining Scripts to be Perl scripts
+20:20:57 <luke-jr> >:p
+20:21:06 <genjix> d:<
+20:21:08 <luke-jr> who runs Vircurex btw?
+20:21:10 <luke-jr> it's down
+20:21:14 <welterde> luke-jr: and at least I can compile and run my java applications(ok.. just i2p more or less) on machines with < 1GB of ram..
+20:21:30 <luke-jr> welterde: can you? I can't.
+20:21:31 <welterde> (not true for many c++ applications :>)
+20:21:35 <luke-jr> I can't compile Java period really.
+20:21:42 <luke-jr> why can't Java compile in some simple way?
+20:22:00 <luke-jr> GCJ works ok for single-class projects, but who knows for anything complex
+20:22:08 <justmoon> gmaxwell: still there?
+20:23:21 <welterde> luke-jr: I guess we are back to I don't have 16GB of ram in my machine ;)
+20:24:16 <welterde> luke-jr: and btw.. it says so in the perl manpage somewhere too
+20:24:55 <welterde> (high memory usage that is)
+20:26:11 <luke-jr> welterde: that'
+20:26:14 <luke-jr> welterde: that's MY point
+20:26:32 <welterde> that perl consumes loads of loads of memory?
+20:27:21 <luke-jr> no, Perl does not
+20:28:35 <welterde> luke-jr: what stuff programmed in perl do you use?
+20:29:20 <luke-jr> I maintain a VoiceXML browser, various interpretors, a MIPS emulator, and a bunch of other toys
+20:29:24 <gmaxwell> justmoon: kinda
+20:31:07 <welterde> luke-jr: hmm.. so more or less nagios-frontend-scale
+20:31:16 <gavinandresen> luke-jr: I reworked -blocknotify; can you help test?  https://github.com/gavinandresen/bitcoin-git/commit/28decb4c07f8f292f91eff02f94e38ec33a6e34a
+20:31:51 <luke-jr> gavinandresen: I intentionally didn't use system()
+20:31:57 <gavinandresen> luke-jr: why not?
+20:32:07 <welterde> luke-jr: maybe all perl-software I use just sucks.. but they all consume loads of ram ;)
+20:32:19 <luke-jr> gavinandresen: it blocks
+20:32:31 <gavinandresen> .... thats why I use boost::thread....
+20:33:00 <luke-jr> oh right
+20:33:15 <welterde> (scripts.. sure.. I couldn't care less.. but long running processes.. annoying)
+20:33:48 <luke-jr> gavinandresen: is system() portable to Windows?
+20:33:58 <gavinandresen> yes, according to Mr. Google and MSDN
+20:35:41 <luke-jr> probably for performance, blocknotify has traditionally not occurred during the initial download
+20:35:49 <gavinandresen> luke-jr: yes, I was just about to bring that up....
+20:36:09 <gavinandresen> luke-jr:  it seems to me better to notify if you are catching up with the chain, rather than not....
+20:36:35 <gavinandresen> luke-jr: because whatever command you call can look at timestamps and ignore old blocks if it doesn't care
+20:36:44 <luke-jr> that could become a DoS, though
+20:37:09 <gavinandresen> luke-jr: how?  new blocks have to have good proof-of-work or they get dumped
+20:37:39 <luke-jr> gavinandresen: if they can delay enough blocks, suddenly you have a ton of PIDs used up…
+20:38:11 <luke-jr> considering a new thread uses up a PID internally, then system() forks and execs sh, then sh forks and execs your command(s)
+20:38:20 <welterde> luke-jr: anyway... at least we don't have as many bufferoverlows / heapoverflows / etc. to fix as tor.. that's at least *something*, right? ;)
+20:38:42 <luke-jr> welterde: I write perfect code, so I wouldn't know.
+20:38:44 <luke-jr> :P
+20:38:59 <luke-jr> also disclaimer: I don't use Tor either
+20:39:35 <genjix> "< welterde> luke-jr: anyway... at least we don't have as many bufferoverlows / heapoverflows / etc. to fix as tor."
+20:39:38 <genjix> sick brag
+20:40:08 <luke-jr> (in reality, using a high-level language to avoid bugs really just means that *when* you encounter said bug, you *can't* really fix it)
+20:40:15 <welterde> luke-jr: heh.. so I have heard :P
+20:41:12 <welterde> luke-jr: sure.. but I have yet to see such a bug that can be exploited from outside
+20:41:13 <luke-jr> gavinandresen: anything that really needs to look at old blocks, can always scan for them with a "startup" program too
+20:41:28 <gavinandresen> luke-jr:  I think the real danger is DoS'ing yourself by running -blocknotify=...  on a brand-new install... Ok, I'll make if !InitialDownload
+20:41:54 <welterde> genjix: but it's true ;)
+20:42:08 <luke-jr> gavinandresen: if you have no PID limits in place, that's probably the only real risk; but a sanely configured system will have strict PID limits to stop a user from forkbombing the whole system
+20:42:52 <luke-jr> gavinandresen: if you're intending to replace my branch, also need to add the documentation in init.cpp
+20:43:10 <luke-jr> (not sure if that's the intent, or if you expect me to merge/replace my branch with these changes)
+20:43:49 <luke-jr> btw, this rework is a good example of the difference between a C programmer and a C++ programmer :p
+20:44:03 <luke-jr> you managed to replace 119 lines with like 30 ;)
+20:44:15 <gavinandresen> I just hate #ifdefs
+20:44:20 <luke-jr> heh
+20:44:22 <welterde> genjix: but yeah.. we have about as many "high level" bugs as tor
+20:45:18 <BlueMatt> gavinandresen: #ifdef bool x = 1; #else bool x = 0; #endif if(x) doSomething;
+20:45:35 <gavinandresen> ... don't get me started on #ifdef UPNP.....
+20:45:59 <luke-jr> well, *that* is *very good* use of #ifdef :p
+20:46:19 * justmoon wonders what is smaller: the SHA256 hashes of all blocks or a bzip2 of the block headers
+20:46:19 <sipa> and hardly anyone gets it the first time
+20:46:26 <luke-jr> sipa: well, that's the build system's problem
+20:46:50 * justmoon just answered his own question
+20:48:04 <LightRider> ok guys, I just had bitcoinqt crash on me. How can I best help you determine the problem?
+20:48:24 <LightRider> I created a minidump from processexplorer, and I have the main thread stack copied
+20:48:44 <sipa> LightRider: can you pastebin it somewhere?
+20:48:48 <sipa> *paste
+20:49:08 <luke-jr> LightRider: most likely the main thread is useless
+20:49:13 <luke-jr> LightRider: can you get the other threads?
+20:49:27 <LightRider> Yeah, i have all the threads available
+20:49:28 <sipa> justmoon: the bzip2 being smaller seems impossible to me
+20:49:44 <justmoon> sipa: of course it is, it contains two sha hashes per block ^^
+20:49:53 <sipa> exactly
+20:49:53 <justmoon> I just needed to write it down to realize it for some reason
+20:50:30 <LightRider> Is it possible to pastebin a .dmp file?
+20:51:24 <luke-jr> I think he  meant the stacktrace
+20:51:27 <LightRider> ah
+20:55:09 <LightRider> http://yfrog.com/gyw9uip
+20:55:17 <LightRider> which one of those are you interested in?
+20:55:29 <genjix> https://en.bitcoin.it/wiki/Meetings
+20:55:50 <genjix> i'll put logs on there after
+20:56:14 <luke-jr> genjix: it's backward!
+20:56:17 <luke-jr> 2011-01-03
+20:56:47 <jim618> 2012-01-03  !
+20:56:48 <genjix> in europe it's DD/MM/YYYY :)
+20:57:13 <luke-jr> genjix: I don't care how backward Europe is.
+20:57:20 <luke-jr> jim618: oh right
+20:57:21 <sipa> YYYY/MM/DD or DD/MM/YYYY, i don't care
+20:57:29 <sipa> as long as it is not YYYY/DD/MM
+20:57:31 <jim618> It is 2012 - Happy New Year
+20:57:37 <sipa> hello jim618!
+20:57:41 <genjix> bike shed paint
+20:57:42 <luke-jr> sipa: you mean MM/DD/YYYY
+20:57:47 <sipa> luke-jr: yeah, that
+20:58:02 <BlueMatt> how about Jan 3, 2012
+20:58:02 <BlueMatt> keeps everyone happy?
+20:58:25 <luke-jr> no
+20:58:28 <luke-jr> 2012 Jan 3
+20:58:48 <genjix> we still has 10 mins
+20:58:54 <luke-jr> or better still, 7 Anuary 
+20:58:56 <genjix> BlueMatt: good idea
+20:58:56 <gribble> New news from bitcoinrss: gavinandresen opened pull request 743 on bitcoin/bitcoin <https://github.com/bitcoin/bitcoin/pull/743>
+20:59:30 <sipa> what's wrong with you people? just use 0x4D2238D0
+20:59:32 <gavinandresen> There's an RFC for dates... I think 3 Jan 2012  adheres to the standard
+20:59:48 <luke-jr> 2012-01-03 does too
+20:59:51 <genjix> hoooo lol i put 2011
+21:00:13 <sipa> the first days of the next year actually belong to the previous one
+21:00:17 <sipa> everybody knows that
+21:00:58 <gavinandresen> I like eleven, but I don' t think I'll get away with dating my checks  34 Dec 2011
+21:01:25 <luke-jr> :P
+21:02:28 <genjix> so i guess there is no new OP_EVAL now
+21:03:07 <genjix> instead there's a new script template which will be evaluated implicitly
+21:03:22 <sipa> the magic hash script
+21:03:28 <jrmithdobbs> gavinandresen: that rfc basically makes every known human date format "valid" and is a bitch
+21:03:58 <sipa> fine; meating time?
+21:04:04 * BlueMatt still thinks we should add a flagging OP_NOP1 to the front
+21:04:05 <sipa> meeting!
+21:04:16 <phantomcircuit> gavinandresen, there are several RFCs for dates
+21:04:17 <gavinandresen> mmmm, meat
+21:04:19 <genjix> yep
+21:04:25 <sipa> i definitely wouldn't mind an OP_NOP1 in front
+21:04:43 <gavinandresen> I'm firmly against putting an extra byte in front.
+21:04:45 <genjix> i would like an OP_NOP1 too if simply for the future when things become muddled.
+21:05:01 <justmoon> I'm against adding an extra byte and using up OP_NOP1 for no good reason
+21:05:10 <gavinandresen> ... but is that the first item on the agenda?  Is there an agenda?
+21:05:10 <justmoon> if you mean that script add OP_NOP to the front
+21:05:12 <genjix> the python mantra: in the face of ambiguity, avoid the temptation to guess
+21:05:29 <justmoon> i.e. if you *don't* want code replacement to happen
+21:05:35 <justmoon> add OP_NOP
+21:05:36 <sipa> justmoon: it's not using up; OP_NOP1 can still be used to signify other "special" scripts later
+21:06:01 <genjix> OP_NOP1 = this script, OP_NOP1 OP_NOP1 = another script, ...
+21:06:12 <justmoon> sipa: well, I'm trying to use the logic of the people who are in favor of the OP_NOP1
+21:06:38 <justmoon> sipa: i.e. that people are going to want to actually use some awkward script you should never use in practice
+21:06:40 <sipa> justmoon: i don't like giving a special meaning to an otherwise ordinary and perfectly valid script
+21:07:05 <justmoon> sipa: I don't like adding a byte purely to make you happy
+21:07:12 <sipa> fair point
+21:07:28 <genjix> yeah there's also the issue of blockchain bloat
+21:07:44 <luke-jr> I don't think scripts should be special-cased.
+21:07:48 <gavinandresen> I don't like adding extra rules to the BIP that say what happens if the first byte is OP_NOP1 and the next ones are NOT HASH <> EQUAL
+21:07:52 <genjix> and then what gavin said about extra rules
+21:08:41 <genjix> ok, well i dont feel too strongly about having the byte. it would be nice. whatever.
+21:08:56 <luke-jr> I prefer the original OP_EVAL.
+21:09:00 <luke-jr> with recursion fixed.
+21:09:01 <gavinandresen> I hate to bring it up.... but the byte could be in the scriptSig
+21:09:44 <luke-jr> gavinandresen: so an attacker can just say "don't execute this" and bypass the whole thing?
+21:09:45 <genjix> so you're saying that OP_DUP OP_HASH160 <> OP_EQUAL would be valid?
+21:09:51 <genjix> what's to stop me spending that
+21:10:20 <justmoon> o_O - I think gavin just means putting the OP_NOP1 marker byte somewhere else
+21:10:22 <gavinandresen> luke-jr: you're right, that wouldn't work.  never mind
+21:11:04 <genjix> what's the timescale for this last idea?
+21:11:14 <genjix> because it is pretty good imo and is good enough
+21:11:33 <justmoon> genjix: two weeks delay compared to OP_EVAL
+21:11:33 <BlueMatt> who wants to volunteer to implement it?
+21:11:34 <genjix> and it's simple enough that there doesn't seem to be any problems
+21:11:57 <sipa> i don't like "doesn't seem to be"
+21:12:35 <justmoon> *crickets*
+21:12:40 <genjix> well the other ideas all had nagging feelings for me
+21:12:41 <gavinandresen> I implemented it yesterday, it is only about 20 lines of code to do the validation
+21:12:43 <Eliel> how does the current version react to transactions with one of the reserved opcodes in them?
+21:12:47 <genjix> but this one is nice it seems
+21:13:03 <genjix> Eliel: well in bitcoin there are a bunch of OP_NOP... which are ignored
+21:13:15 <Eliel> ah, ok, so those are the reserved ones.
+21:13:22 <genjix> the idea was before to replace them, but now there won't be any new OPs introduced
+21:13:34 <justmoon> gavinandresen: does EvalScript() need any modification at all for PayToScriptHash?
+21:13:53 <gavinandresen> justmoon: no
+21:14:07 <justmoon> yeah, so that's something I really like
+21:14:09 <gavinandresen> justmoon: It is all done a level higher, in VerifyScript
+21:14:15 <justmoon> exactly
+21:14:16 <gmaxwell> meh, byte bloat.
+21:14:21 <genjix> so the old transaction was DUP HASH160 <pubkey hash> EQUALVERIFY CHECKSIG : <sig> <pubkey>.
+21:14:28 <genjix> the new one is like:
+21:14:42 <Eliel> I'd personally favor redefining one of the NOPS but that wouldn't be backwards compatible I guess. perhaps have this hackiness be temporary measure so you can cut out even more bytes in the future once all clients have support?
+21:14:52 <BlueMatt> gavinandresen: oh, is there a pull?
+21:14:58 <genjix> DUP HASH160 <hash of code> EQUAL : <sig> <<pubkey hash> CHECKSIG>
+21:15:13 <gavinandresen> BlueMatt: no pull yet, still testing/polishing.  And waiting for the results of this meeting
+21:15:36 <gavinandresen> genjix:  No, new would be:    HASH160 <> EQUAL
+21:15:38 <BlueMatt> so, what, do we vote on if we are all good with this solution?
+21:15:38 <genjix> and the client sees the output script and understands implicitly to execute the top stack item at the end or start
+21:15:42 <gavinandresen> (no need to DUP)
+21:15:44 <genjix> ok
+21:15:56 <luke-jr> what is the current spec we're discussing?
+21:16:07 <sipa> magic hash script
+21:16:15 <sipa> or how is it called?
+21:16:17 <luke-jr> so exactly the worst possible option
+21:16:19 <luke-jr> ?
+21:16:24 <justmoon> sipa: PayToScriptHash
+21:16:25 <genjix> magic hash script will do :p
+21:16:44 <BlueMatt> (for the record /me is lagging by anywhere from 10 to 60 sec, so dont expect responses...)
+21:17:41 <genjix> i think the only checks done during block validation which regard the scripts are the sig ops count
+21:18:42 <luke-jr> and what if i really want my data to be DATA and NOT a script?
+21:19:18 <BlueMatt> in the interest of time (since Id assume most people understand the current magic hash script idea pretty well) can we vote on using an OP_NOP1, and then vote on the final solution?
+21:19:27 <justmoon> luke-jr: OP_NOP OP_HASH160 <> OP_EQUAL
+21:19:28 <sipa> then don't place it in a place that is declared by the protocol to contain a script?
+21:19:39 <genjix> eh i prefer not voting on dangerous issues.
+21:19:41 <gavinandresen> luke-jr: or OP_RIPEMD160 <> OP_EQUAL
+21:19:58 <justmoon> luke-jr: or OP_HASH160 <> OP_EQUALVERIFY OP_1
+21:20:15 <gmaxwell> genjix: likewise.
+21:20:16 <luke-jr> and how about if I want to use a single SHA256 for the hash?
+21:20:20 <justmoon> but I guess gavinandresen's way saves one byte ;)
+21:20:41 <genjix> luke-jr: just put a NOP in there?
+21:20:54 <luke-jr> no, I mean for a script
+21:20:59 <BlueMatt> luke-jr: so that you get regular-looking addresses
+21:21:07 <sipa> i'm not too sure about hardcoding HASH160 as hash-function
+21:21:19 <sipa> but i guess it's equally easy to extend it in the future if necessary
+21:21:28 <justmoon> hmm
+21:21:30 <genjix> wait
+21:21:32 <luke-jr> OP_EVAL was far better than this ugly thing
+21:21:35 <sipa> (note that secp256k1 only has 128 bits of security anyway)
+21:21:40 <gavinandresen> Yeah, we're already in the HASH160 boat.
+21:21:52 <genjix> why not define OP_X to be OP_HASH160 + ... + OP_EQUAL?
+21:21:59 <genjix> OP_X ...
+21:22:03 <BlueMatt> if you dont hardcode hash function, you have to put hash function in addresses...
+21:22:07 <genjix> OP_X <code hash>
+21:22:08 <gmaxwell> I'm not super keen on the hardcoded hash either. But, meh.
+21:22:21 <gmaxwell> BlueMatt: nah, the address can imply OP_HASH160 without putting it in the script.
+21:22:21 <sipa> BlueMatt: no, the address type defines the function
+21:22:27 <justmoon> sipa: that doesn't necessarily means it's weaker than RIPE160
+21:22:31 <genjix> that would solve the extra rules, the ambiguity and wanting a marker byte
+21:22:37 <gavinandresen> genjix: because having old clients half-validate the transaction is valuable.
+21:22:37 <genjix> it is a composition of operations
+21:22:46 <genjix> ah damn that's right
+21:22:48 <gmaxwell> genjix: ++++
+21:22:53 <gmaxwell> oh
+21:22:54 <luke-jr> how about prepending the script data with <script version> and <hash type> ?
+21:22:58 <BlueMatt> sipa: yea, and youd have to change the address type...
+21:23:00 <genjix> yeah i lost it there :p
+21:23:30 <sipa> justmoon: no, indeed, but assuming RIPEMD160 + SHA256 is secure, you don't lose any of secp256k1's security by only using 160 bits
+21:23:32 <justmoon> gavinandresen: I recently argued that half-validation really is no validation, so...
+21:23:44 <gavinandresen> luke-jr: ... and while we're at it, lets change the standard DUP HASH160 <> EQUALVERIFY transaction too... NOT.
+21:24:13 <luke-jr> gavinandresen: I mean only for the eval'd scripts
+21:24:38 <justmoon> sipa: right, it's the "assuming RIPEMD160 + SHA256 is secure" part that I wanted to point out
+21:25:43 <sipa> i have no problem with the current proposal as such, assuming we can still do some nice, more extensive script-tweaking by introducing a more complete OP_EVAL (with possibly changed script language inside) later
+21:25:50 <sipa> however, i fear that will not happen at all then
+21:25:59 <justmoon> sipa: why not?
+21:26:07 <genjix> i think the script system is going to die
+21:26:07 <sipa> there won't be any need
+21:26:19 <genjix> why hasten the inevitable
+21:26:27 <sipa> i hope it doesn't
+21:26:30 <justmoon> sipa: I have no problem with having an OP_EVAL, just with having it be needed for the very basic use case of moving scripts to the scriptSig
+21:26:33 <gavinandresen> sipa: I know of at least two mining pool operators who are excited about a better scripting system...
+21:26:57 <sipa> good then
+21:27:02 <gmaxwell> I also hope it doesn't. Script is one of the most mindblowing and exciting parts of the system.
+21:27:07 <sipa> exactly
+21:27:23 <sipa> (and underexplored)
+21:27:32 <luke-jr> special-casing a specific template = fail
+21:27:48 <justmoon> more than not die I'm hoping that one day you'll be able to use it on the p2p network
+21:27:49 <genjix> yeah lol
+21:27:51 <gmaxwell> In order to grow bitcoin we need a big tent, too. And scripts make our tent bigger.
+21:27:54 <gavinandresen> Agreed, but I also agree with roconnor-- nobody fully understands it  (CODESEPARATOR has to have a use... right?  right?)
+21:28:02 <genjix> @luke-jr
+21:28:22 <gmaxwell> gavinandresen: thats why I'm not currently opposed to IsStandard... dampens down the scarriest stuff.
+21:28:54 <groffer> is the question of eliminating IsStandard off topic for this meeting?
+21:29:08 <genjix> no way lol
+21:29:24 <justmoon> gmaxwell: there are ways to slowly expand IsStandard, that was my main argument for static analyzability
+21:29:26 <gavinandresen> I had a couple of other things on my agenda:  first, what to do with BIP 12.  Outdate/rewrite, or update?
+21:29:54 <luke-jr> gavinandresen: BIP 12 is fine IMO
+21:29:54 <genjix> might be good for hisotorical purposes to keep it around
+21:30:00 <sipa> if we eliminate it, the only reasonable way is in steps... first incresasing number of scripts, maybe later have a list of safe instructions that are always permitted, then ...
+21:30:01 <genjix> but reject it
+21:30:18 <sipa> i'd just add a new BIP
+21:30:23 <genjix> sipa: how about a new script system that is phased in somehow
+21:30:28 <gavinandresen> Rejecting and adding a new BIP sounds good to me, I can write it up.
+21:30:37 <sipa> it's a different proposal altogether
+21:30:40 <genjix> yep thats the way
+21:30:47 <luke-jr> I gtg
+21:30:49 <genjix> keep the old one for history
+21:31:04 <luke-jr> hopefully there won't be a final decision made today - or at least not one that sucks
+21:31:06 <luke-jr> bbl
+21:31:53 <groffer> sipa: IsStandard is not applied to the blockchain itself
+21:31:59 <groffer> it creates a false sense of security
+21:32:02 <gavinandresen> Second, I think we should think about rules for counting CHECKMULTISIG sigOps when the CHECKMULTISIG is 'hidden' inside the scriptSig
+21:32:22 <gmaxwell> groffer: It makes any 'attack' involving funky txn costly.
+21:32:49 <gmaxwell> groffer: in practice it's effective. I don't think anyone here thinks isstandard protects us from outright vulnerabilties.
+21:33:05 <groffer> gmaxwell: just pass the !IsStandard txns to eligius - they will mine it
+21:33:06 <gmaxwell> groffer: rather it lets us discover "opps, add really subtracts, lets fix that because it's unused"
+21:33:16 <MC1984> so this is where the real action is
+21:33:29 <gmaxwell> groffer: no, not really. They'll mine some of them, sometimes, maybe.
+21:33:35 <justmoon> gavinandresen: I liked your proposal from the other day, count OP_1 - OP_16 followed by OP_CHECKMULTISIG as such and a lone OP_CHECKMULTISIG as 20
+21:34:17 <gavinandresen> justmoon: great, I'll make that part of the BIP  (and will have to write that code...)
+21:34:23 <sipa> justmoon: is that backward compatible?
+21:34:36 <sipa> it makes things that were illegal legal
+21:34:39 <justmoon> sipa: yes, as long as it applies only to the script literal
+21:34:48 <sipa> in that case, agree
+21:35:10 <gavinandresen> Yes, and it will have to be enforced only after the "full validation switchover" date.
+21:35:24 <gavinandresen> Which was my other agenda item:  how much to slip the rollout?
+21:35:40 <CIA-100> bips: genjix master * r7c1296b / bip-0012.md : BIP0012: Accepted -> Withdrawn. To be replaced by new proposal. - http://git.io/Zym2Pw https://github.com/genjix/bips/commit/7c1296b7b62b5a9c09668e1fd66817596d91e6d3
+21:35:47 <justmoon> gavinandresen: don't slip it at all, live dangerously!
+21:35:49 <justmoon> I kid I kid
+21:35:54 <gavinandresen> I'm proposing two weeks, so we look at the blockchain on Feb 1 for miner support, and, assuming 50+% support, rollout Feb 15
+21:36:01 <genjix> sounds good
+21:36:06 <sipa> what % do we require?
+21:36:10 <sipa> 60%, 70% ?
+21:36:30 <genjix> 50.01% :)
+21:36:33 <gavinandresen> Good question.  Eleven is my favorite number.... so 61% ?
+21:36:40 <justmoon> the bitcoin paper says 51% will do the job pretty quickly, doesn't it?
+21:36:45 <genjix> haha
+21:36:47 <gavinandresen> Oooh, yeah, 50.11%
+21:36:55 <genjix> XD
+21:37:02 <sipa> not too close to 50%...
+21:37:06 <justmoon> gavinandresen: I really thought your favorite number would be 12 now
+21:37:16 <gavinandresen> blasphemy
+21:37:38 <justmoon> but that question was serious - do we care about 51% vs 70%?
+21:37:43 <roconnor> I propose two months; also how specifically are you going to measure support and what will your sampling error be?
+21:37:53 <justmoon> I guess the measurement isn't perfectly accurate
+21:38:20 <genjix> roconnor: ask miners to put a string in their coinbase as a vote
+21:38:27 <gavinandresen> roconnor: I'll be asking the miners to put a string in their coinbase transactions
+21:38:45 <justmoon> I agree with roconnor as a developer but would like to distance myself from his position for political reasons (i.e. not being lynched)
+21:38:53 <gavinandresen> roconnor: ... and I've got a tool that tells me how many of the previous N blocks had a given string.
+21:38:58 <justmoon> two weeks sounds ok to me
+21:39:08 <roconnor> gavinandresen: and the N you plan to use is?
+21:39:36 <gavinandresen> roconnor: about 24 hours.  But I'll take a look at 24, 48, and maybe more, just to see variance
+21:39:37 <genjix> lets say 80% confidence
+21:39:52 <genjix> so i guess 1.5 sigma?
+21:40:15 <gmaxwell> genjix: it should be something like x% confidence on y% with y picked so that we don't reduce 6 confirms to less than 5 confirms security.
+21:40:19 <sipa> ;;bc,help
+21:40:19 <gribble> Alias bc,24hprc, Alias bc,altprofit, Alias bc,avgprc, Alias bc,bcm, Alias bc,bitpenny, Alias bc,blockdiff, Alias bc,blocks, Alias bc,bounty, Alias bc,btceur, Alias bc,btcgbp, Alias bc,btcguild, Alias bc,btcrub, Alias bc,btcto, Alias bc,calc, Alias bc,calcd, Alias bc,channels, Alias bc,convert, Alias bc,deepbit, Alias bc,diff, Alias bc,diffchange, Alias bc,eligius, Alias bc,estimate, Alias (2 more messages)
+21:40:23 <MC1984> this al sounds so hacky teehee
+21:40:32 <sipa> ;;bc,diffchange
+21:40:34 <gribble> Estimated percent change in difficulty this period | 4.69534022467 % based on data since last change | 8.01215569553 % based on data for last three days
+21:40:34 <genjix> yeah maybe hypothesis testing is better here
+21:40:39 <gmaxwell> MC1984: thats because almost any criteria is acceptable.
+21:40:41 <sipa> ;;bc,stats
+21:40:43 <gribble> Current Blocks: 160487 | Current Difficulty: 1159929.4972244 | Next Difficulty At Block: 161279 | Next Difficulty In: 792 blocks | Next Difficulty In About: 5 days, 7 hours, 9 minutes, and 36 seconds | Next Difficulty Estimate: 1214392.13348545 | Estimated Percent Change: 4.69534022467
+21:40:56 <gavinandresen> Can we assign one of you to figure out what x and y aught to be?
+21:41:17 <genjix> sure we can do that
+21:41:26 <sipa> gavinandresen: what about using an entire 2016-wide list of blocks
+21:41:33 <genjix> however it comes down to what amount of blocks come from which sources
+21:41:41 <genjix> i'm guessing mining pools are the majority of blocks
+21:41:46 <genjix> so it doesnt matter too much.
+21:41:48 <sipa> let's say from the 3rd to the 4th difficulty change from now
+21:42:14 <genjix> so the variance isnt going to be huge in sampling rates
+21:42:30 <genjix> because we have a large sample for a small population
+21:42:48 <LightRider> I'm getting a large number of log files in bitcoin/database is that normal?
+21:43:19 <gavinandresen> LightRider: yes, they'll get cleaned up if you restart
+21:43:22 <BlueMatt> LightRider: yes, patches welcome
+21:43:34 <LightRider> ok thanks
+21:43:47 <gmaxwell> sipa: one option is to use a criteria similar to one we might use if we were making this automatic.
+21:43:54 <genjix> BlueMatt: you want the log files kept. they are from WAL
+21:44:26 <BlueMatt> genjix: yea, but you want to limit the log files after stuff has been committed (takes too much disk during initial download)
+21:45:54 <genjix> if the new standard is documented then thats good
+21:46:00 <genjix> and the documentation is the code
+21:47:01 <genjix> reading the code helped me understand bitcoin, not forum or wiki posts because they can be ambiguous or unclear
+21:47:10 <ByteCoin> I'd like to point out an apparent inconsistency in the decisionmaking over the functionality enabled by OP_EVAL. Casascius' original proposal changed the way in which OP_CHECKSIG worked in a roughly analogous fashion to what Gavin is suggesting now. The proposal was rejected in favour of OP_EVAL at the time which was seen to be "cleaner".
+21:47:55 <sipa> yes, the current proposal is ugly, no doubt about it
+21:48:02 <sipa> the magic hash, i mean
+21:48:15 <genjix> yeah well whoever writes the BIP or code, gets to set the standard
+21:48:31 <ByteCoin> So why is the current "magic hash" proposal in danger of being adopted while Casascius' was rejected?
+21:48:35 <gmaxwell> This is still a general mechensism for pay to script if less general than OP_EVAL.
+21:48:40 <justmoon> it's ugly because of being backwards compatible - arguably the txout should have contained a hash of the script to begin with
+21:49:10 <justmoon> and then instead of scriptPubKey we would have right now a nHashType and scriptPubKeyHash
+21:49:15 <gmaxwell> where IIRC Casascius' was not pay to script.. it was pay to a hashes of address sets which is _far_ less general.
+21:49:17 * BlueMatt takes this opportunity to point out that with an OP_NOP1, it becomes 100% less ugly
+21:49:18 <justmoon> which is what the new proposal is
+21:49:23 <genjix> imagine in the future if the input eval-script was a new custom script system in bitcoin
+21:49:58 <gmaxwell> justmoon: right, I think we should have always been pure pay to script(-hash).
+21:50:11 <ByteCoin> I agree too.
+21:50:41 <justmoon> so that's how i see this proposal - maybe future documentations won't even think of the scriptPubKey as a script anymore
+21:50:51 <genjix> yeah i mean all that junk with hash type would not be needed
+21:50:54 <justmoon> as such I don't think it's "ugly" just cause it's "magic"
+21:51:08 <justmoon> anyway
+21:51:21 <gmaxwell> (and I think a year or so for now I may find myself calling for miners to stop mining any new pay-to-address outputs, depending how addoption goes)
+21:51:24 <genjix> the bitcoin standard is on its path to becoming complicated and obtuse
+21:51:37 <genjix> gogogo
+21:51:42 <gmaxwell> genjix: as are all production systems. There are worse fates. :)
+21:52:01 <genjix> it's inevitable
+21:52:32 <sipa> there is a certain truth there
+21:52:46 <sipa> we do not lose anything by adooting the current proposal for basically everything
+21:52:56 <sipa> except 23 bytes
+21:53:13 <genjix> well it's good *right now*
+21:53:27 <justmoon> sipa: how do we lose 23 bytes?
+21:53:29 <genjix> but 100 small paper-cuts
+21:53:44 <gmaxwell> justmoon: it's like losing 10 pounds.
+21:53:51 <sipa> justmoon: that is assuming you just put the script in scriptSig, and use the magic hash script in the scriptPubKey
+21:54:09 <sipa> you can do optimizations of course, as you don't need the address anymore, but can do a pay-to-pubkey directly
+21:54:42 <roconnor> how many bytes fit in a typical QR-code or whatever 2-D bar code is popular?
+21:54:43 <gavinandresen> Speaking of old, crufty stuff we'd like to get rid of... anybody want to start an informational BIP to keep track of changes we want to make if/when a 'hard' blockchain split is scheduled?
+21:54:51 <justmoon> roconnor: depends on the size
+21:54:59 <genjix> gavinandresen: maybe an informal list is better
+21:55:05 <genjix> then when it comes we make a proper BIP
+21:55:09 <roconnor> justmoon: naturally
+21:55:11 <justmoon> roconnor: the absolute max is like 4k or so, but those guys are HUGE
+21:55:12 <genjix> what do you think?
+21:55:29 <justmoon> or even more if you lower the error correction level
+21:55:36 <justmoon> (don't quote me, speaking from memory)
+21:55:56 <justmoon> http://www.denso-wave.com/qrcode/vertable4-e.html
+21:56:03 <justmoon> there you can see the tables for the largest ones
+21:56:04 <gavinandresen> genjix: ok.  I just fear that if it is a wiki page we'll be constantly removing "I want my bitcoin client to clean my room for me" -type features
+21:56:11 <justmoon> 23k is absolute max
+21:56:36 <genjix> ok lets see what happens. if it gets bad, ill lock the page
+21:56:50 <sipa> justmoon: 23k in a QR code? no way
+21:56:56 <roconnor> what I don't quite get is why, if people want send-to-script, don't people just send to script?
+21:57:04 <justmoon> sipa: that's bits, but yes
+21:57:21 <Eliel> could the proposal also include support for only having the hash in txout, no opcodes at all? To be enabled once significant majority of users have migrated.
+21:57:23 <genjix> https://en.bitcoin.it/wiki/Hardfork_Wishlist
+21:57:51 <genjix> Eliel: not backwards compatible
+21:57:54 <gmaxwell> ByteCoin: where is your post on flipping the chanin direction to instead approve trees of open txn?
+21:58:12 <Eliel> genjix: hence, won't be enabled until significant majority of users are compatible.
+21:58:23 <genjix> ok thats a hard change
+21:58:27 <jim618> justmoon: Andreas Schildbach did some work on having tx as QR codes - said he started having scanning problems above about 1KB
+21:58:31 <nanotube> <roconnor> I propose two months... <- i would agree that more time rather than less time is better. we don't lose anything by leaving more time for eyes to look at things and point out the stupid stuff.
+21:58:36 <ByteCoin> gmaxwell: On the forum probably titled "Most of the block chain can be forgotten"
+21:58:46 <justmoon> jim618: yeah, doesn't surprise me
+21:58:46 <BlueMatt> gavinandresen: about 1 in 10 times when compiled with DEBUG_LOCKORDER you get a boost::interprocess::lock_exception on exit (last log line is DBFlush(true), so I dont think it matters, just thought Id tell you)
+21:59:02 <sipa> nanotube: the question is whether we will look at it for longer, if it is two months instead of two weeks
+21:59:12 <justmoon> jim618: you need like a Canan 7D or something to scan one of those big ones :D
+21:59:21 <genjix> ok so lets call the meeting "officially" finished in case people wanna leave :p
+21:59:22 <justmoon> Canon*
+21:59:40 <BlueMatt> genjix: did we get anything done?
+21:59:41 <roconnor> sipa: 2 months worked for debugging OP_EVAL ;)
+21:59:50 <justmoon> yeah, let's recap decisions made
+21:59:52 <ByteCoin> gmaxwell: Alternatively it might be titled "Balance sheets"
+21:59:54 <nanotube> sipa: yes, and i was basically voting for 2 months, rather than 2 weeks. :)
+21:59:57 <justmoon> (if any)
+22:00:09 <genjix> justmoon: ill put something on bitcoinmedia.com
+22:00:17 <justmoon> put it here
+22:00:23 <sipa> i argue we had only a week of seriously inspecting op_eval
+22:00:25 <genjix> well ill do a proper writeup
+22:00:28 <justmoon> so that we can see if people actually agree on what we "decided"
+22:00:29 <sipa> s/had/used/
+22:01:40 <genjix> https://en.bitcoin.it/wiki//3_Jan_2011
+22:01:42 <genjix> logs
+22:02:15 <genjix> not sure how to make it line break
+22:02:27 <nanotube> p(something would be found in 2 months that would have caused damage to bitcoin net) * (cost of said damage) > p($bad thing if we delay for 2 extra months)*(cost of $badthing to the bitcoin ecosystem)
+22:02:41 <justmoon> genjix: it fits on the screen, get a 30"
+22:02:42 <nanotube> iow, i don't think we /lose/ anything by waiting a little more
+22:02:43 <BlueMatt> why does /me have the feeling genjix is using this meeting partially as an excuse to pimp bitcoinmedia.com?
+22:02:44 <justmoon> :P
+22:02:45 <nanotube> and shaking out the bugs
+22:02:49 <genjix> nanotube: laptop
+22:02:56 <genjix> justmoon: laptop
+22:03:02 <justmoon> ^^
+22:03:38 <genjix> BlueMatt: because you're young and immature
+22:03:58 <genjix> no offense but it shows
+22:04:15 <BlueMatt> ouch
+22:04:23 <gavinandresen> Waiting makes fixing bugs harder... it is much better to write code on Monday, have somebody bang on it on Tuesday and fix the bugs on Wednesday rather than have a week or month inb between
+22:04:42 <genjix> yeah release early/often
+22:04:44 <ByteCoin> genjix: You missed out the ;) from your last
+22:04:49 <BlueMatt> way to not answer a question, though since I dont really care, Ill leave it at that
+22:05:15 <gavinandresen> And have a process to fix the small mistakes, but avoid the really big mistakes....
+22:05:35 <sipa> BlueMatt: can you let jenkin retry building netbase?
+22:05:44 <genjix> well if its done carefully then it should be easy to see the problems and respond quickly
+22:05:45 <roconnor> gavinandresen: thank you for withdrawing BIP 0012.
+22:05:46 <nanotube> gavinandresen: not saying don't write code - but rather, don't push it out to a client release
+22:06:02 <BlueMatt> sipa: internet is kinda a pain...didnt I give you an account on there at one point?
+22:06:09 <sipa> hmm, may be
+22:06:10 <BlueMatt> sipa: or ask gavin to log in and run bitcoin-testing-build
+22:06:13 <sipa> let me check myself, first
+22:06:26 <nanotube> BlueMatt: btw, due to popular demand, i filtered gribble's rss to only show new pullreqs and new issues.
+22:06:52 <BlueMatt> nanotube: sounds good
+22:07:00 <gavinandresen> nanotube: user-visible changes won't happen for a couple of months, the plan is still: rollout to miners, release a client that relays the new transactions, then when enough clients are relaying start on the higher-level stuff
+22:07:01 <justmoon> nanotube: thanks!
+22:07:41 <gavinandresen> nanotube: I don't want user's first experience with multisignature transactions to be "it took 24 hours to get the first confirmation!"
+22:07:55 <gmaxwell> gavinandresen: HELLO. I added requests for room cleaning and dessert topping to the page for you! https://en.bitcoin.it/wiki/Hardfork_Wishlist
+22:08:12 <gavinandresen> gmaxwell: mmmm, dessert.....
+22:08:20 <genjix> my pony remains
+22:08:28 <gmaxwell> gavinandresen: multisig txn should probably be CLI only at first, selecting for the kind of users who need to support first.
+22:08:34 <gmaxwell> genjix: who doesn't want a pony?
+22:08:43 <gavinandresen> gmaxwell: yup
+22:09:21 <gavinandresen> Anybody have a bette name than PayToScriptHash, by the way?
+22:09:25 <Backburn2> i had something come up and missed op_eval discussion :(
+22:09:34 <Backburn2> whats the consensus?
+22:09:46 <nanotube> gavinandresen: i suppose i really meant, wait on the relay code for 2m. because once everyone is relaying, avenue for possible attacks is open.
+22:09:51 <gmaxwell> gavinandresen: VelocityPay™
+22:09:59 <nanotube> not writing the code, but putting it into a client release
+22:10:08 <genjix> gmaxwell: how do you like the idea of a crossover block?
+22:10:23 <genjix> which contains the state of the network from point X
+22:10:47 <gmaxwell> gavinandresen: how about we merge keepnode (or something with the same functionality) and we just tell people nodes they can keepnode if they want to use this stuff during the introduction?
+22:10:51 <genjix> a snapshot block
+22:11:14 <gmaxwell> genjix: you can carry that to its logical conclusion and _always_ carry a committment to the state.
+22:11:29 <sipa> genjix: would a snapshot block be different than a pruned block chain at that point?
+22:11:38 <genjix> nope
+22:11:41 <justmoon> Backburn2: https://en.bitcoin.it/wiki//3_Jan_2011
+22:11:49 <genjix> but it would be for the hardfork wishlist
+22:11:51 <justmoon> Backburn2: genjix will write a nice summary
+22:12:09 <genjix> essentially a reset of the blockchain with continuity
+22:12:16 <gavinandresen> gmaxwell: I'd rather they used the testnet, it already relays/mines all of this stuff
+22:12:36 <gavinandresen> (speaking of which, I need to pull my new-testnet-rules patch soon)
+22:12:44 <gmaxwell> nanotube: Perhaps your concern is address by how slowly people deploy new nodes?
+22:12:49 <gmaxwell> er addressed.
+22:13:18 <nanotube> gmaxwell: perhaps :)
+22:13:24 <sipa> genjix: well, how would it be different?
+22:13:35 <gavinandresen> The diversity of bitcoin versions on the network fits into the "will not fail spectacularly" category
+22:13:38 <nanotube> gmaxwell: can we split the difference and say, 5 weeks? :)
+22:13:42 <genjix> hmm this gives me an idea actually
+22:13:56 <genjix> there could be a new protocol command called "snapshot"
+22:13:57 <nanotube> yea that's a comforting point
+22:14:09 <gmaxwell> genjix: there are thing that belong on the hardfork wishlist (if anywhere) but I don't think are desirable personally. What should we do with those?
+22:14:15 <genjix> and it's a snapshot of pre-defined blockchain states
+22:14:18 <gmaxwell> genjix: for example the MSFT red balloons payment stuff.
+22:14:24 <genjix> so the last checkpoint block for example
+22:14:37 <genjix> so a new bitcoin node can hardcore the last checkpoint block
+22:14:44 <genjix> (snapshot block)
+22:14:49 <genjix> and then continue on from there.
+22:14:51 <gavinandresen> gmaxwell:  that didn't require a block-chain split, did it?  I thought that could all be done on a separate network....
+22:14:54 <sipa> oh yeah hardcore
+22:15:25 <Backburn2> justmoon: ty for link
+22:15:37 <gmaxwell> gavinandresen: It does, otherwise the miners can strip off all the relay node payements.  (it can be done without a split so long as you trust the miners to cooperate with it)
+22:16:02 <sipa> anyone with a working windows build environnement here?
+22:16:12 <gavinandresen> gmaxwell: ok, that makes sense.
+22:16:21 <sipa> wumpus said he could build bitcoin-qt easily on windows, but i wouldn't know how to start
+22:16:31 <sipa> environment
+22:17:08 <gmaxwell> But I think it's a bad idea because even using ultra tiny ecc signatures it adds a lot of data... and I fear the bloat creates the problem its trying to solve (relaying is costly, so you don't relay)
+22:20:13 <gavinandresen> gmaxwell: added Bug Fixes to Hardfork page
+22:22:02 <sipa> gavinandresen: how about fixing the time-lapse bug together with OP_EVAL?
+22:22:13 <sipa> well, it replacement
+22:33:49 <BlueMatt> gmaxwell: wow, with your fix I can actually watch the progress bar move along on tmpfs...
+22:40:39 <justmoon> BlueMatt: do we need to update the scalability wiki page at all? ;D
+22:41:45 <BlueMatt> justmoon: no, it used to work this way, but with encryption it slowed down
+22:41:57 <BlueMatt> actually, no its a bit faster
+22:42:00 <BlueMatt> but wait a month, there is another change Im benchmarking now that is looking very promising
+22:42:20 <justmoon> good luck!
+22:46:25 <gmaxwell> The world is a weird place.
+22:46:36 <gmaxwell> I see someone has created a client designd around holding the blockchain in ram.
+22:47:28 <Eliel> gmaxwell: that client probably works pretty fast :D
+22:47:29 <sipa> roconnor's?
+22:47:52 <gmaxwell> https://bitcointalk.org/index.php?topic=56424.0
+22:49:53 * BlueMatt 's client runs in tmpfs ie ram...
+22:53:26 <BlueMatt> what nHeight does a node push in its version message if it has no blocks?
+22:53:44 <BlueMatt> 0, -1 or 1?
+22:53:44 <BlueMatt> nope, it has genesis, 1
+22:53:46 <gmaxwell> it always has block zero, it's hard coded?
+22:54:01 <BlueMatt> nBestHeight is inited at -1
+22:54:05 <BlueMatt> genesis is hardcoded
+22:54:09 <BlueMatt> is genesis 1 or 0?
+22:54:53 <justmoon> gmaxwell: technically it only caches it in ram - "it [...] connects to the Satoshi client via localhost"
+22:55:14 <justmoon> the satoshi client stores it on disk, so its own version is just a cache so to speak :)
+22:55:30 <sipa> genesis is at height 0, no?
+22:55:34 <justmoon> sipa: yes
+22:56:12 <gmaxwell> yea yea, but here I am worrying that it will soon be too big for many people to want to keep it on disk— and people are building clients that keep it in ram. :)
+23:10:31 <gmaxwell> sipa: you should probably make your new address stuff all v6 happy. (using /32 in place of /16s, I guess, when working with v6 addresses)
+23:11:11 <BlueMatt> gmaxwell: there has been a long discussion of how to do the equivalent of /16s in ipv6 several times...
+23:11:19 <BlueMatt> gmaxwell: I thought you were a part of one of them?
+23:11:22 <phantomcircuit> are we still talking about this
+23:11:24 <gmaxwell> BlueMatt: probably!
+23:12:01 <BlueMatt> gmaxwell: boils down to: addr.dat is too easy to fill by an attacker if you just do /32s
+23:12:02 <gmaxwell> BlueMatt: I may have even said the same thing. Or not. The /16 is a really crappy approximation that I'm not super happy with.
+23:12:09 <BlueMatt> gmaxwell: best solution: use a snapshot of bgp
+23:12:17 <BlueMatt> afaik
+23:12:19 <BlueMatt> afair
+23:12:26 <gmaxwell> Yep (and _that_ would have been a suggestion I'd make)
+23:12:34 <gmaxwell> But, it's yucky.
+23:12:43 <BlueMatt> you likely did ;)
+23:12:46 <phantomcircuit> anybody know how i can nuke my github branch
+23:12:56 <BlueMatt> phantomcircuit: git push origin :branch
+23:13:03 <phantomcircuit> yay
+23:13:08 <phantomcircuit> <-- knows nothing about git
+23:13:12 <gmaxwell> BlueMatt: in any case, you might have missed it earlier— sipa is working on a new attack resistant in-memory structure for addresses.
+23:13:21 <BlueMatt> ooo
+23:13:38 <BlueMatt> oh, well /me is a dumbass then (again)
+23:14:05 <sipa> gmaxwell: see CNetAddr::GetGroup() in my netbase branch
+23:14:36 <sipa> gmaxwell: should have mentioned it, it was obviously going to be extended to v6
+23:14:54 <sipa> as the address handling is what is standing in the way of ipv6 now
+23:16:41 <gmaxwell> sipa: in addition to plain v6 we should probably support OnionCat addresses. (basically you can pack a whole hidden service address in a v6 address and there is a block informatlly set aside for that).
+23:16:59 <sipa> onioncat == tor stuff?
+23:17:45 <phantomcircuit> yes
+23:17:45 <BlueMatt> gmaxwell: do we have to do anything to support that?
+23:17:56 <gmaxwell> Yes. It would allow bitcoin to run over tor without the internet working. — A useful property to address fears about 'what if fooville censors bitcoin'
+23:18:01 <phantomcircuit> BlueMatt, no
+23:18:27 <BlueMatt> phantomcircuit: good to hear, so in other words tor implemented it right...
+23:18:29 <sipa> gmaxwell: how do you programmatically interact with tor?
+23:18:40 <phantomcircuit> BlueMatt, well
+23:18:45 <gmaxwell> Onioncat itself? no but it's horrible itself. I think we should use onioncat addresses to work with hidden services.
+23:19:09 <sipa> wait what are you suggesting, exactly?
+23:19:28 <luke-jr> gmaxwell: if fooville censors Bitcoin, then people in fooville should not use Bitcoin
+23:19:31 <gmaxwell> sipa: pretty poorly, but we don't have to. The only thing we need from tor is 'create me a hidden service' and 'what is that hidden service address'  The control port can do this, but I'd probably just leave those manual for now.
+23:20:10 <gmaxwell> sipa: Right now you can't use bitcoin over tor except to connect to bitcoin nodes on the public internet, which is lame because it depends on tor's exit capacity.
+23:20:52 <gmaxwell> luke-jr: the fact that blocking would be ineffective will discourage fooville from even trying.
+23:21:05 <phantomcircuit> gmaxwell, probably not
+23:21:10 <phantomcircuit> but still worth having
+23:21:13 <luke-jr> gmaxwell: only if fooville is full of criminals
+23:21:22 <BlueMatt> gmaxwell: if bitcoin is setup to use a tor proxy and you -connect=onioncat, would it not work by itself?
+23:21:35 <sipa> gmaxwell: so it would come down to a test "is this an encapsulated onion address? if so, use tor proxy" ?
+23:21:38 <luke-jr> if fooville State says "stop using Bitcoin", it should fully expect its citizens to comply without any kind of filtering
+23:21:44 <gmaxwell> I want to be able to ./bitcoind -mytoraddress foobarbaz.onion  -proxy 127.0.0.1:9050  and then bitcoin will be able to announce foobarbaz.onion in address messages.
+23:21:48 <gmaxwell> sipa: bingo.
+23:21:50 <sipa> luke-jr: welcome to real life
+23:22:10 <luke-jr> sipa: making that harder is IMO not a legitimate goal.
+23:23:48 <gmaxwell> sipa: and if you don't have a tor proxy, don't bother with those addresses.
+23:24:57 <BlueMatt> gmaxwell: aside from the announcement, wouldnt bitcoin function properly in if a tor proxy is specified already?
+23:25:00 <BlueMatt> (assuming IPv6)
+23:26:07 <gmaxwell> BlueMatt: no. All it can do now is connect to public bitcoin nodes via tor exists.   Iff you install onioncat which is this horrible seperate IP-in-TCP layer then yes it would, assuming our v6 support was complete.
+23:26:18 <gmaxwell> But onioncat and IP-in-TCP is dumb.
+23:26:37 <gmaxwell> If we had a DNS based address system then tor without onioncat would work fine.
+23:26:52 <gmaxwell> But we don't we have an IP(v6) based address system.
+23:27:06 <gmaxwell> (e.g. you could just add and rumor .onion hostnames)
+23:27:08 <BlueMatt> gmaxwell: oh, I thought onioncat was in tor already
+23:27:20 <gmaxwell> No, and never will be (as far as I can tell)
+23:27:26 <BlueMatt> thats sad...
+23:27:32 <luke-jr> indeed
+23:27:36 <gmaxwell> it has significant anonymity problems.
+23:27:41 <luke-jr> so?
+23:27:44 <BlueMatt> oh
+23:27:53 <luke-jr> I'd use Tor if I could send to some normal IPv6 address and let the nearest Tor router forward it
+23:27:56 <gmaxwell> because it exposes your easily fingerprintable IP stack to remote parties.
+23:28:03 <luke-jr> I don't care about anonymity nonsense
+23:28:05 <gmaxwell> oh tor is getting IPv6 support.
+23:28:20 <luke-jr> gmaxwell: I mean that I, as a user, don't want to run Tor.
+23:28:48 <luke-jr> gmaxwell: and if "anonymous webhost" wants to stay anonymous, it'd be nice if there was an anycast solution to bridge me to him
+23:28:53 <phantomcircuit> gmaxwell, the major issue there being the way in which tcp responded over the ipv6 tunnel
+23:29:02 <phantomcircuit> which is hard to disguise
+23:29:36 <gmaxwell> phantomcircuit: right, in any case.. I don't think much of onioncat but their address packing system is super clever. So I think we should use it to allow hidden service peers to fit in our address oriented protocol.
+23:30:01 <luke-jr> gmaxwell: does IANA recognize these onioncat addresses?
+23:30:21 <phantomcircuit> probably not
+23:31:43 <sipa> does anyone here have a windows build environment?
+23:31:50 <BlueMatt> jenkins does
+23:31:53 <luke-jr> do we still support building on Windows?
+23:31:54 <BlueMatt> (and gives you binaries)
+23:31:55 <phantomcircuit> lold
+23:32:05 <BlueMatt> oh, actual windows, heh fuck that
+23:32:18 <phantomcircuit> that sounds not fun
+23:32:19 <makomk> phantomcircuit: IIRC, they're done in a way that's unlikely to conflict; one of the site-local ranges IIRC.
+23:32:29 <luke-jr> makomk: even worse
+23:32:30 <sipa> yes, i know mingw already works because of jenkins
+23:33:28 <phantomcircuit> fd87:
+23:34:26 * BlueMatt is gonna land soon, see yall later
+23:34:55 <sipa> FD87:D87E:EB43::/48
+23:34:59 <sipa> is the onioncat prefix
+23:35:22 <makomk> Yep, http://en.wikipedia.org/wiki/Unique_local_address
+23:35:30 <gmaxwell> luke-jr: IIRC they use the unique link local.
+23:35:36 <phantomcircuit> They are not expected to be routable on the global Internet.
+23:35:38 <luke-jr> gmaxwell: even worse
+23:35:40 <gmaxwell> Which is perfectly safe to use for protocol specific purposes.
+23:35:54 <sipa> my ipv6 network code already considers that address non-routable
+23:35:58 <phantomcircuit> i think you're not supposed to
+23:36:01 <sipa> *range
+23:36:02 <phantomcircuit> but that it's likely to not break
+23:36:17 <makomk> Randomly-generated prefix that should be unique to each network using them, hopefully.
+23:36:20 <sipa> but i like the idea of directly interacting with tor
+23:36:58 <makomk> gmaxwell: might be an idea to generate your own prefix actually.
+23:37:03 <phantomcircuit> https://gitweb.torproject.org/torspec.git/blob_plain/HEAD:/control-spec.txt
+23:37:38 <luke-jr> hmm
+23:37:54 <phantomcircuit> just a thought
+23:37:56 <luke-jr> how about having a mandatory parameter -torprefix=somesubnet ?
+23:37:58 <phantomcircuit> tor is a fucking mess
+23:38:06 <luke-jr> or wait, nm
+23:38:13 <gmaxwell> luke-jr: I think you're misunderstanding the purpose here.
+23:38:15 <gmaxwell> oh. okay.
+23:38:17 <luke-jr> gmaxwell: just realized
+23:38:54 <luke-jr> would it work just as well to define a format for hostnames?
+23:39:08 <gmaxwell> The purposes here is to just have some way of signaling onion addresses inside bitcoin addresses messages.. that actual addresses used wouldn't appear outside of bitcoin, though care should be taken to not conflict with IPv6 space people will actually want to use.
+23:39:45 * luke-jr wonders if it's possible to prepend network addresses with an octet for type
+23:40:08 <gmaxwell> luke-jr: it would, but it would require a protocol change whereas this doesn't... and I don't really like the idea of dns names in rumored addresses in any case.
+23:40:09 <phantomcircuit> luke-jr, actually...
+23:40:25 <phantomcircuit> one sec
+23:40:51 <makomk> (I was actually considering something similar a while ago.)
+23:41:17 <phantomcircuit> addr is a list of addresses
+23:41:31 <phantomcircuit> if the first address in the list was say 0.0.0.0
+23:41:43 <phantomcircuit> then you could interpret the rest as onion in ipv6
+23:41:51 <phantomcircuit> and remain compatible with current clients
+23:41:55 <sipa> old clients would interpret the rest as garbage
+23:42:08 <phantomcircuit> they would see ipv6 addresses
+23:42:12 <sipa> yes
+23:42:19 <phantomcircuit> they just drop them currently right?
+23:42:40 <phantomcircuit> maybe not...
+23:43:03 <sipa> but 1) bitcoin ignores unroutable addresses 2) an informal standard for encapsulating onion addresses in ipv6 already exists 3) that encapsulation causes them to end up in an otherwise unroutable address range
+23:43:15 <sipa> so using that prefix sounds perfectly safe to me
+23:46:39 <phantomcircuit> fair enough
+23:47:01 <phantomcircuit> / Copyright (c) 2011 The Bitcoin developers
+23:47:02 <phantomcircuit> lol
+23:47:11 <phantomcircuit> i doubt that helps
+23:47:45 <luke-jr> ?
+23:48:09 <phantomcircuit> it's in the source code
+23:48:13 <phantomcircuit> i cant imagine why
+23:48:32 <gmaxwell> meh, under the berne convention signing states can't require any formalities in order to enjoy copyright protection... so it doesn't matter.
+23:48:46 <phantomcircuit> lol yeah that's my point
+23:49:11 <sipa> well we just don't want people to think that it was still all written by satoshi, i guess...
+23:50:04 <luke-jr> phantomcircuit: it clarifies copyright
+23:50:29 <luke-jr> if it said "Copyright Satoshi" and we contributed code without adding "Copyright Luke", it can be interpreted as copyright assignment
+23:50:44 <luke-jr> "Copyright the Bitcoin developers" seems to be clear that each person retains copyright

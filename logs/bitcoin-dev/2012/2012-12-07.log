@@ -1,0 +1,341 @@
+00:04:26 <jgarzik> pah
+00:04:31 <jgarzik> I see now why sipa did undo files
+00:04:48 <jgarzik> seems brd ("block relay daemon") either needs undo files, or an all-tx index
+00:04:56 <jgarzik> in order to handle reorgs properly
+00:05:34 <jgarzik> if you must rewind the UTXO set, you must recover outputs given just (hash,n)
+00:06:12 <sipa> blocks are authenticated patches to the UTXO set
+00:06:17 <sipa> undo files are reverse patches
+00:07:01 <sipa> but indeed, you only need them for reorganisations
+00:07:28 <sipa> or for delayed script validation, because they happen to contain all the txouts for which a blocks provides the txins
+00:07:29 <jgarzik> was trying to figure out a way to reverse-patch based on block data
+00:07:32 <jgarzik> but could not
+00:07:41 <sipa> haha, yeah me too :D
+00:08:07 <sipa> but you lost the spent txouts... quite obviously
+00:08:30 <jgarzik> well with the block data they are there...
+00:08:35 <jgarzik> just not indexed
+00:08:47 <jgarzik> hmmm
+00:08:52 <sipa> right, true
+00:09:03 <jgarzik> I suppose I could scan the entire 3GB+ data file for them, in the case of a reorg ;-)
+00:09:06 <jgarzik> rofl
+00:09:33 <sipa> in case it's not the last txout of a tx, you still know the height
+00:09:41 <jgarzik> ahhh, good point!
+00:09:44 <sipa> so you only need to scan one block in that case :p
+00:10:17 <jgarzik> sadly, would still need to handle the last-txout-deletes-CCoin case
+00:10:35 <sipa> yes, that's why you need undo files :D
+00:13:28 <jgarzik> disappointing :)
+00:13:37 <jgarzik> but agreed
+00:14:12 <jgarzik> I could reverse-scan the block file
+00:14:20 <jgarzik> find the transactions needed
+00:14:26 <jgarzik> would be faster than a forward scan, at least
+00:15:14 <sipa> no point
+00:15:38 <sipa> keep 2000 undo files around, and if that's not enough, just rebuild from scratch
+00:15:57 <sipa> they are around 9 times smaller than the blocks themself
+00:16:14 <sipa> so that's max 220 MB :)
+00:22:43 <jgarzik> sipa: true
+00:23:02 <jgarzik> sipa: but right now I must have the blocks file, as "brd" is a full node
+00:23:21 <jgarzik> I'm trying to see if I can avoid additional files and indices
+00:23:32 <jgarzik> it appears so, as long as you don't mind a 2.5 minute startup
+00:25:07 <sipa> and a 2.5 minute reorg?
+00:29:51 <jgarzik> sipa: for a worst case whole-chain reorg, yes :)
+00:30:19 <jgarzik> sipa: but with an in-memory block header index, it's just a matter of walking the block index linked list backwards
+00:30:51 <sipa> no, i mean to find all tx's whose txouts were spent, to rewind the UTXO set
+00:30:52 <jgarzik> the in-memory UTXO gives me height, if the transaction remains in that index.  if it's the last txout spent, reverse block walk.
+00:31:05 <jgarzik> sipa: yes, reverse block walk
+00:31:25 <sipa> so: (up to) a 2.5 minute reorg
+00:31:27 <jgarzik> sipa: if someone spends genesis block transaction, worst case is 2.5 minutes
+00:31:34 <jgarzik> yes
+00:31:50 <sipa> i'm sure that whether it's from the genesis block or from block 100k hardly makes a difference
+00:32:23 <sipa> in any case, it's what i'd call a very non-scalable solution :)
+00:33:16 <sipa> oh, btw: you can't spend the genesis block txout :)
+00:33:48 <jgarzik> as most transactions spend recent bitcoins, and many transactions would still be in the UTXO set, worst case behavior is uncommon I would think
+00:33:53 <jgarzik> but yes, indices are inevitable
+00:33:59 <jgarzik> just trying to put them off as long as possible
+00:34:16 <jgarzik> once I implement undo files, might as well start storing UTXO set on disk, rather than rebuilding it at startup each time
+00:34:46 <jgarzik> and that requires opening the "database" can o worms
+00:34:51 <sipa> haha
+00:36:06 <jgarzik> hmmmm.  I wonder about the cost of simply storing a list of transaction ids with each block header
+00:36:25 <jgarzik> we have, what, ~5 million transactions?
+00:36:29 <sipa> 9.6
+00:37:10 <jgarzik> so tightly packed that's ~300MB
+00:37:16 <jgarzik> of hashes
+00:38:26 <sipa> that also restricts you to keeping all blocks around forever (which seems you intention, but is not required at all if you just want a daemon that quickly relays)
+00:40:04 <jgarzik> indeed
+00:42:06 <jgarzik> Could go the other way and just store a block index on disk
+00:42:52 <jgarzik> with {txid->bitmap} index too perhaps
+00:43:15 <sipa> spentness bitmap?
+00:43:19 <jgarzik> yeah
+00:44:19 <sipa> but still keep the utxo set in memory?
+00:44:34 <jgarzik> hmmmm
+00:45:02 <jgarzik> nah, spentness checking suddenly makes reorg complicated
+00:45:06 <sipa> btw, the undo-files method doesn't require any index really (though probably need to read through them at startup as well)
+00:45:14 <jgarzik> reorg is quite easy, if you don't care about UTXO ;p
+00:45:27 <maaku> imho, it shouldn't be either-or: I'd want a framework that can do all of the above and customized at compile or runtime
+00:45:33 <maaku> different applications demand different indices
+00:45:34 <sipa> maaku: go write it
+00:45:44 <maaku> working on it ;)
+00:45:47 <sipa> haha
+00:46:25 <jgarzik> so, yeah, could do a block-index-only mode, no block/undo/UTXO data stored on disk, for a minimal block relay
+00:46:37 <jgarzik> then the full validation mode would store undo files and full block data
+00:46:50 <casascius> On the forums it is reported that somebody just did an escrow transaction with my bip38 sample app
+00:47:00 <jgarzik> if startup could read through undo files and not full block data, that could be nice
+00:47:06 <jgarzik> a nice compromise
+00:47:17 <sipa> jgarzik: store block positions inside the undo files; done
+00:47:26 <jgarzik> good point
+00:47:30 <jgarzik>  /idea
+00:47:45 <sipa> casascius: what does bip38 have to do with escrowing?
+00:48:02 <jgarzik> that's a nice design actually :)  it means I can avoid the dreaded "database" rathole
+00:48:18 <jgarzik> sipa: thanks :)
+00:48:25 <casascius> a lot apparently, i wasn't even expecting this
+00:49:43 <casascius> i proposed a method for doing 2 factor physical bitcoins.   alice chooses a passphrase, my utility creates an "intermediate code" (it's random salt + an ec point), bob generates bitcoin addresses with it that need alice's passphrase, and also can give alice a "confirmation code" (it's alice's own salt plus bob's generated ec point)
+00:50:09 <sipa> maaku: anyway, i agree actually
+00:50:10 <casascius> both sides can see the bitcoin address and know it's encumbered by the key material they generated
+00:51:13 <casascius> in this case, somebody used my physical bitcoin generator, but in this case, they each kept the key material they created to themselves, encumbering the coins until either "alice" shared the passphrase or "bob" shared the encrypted key
+00:51:49 <sipa> maaku: but i think block validation is a specialized application, and deserves a index/database that's designed specifically for that (with just what is needed for block validation, and nothing else)... anything that can't be done with that should get an optional index
+00:51:58 <casascius> https://bitcointalk.org/index.php?topic=129399.msg1383296#msg1383296
+00:52:15 <casascius> forum thread where the person doing it reported having done so
+01:08:56 <korozion> blarg it's difficult getting hardware going on Linux
+01:11:05 <Luke-Jr> korozion: only junk hardware, or Ubuntu
+01:11:51 <korozion> ubuntu :)
+01:12:23 <korozion> any decent Debian options?
+01:12:25 <korozion> or other?
+01:12:34 <D34TH> oh wow, bitcoin made the 7th page of reddit
+01:12:46 <Luke-Jr> isn't reddit bitcoin-specific? :P
+01:12:56 <D34TH> they have a subreddit for bitcoin
+01:13:04 <korozion> https://docs.google.com/document/d/1Gw7YPYgMgNNU42skibULbJJUx_suP_CpjSEdSi8_z9U/edit#   been working with that
+01:13:11 <korozion> one time I had three cards working
+01:13:14 <korozion> but I've had no luck since
+01:13:21 <D34TH> Luke-Jr, they linked https://bitcointalk.org/index.php?topic=129461.0
+01:35:15 <sipa> ;;bc,gen
+01:35:15 <gribble> use the 'genrate' command instead
+01:35:26 <sipa> ;;bc,genrate
+01:35:26 <gribble> Error: "bc,genrate" is not a valid command.
+01:35:35 <sipa> ;;genrate
+01:35:35 <gribble> (genrate <hashrate> [<difficulty>]) -- Calculate expected bitcoin generation rate using <hashrate> Mhps, at current difficulty. If optional <difficulty> argument is provided, expected generation time is for supplied difficulty.
+01:35:57 <sipa> ;;genrate 1000
+01:35:58 <gribble> The expected generation output, at 1000.0 Mhps, given difficulty of 3438908.96016, is 0.146242368181 BTC per day and 0.00609343200754 BTC per hour.
+01:37:20 <sipa> ;;calc 1000*1000000*86400*65535/2**48/3438908*25
+01:37:20 <gribble> 0.14624017753
+01:58:19 <denisx> wow, bitcoin seems to have a memleak
+01:58:34 <D34TH> hmm
+01:58:41 <denisx> I'm at 1500MB while loading the blocks at 186490
+01:58:47 <D34TH> denisx, you compiled with msvc right
+02:00:27 <denisx> D34TH: no, I'm on freebsd
+02:00:30 <denisx> gcc or clang
+02:00:36 <sipa> denisx: virtual memory or resident?
+02:00:44 <D34TH> oh, i remember someone with msvc that had a similar nick
+02:00:49 <denisx> both
+02:01:30 <sipa> it shouldn't be more than 200 or so
+02:03:19 <sipa> denisx: ir
+02:03:54 <sipa> it would be very useful if you can find where all tjat memory gets allocated
+02:04:35 <denisx> sipa: you mean valgrind?
+02:11:22 <korozion> http://pastr.it/17221
+02:11:26 <korozion> someone able to help me with that?
+02:12:41 <denisx> korozion: try bitcoin-mining
+02:12:53 <korozion> #bitcoin-mining ?
+02:13:30 <korozion> thanks
+02:18:51 <BlueMatt> sipa: no, its not
+02:20:23 <BlueMatt> sipa: old bug, still havent fixed it...it dies occasionally, will fix it eventually, but its running now
+04:34:16 <etotheipi_> can someone please do me a favor and send me some testnet coins?  myuKrt7drr4k1c5E3g5gUr4oQHLoJnjq5j
+04:34:43 <etotheipi_> I can't do it myself, because I'm specifically investigating whether my problem is only when localhost Bitcoin-Qt sends coins
+04:36:41 <jgarzik> one sec
+04:37:36 <etotheipi_> perfect
+04:37:42 <etotheipi_> thanks jgarzik
+04:37:59 <etotheipi_> want them back?
+04:38:02 <jgarzik> no
+04:38:13 <jgarzik> you are welcome to send them to the faucet though
+04:38:23 <etotheipi_> oh, I forgot about the faucet
+04:38:33 <etotheipi_> I probably could've just done that, instead
+04:39:04 <etotheipi_> "The Faucet is being fixed; please come back in an hour or three."
+04:39:52 <etotheipi_> oh well...
+04:46:49 <nanotube> an hour or three or three thousand... it's been down for ages now.
+04:49:49 <jgarzik> etotheipi_: no biggie
+04:50:04 <jgarzik> etotheipi_: just ask on here, if you need more.  I'm constantly mining on testnet3, and I think gmaxwell is also
+09:22:57 <sta> paliokathiki tyou kerata
+10:29:54 <DMCommit> [DiabloMiner] Diablo-D3 pushed 1 new commit to master: http://git.io/BQeEag
+10:29:54 <DMCommit> DiabloMiner/master 658e560 Patrick McFarland: Fix -g
+12:45:17 <MC1984> what happene to thealtchain scene
+12:51:11 <TD_> MC1984: how do you mean ?
+12:59:43 <Diablo-D3> MC1984: its still around
+13:01:46 <MC1984> where
+13:15:56 <sipa> gavinandresen, gmaxwell: just had an idea... we currently do signature caching, but essentially validity is a boolean and never-changing property of (non-coinbase) transactions, and signatures will in almost no cases ever repeat across transactions
+13:16:13 <sipa> gavinandresen, gmaxwell: so why not keep a transaction validity cache?
+13:16:43 <sipa> should be a lot smaller and make the validation in blocks instant
+13:22:17 <slothbag> Hey all, trying out latest jenkins build 176 on windows.. its forcing me to re-download the entire blockchain..
+13:22:57 <gmaxwell> sipa: there are DOS attacks which are improved by signature caching.
+13:23:23 <sipa> slothbag: yes, the database layout changed, and there is no auto-upgrade code yet
+13:23:45 <gmaxwell> sipa: e.g. I can generate one txn with 100 signatures in it, and the last one is invalid junk. Now I generate an unending stream of variations by changing the junk.
+13:24:06 <sipa> good point
+13:24:23 <sipa> but still... the average case speedup would be very significant, i think
+13:24:32 <gmaxwell> So I don't know how great only a validity cache would be. Though we could potentially just use is-in-mempool for the same purpose.
+13:24:53 <gmaxwell> (and that would have no more memory usage than we already have)
+13:25:29 <sipa> assuming no repeated signatures, a tx validity cache can be >10 smaller for the same coverage
+13:25:34 <sipa> >10x
+13:27:04 <sipa> true about just using the mempool
+13:27:34 <sipa> especially now that all entries into the mempool have full script checking enabled
+13:29:10 <gmaxwell> Right. Not _quite_ as good, since we won't have all valid txn that we've recently seen... but it also helpfully gets in-chain stuff pruned out and such..
+13:29:19 <slothbag> sipa: thanks, will frustrate many users without the auto-upgrade code i suspect
+13:30:03 <gmaxwell> slothbag: There will be autoupdate code before it is released.
+13:30:33 <slothbag> sounds good
+13:31:24 <gmaxwell> slothbag: in the meantime, you can use -loadblock=/full/path/to/blk0001.dat -loadblock=/full/path/to/blk0002.dat as parameters to make it import your old chain.
+13:32:00 <slothbag> oh cool.. i'll give it a go
+13:40:20 <slothbag> this has probably already been asked before.. is it possible to say take the hash of the lastest checkpoint (say 190000 or whatever it is) and get all the addresses with unspent outputs.. everyone agrees that hash is correct, then I can delete my blockchain history and I can run a full participating node for current transactions, but just be missing history.  Then I can save a torrent of the first 190000 blocks on a DVD somewher
+13:40:21 <slothbag> e for retrieval if ever needed.. hopefully you get what im trying to say
+13:41:15 <sipa> slothbag: that's essentially what the 0.8 database does - it just maintains a database of unspent txouts, and a log of updates to it (so it can be undone in case of reorgs)
+13:41:22 <jgarzik> w00t
+13:41:29 <jgarzik> block relay daemon is aliiiivvvvveeee
+13:41:32 <sipa> slothbag: so for actual validation, the block data isn't needed anymore
+13:42:32 <sipa> slothbag: however, deleing the block data (as opposed to not using it for validation) could have serious repercussions on the network (the block data is still needed to boot up new nodes)
+13:45:51 <slothbag> but we dont need or care about history..  just like we now consider the genesis block "bail out banks blah blah" to be the master origin.. we would agree that block 190000 hash abc123 is now equivalent master origin. and new nodes could boot from there... downloading a torrent only if they need history
+13:47:38 <sipa> slothbag: yes, the way to do this is indeed to maintain a merkle hash of the UTXO set, and commit that hash to the coinbase (so miners maintain and verify this hash)
+13:48:07 <sipa> slothbag: that would allow someone to download the current UTXO set from any node, and be sure miners agree this is indeed the current UTXO set
+13:48:48 <sipa> that's still giving up the zero-trust model bitcoin full nodes now implement
+13:54:17 <slothbag> I dont really see it is giving up trust.. currently I trust that all transactions can be traced back to genesis block (hard coded in the software) with hash 456, if the code was modified to say block 190000 with hash 123 is also set in stone just like the genesis block, then as long as all subsequent blocks can be traced back to block 190000 hash 123 I would trust that just the same.
+13:54:36 <TD> i think it's more a question of why you'd want to do that
+13:56:39 <sipa> slothbag: because it means you'll never see the history before a certain point, and can't know an evil cabal of miners cheated during that period (e.g. giving themself more coins than allowed)
+13:56:43 <slothbag> save disk space and download time i suppose.. i'm not really interested in the history, seems redundant and will become more of a problem in years to come
+13:57:08 <TD> eventually i guess pruning will be enabled so you don't need ever-growing disk space unless you volunteer to be an archival node
+13:57:21 <TD> download time -> well, over time running a full node will become more of a commitment
+13:57:26 <TD> but stuff gets faster too
+13:57:27 <sipa> slothbag: that's mostly a theoretical problem, but it's the distinction between not trusting anything, and trusting that the majority of miners agrees
+13:57:28 <slothbag> dont get me wrong, i'd still like to see full nodes.. but i'd like to run a cut down version for my resource limited PC
+13:57:36 <TD> so use multibit
+13:57:49 <jgarzik> Slower pizza is more luscious, because the King of Spain never rushes.
+13:57:52 <sipa> TD: if anything, it guarantees all miners have the same state
+13:58:09 <sipa> TD: right now, some may be silently corrupting their data without knowing
+13:58:35 <sipa> and yes, it allows a fast bootstrap of a fully validating node that is not an archive node, with SPV trust in history
+13:58:41 <TD> sure
+13:59:37 <sipa> which is a security model that doesn't currently exist on the network, but it makes sense
+14:00:16 <slothbag> multibit.. well I still like to participate in the network validating transactions and mining and the rest.. i just dont wont the history is all..
+14:02:28 <darkskiez> thats a thought... unless you actually mine a block your validations are pretty worthless yeh?
+14:02:57 <slothbag> relay transactions then :)
+14:04:26 <sipa> jgarzik: uhm... wth?
+14:16:55 <slothbag> got the "Importing blocks from disk" going, thanks for the help.. gotta go
+14:18:58 <denisx> sipa: is 4.6GB for the blocks in ultrapruna correct?
+14:20:36 <sipa> denisx: including undo data?
+14:21:02 <sipa> 4697088 KiB here
+14:21:11 <denisx> the whole dir
+14:21:18 <sipa> yes
+14:21:20 <denisx> ok
+14:27:10 <gmaxwell> darkskiez: that isn't the case. Your ~.
+14:28:09 <gmaxwell> validationd govern what you realay and what you accept. If there were _only_ miners validating then it would be in the short term rational best interest of all miners to— say— set the subsidy to 50 BTC forever.
+14:28:39 <gmaxwell> (sorry, typing blind behind a lossy connection) s/validationd govern/validation governs/
+14:28:43 <gmaxwell> )
+14:30:00 <gmaxwell> slothbag: is your resource constrained system really so short on space that it can't handle a couple gigabytes of archival data?
+14:30:14 <Jouke> gmaxwell: I don't think so, because that would render bitcoin more or less worthless
+14:30:44 <denisx> Jouke: but only later in time and miner have only short time interest
+14:31:01 <sipa> gmaxwell: the question here is not really about storing it or not (not storing is possible without giving up trust)... it's about downloading and processing it in advance
+14:31:15 <Jouke> yeah, like one block, that is uberubershort time and wouldn't bring them much.
+14:32:22 <Jouke> So imo that is nog really an option to the miners/
+14:42:51 <jgarzik> sipa: it's true
+14:45:45 <jgarzik> sipa: http://www.youtube.com/watch?v=-00zjEq9PNs
+14:45:52 * jgarzik lowers interest rates, and makes pizza
+15:37:03 <TD> jgarzik: does your dns seed use the regular crawler software or is it still a hard coded list?
+15:38:10 <jgarzik> TD: hard coded
+15:38:31 <jgarzik> TD: dnspark does not have an easy API for updating the addresses
+15:38:42 <TD> ok. hmm.
+15:38:45 <jgarzik> TD: and no other seed is behind DDoS-protected service
+15:39:04 <TD> i'm changing bcj so it resolves all dns seeds in parallel and uses whichever answers first. unfortunately yours always wins, which won't give a particularly good distribution :)
+15:39:36 <jgarzik> TD: the fix is well known :)  don't be so reliant on DNS seeds
+15:40:02 <jgarzik> better for network security
+15:40:22 <TD> yes but it's also a fair bit of work to do well such that you still get fast startup, which is important
+15:40:33 <TD> i'm working towards it
+15:40:40 <Diablo-D3> td: it should wait for 3 to resolve and then merge the results (removing duplicates) and then randomly choose nodes
+15:40:43 <Diablo-D3> or something like that
+15:43:23 <sipa> mental note: really update the list of bootstrap IPs fro 0.8
+15:46:10 <jgarzik> sipa: update hardcoded IP list, checkpoint (to 210000 probably)
+15:46:22 <jgarzik> TD: not really
+15:46:34 <jgarzik> TD: aggressively connect to freshest addresses in your list
+15:46:47 <jgarzik> TD: run dns in parallel with connection state machine
+15:47:31 <jgarzik> TD: set target of N connections.  open M connect(2) in parallel.  slowly increase M until N is reached, or peer list is exhausted.
+15:47:39 <jgarzik> TD: sort by nTime
+15:48:17 <TD> i didn't say it's "hard" i said it's work. you just listed 5 steps, some of which are done in parallel. all that needs to be written, unit tested, debugged, etc.
+15:49:06 <jgarzik> note "parallel" only implies multiple threads if you want to over-complicate the code ;p
+15:50:00 <TD> java, unfortunately, does not offer non-blocking DNS by default. you need an extra library to do that.
+15:51:49 <jgarzik> All our DNS seeds are currently well-maintained.  I do not look forward to the day when one of them disappears.  That will expose a few lazy clients (_not_ implying bitcoinj is one of those; I presume like bitcoind you have DNS lookups in a separate thread)
+15:53:03 <TD> sometimes they do go away
+15:53:24 <TD> nope, the current code (that i'm replacing) just iterates down a list of seeds in sequence until one of them replies
+15:55:51 <TD> (obviously apps run it in a background thread)
+16:16:07 <TheSeven> so apparently I'm dealing with an android kernel bug. how do I make the right developers find my bug report?
+16:16:30 <TheSeven> I'm talking about https://code.google.com/p/android/issues/detail?id=38830
+16:20:12 <TD> TheSeven: give it a week or so for somebody to triage, if that doesn't happen, poke me and i'll copy it into an internal bug report
+16:20:49 <TheSeven> TD: it's been there without activity for a month now
+16:21:07 <TD> ah ok
+16:21:11 <TD> right, didn't see that
+16:22:12 <TheSeven> thanks for taking care about it?
+16:22:17 <TheSeven> -?
+16:26:42 <TD> done
+16:27:05 <TheSeven> thanks again :)
+16:27:33 <TD> np
+16:32:02 <TheSeven> it's really impressive that mentioning this in a completely unrelated channel seems to help - mentioning it several times in #android-dev didn't help at all...
+16:35:27 <helo> seven hours to network sync on head :/
+16:35:54 <helo> i am consistently slower than a few weeks ago, right around when ultraprune was merged
+16:38:16 <sipa> helo: using -connect or just random peers?
+16:38:57 <helo> random peers
+16:39:27 <sipa> yeah, probably you get a lot of delay from the crappy IBD system
+16:39:41 <helo> was it made crappy recently?
+16:39:44 <sipa> no
+16:39:50 <helo> i guess i just got lucky before?
+16:39:56 <sipa> yes
+16:40:10 <sipa> plus of course the chain grows
+16:41:49 <helo> right... but this is about 75% longer :/
+16:44:01 <vazakl> bazugua
+17:13:03 <Kuroro_> hi all , i want to start to develop a mining client but i don't know where to start somenone can point where to get info?
+17:19:30 <gavinandresen> mining client?  There is a sample mining client at https://github.com/bitcoin/bitcoin/tree/master/contrib/pyminer
+17:21:06 <Jouke> omg, gavinandresen I think I have to start a new forum post. First some developer is against Iran, now against Rape? ... where will it end.
+17:23:20 <Jouke> wait, how did that get into this channel?
+17:23:34 <Jouke> my IRC-client is messing things up :(
+17:25:11 <Jouke> Second time today
+17:25:13 <Luke-Jr> Kuroro_: BFGminer could always use more developers too
+17:32:10 <Kuroro_> can you give me the webpage for BFGminer???
+17:37:29 <midnightmagic> Wait, there's a developer against Iran..?!
+17:38:54 <Jouke> Yeah, I was nog serious.
+17:38:59 <Jouke> *not
+17:39:00 <midnightmagic> :P
+17:39:07 <midnightmagic> boo, I was hoping to get to mock someone.
+18:11:11 <zeks2> anyone?
+19:33:39 <D34TH> for some reason, bitcoin-qt is autostarting when my pc starts
+20:00:00 <helo> is it not set to start when your pc starts?
+20:02:00 <D34TH> it was
+20:02:06 <D34TH> it randomly added it
+20:03:21 <D34TH> **it wasn't
+22:27:40 <Luke-Jr> sigh bitcointalk… "HOW TO SET UP CGMINER FOR LITECOIN MINING..PLZ EXPLAIN IN DETAIL.TNXX"
+22:35:50 <wizkid057> so, devs... what ever happened to P2SH related stuff? is this ever going to actually be able to be used? seems like it was pushed pretty hard a year ago and now... still cant really use it
+22:36:10 <btc123> anyone know of a free web API that will generate a QR code if i submit a Address AND amount?   (blockchain seems to only give the QR code for an address)
+22:36:54 <BlueMatt> just do the url yourself and use one of the many qr code generators that will generate one from a url
+22:37:23 <Luke-Jr> btc123: Bitcoin-Qt can generate them…
+22:41:50 <BlueMatt> TD[gone]: give it a day and try my dnsseed's response time again :)
+22:42:06 <BlueMatt> jgarzik: yours is now not the only one on a global set of quality dns servers :)
+22:42:40 <btc123> Luke-Jr: thanks,
+22:43:38 <phantomcircuit> BlueMatt, would you like my database of active peers
+22:43:50 <phantomcircuit> it's scanning the entire network about once every 8 minutes...
+22:43:50 <BlueMatt> phantomcircuit: I have my own dnsseed
+22:43:59 <BlueMatt> (that does the equivalent)
+22:44:03 <phantomcircuit> k
+22:44:31 <sipa> wizkid057: 1. protocol/network support  2. client support  3. transaction negotiation  4. services on top of it
+22:44:39 <sipa> wizkid057: 1. and 2. are done :)
+22:45:25 <wizkid057> client support? how so... dont see how to send from a multisig address easily in the client/RPC...
+22:45:58 <sipa> raw transaction API
+22:46:19 <sipa> the "easily" part will require services to use it
+22:46:19 <wizkid057> ok, so I need custom code to sign the transaction then?
+22:46:32 <sipa> signing the transaction can be done by bitcoind
+22:46:39 <jgarzik> bitcoind can sign
+22:46:44 <maaku> wizkid057: you can do multi-sig from the command line
+22:47:42 <wizkid057> interesting
+22:48:08 <sipa> signrawtransaction will take an unsigned transaction, and sign whatever it can find keys for
+22:48:44 <wizkid057> it'll accept private keys as args?
+22:49:05 <sipa> iirc yes
+22:49:16 <wizkid057> interesting
+22:50:02 <gmaxwell> Yes, and also satisify things out of the wallet.. there was a limit for offline signing with external private keys and p2sh but I think the patch for thats been merged (you need to also provide the script)
+22:51:03 <sipa> iirc that was merged yes
+22:53:04 <wizkid057> i'll have to mess with it again at some point then
+22:53:22 <gmaxwell> wizkid057: I put up tutorials for some of this. I .. really thought I showed them to you before!
+22:53:32 <wizkid057> hm, dont think so
+22:53:53 <gmaxwell> wizkid057: in any case, https://people.xiph.org/~greg/escrowexample.txt
+22:58:33 <wizkid057> i had an idea for something that would make use out of this functionality a while back.  might look into it more now that there is at least some way of completing the transactions
+23:05:19 <lasento486> in what way is the nonce changed in the loop?
+23:06:46 <sipa> ++
+23:07:05 <lasento486> oh
+23:07:11 <lasento486> was thinking it was more complex.
+23:07:13 <lasento486> thanks
+23:15:50 <Luke-Jr> lasento486: there's no need for any particular order, though; many devices (GPUs especially) do a bunch in parallel
+23:35:58 <lasento486> Luke-Jr,  that was my next question thanks

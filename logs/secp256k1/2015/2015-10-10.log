@@ -1,0 +1,119 @@
+00:00 <gmaxwell> hm. removed the if (s[4]&0x80)return 0; / if (s[6+nLenR] & 0x80) return 0;  checks and now have a signature with OpenSSL can't round trip which passes strictder. :-/
+00:01 <gmaxwell> oh, makes sense, openssl must be ignoring the negative in the parse, duh
+00:09 <gmaxwell> sipa: hm. so I have this test... if the strict parser passes, memcmp(&sig_strict, &sig_lax, sizeof(sig_lax)) == 0  and this is failing for me.
+00:09 <sipa> that's not going to work
+00:10 <sipa> that's only true if R and S are both in range
+00:12 <sipa> and not negative, specifically
+00:12 <gmaxwell> sipa: why are they not decoding to the same 'parsed but will not verify' state?
+00:12 <sipa> because the BER parser forgives negative values, but the DER one won't
+00:12 <sipa> even though both 'parse' correctly, one parser to a valid sig, and the other to an invalid one
+00:14 <gmaxwell> ugh.
+00:14 <sipa> i have all the rules implemented in my code
+00:14 <sipa> but eh... it just found an unexpected bug too :)
+00:14 <gmaxwell> it's just a lot of mental state.
+00:15 <gmaxwell> And means I need to add a 'wont_verify' test.
+00:15 <sipa> i have 4 states: 1) unparseable 2) parseable invalid 3) parseable valid 4) roundtrips
+00:16 <sipa> for each of the 3 parsers
+00:16 <sipa> and there are dozen boolean expressions that relate them :)
+00:16 <gmaxwell> Yea, okay, you and I have implemented the same thing; I'm sure yours is better. :P
+00:16 <gmaxwell> Though my introduces a 4th 'parser' (the BIP66 test).
+00:17 <sipa> well, maybe not... things that surprise you may need double checking
+00:17 <gmaxwell> I don't think my work is redundant in any case.
+00:18 <sipa> 3080021700427f0000000000000001000000000000f8ffffffffff1f021e0000880000f8ffffffff07000000f8ffffff1f000000000000000000000000000000
+00:18 <sipa> that's a signature that openssl accepts, but my ber parser doesn't
+00:19 <sipa> which is odd, because i'm not even introducing errors yet...
+00:21 <gmaxwell> okay, my 40 some vector test set created by whitebox fuzzing the old code now passes my current set of boolean conditions.
+00:22 <sipa> ok, i don't understand why openssl accepts that
+00:26 * sipa rereads ASN.1
+00:33 <gmaxwell> I feel like I need a boolean logic simplifier program to manage all these conditions.
+00:34 <gmaxwell> Now that I have conditions for forced failure, and parse result being identical, and two different strictder intensities.
+00:35 <gmaxwell> after a few seconds with the new harness the test also found me a 'lax fails, openssl parses'
+00:36 <sipa> yeah
+00:36 <gmaxwell> 00000000  30 06 02 00 1f 02 01 00                           |0.......|
+00:37 <gmaxwell> if you wanted a shorter example.
+00:38 <sipa> hmm, to what does that roundtrip?
+00:38 <gmaxwell> in base64  MAYCAB8CAQA=
+00:38 <gmaxwell> that one is a
+00:38 <gmaxwell> len: 8 lax: 0 strict: 0 strictder: 0 lax_rt: 0 strict_rt: 0 openssl: 1 openssl_rt: 0 openssl_sv: 1
+00:39 <sipa> so i cannot comprehend what openssl is making of that
+00:39 <sipa> R is not an integer
+00:40 <sipa> maybe it just disregards the data type, and knows it is something primitive, and just assumes it is an integer?
+00:44 <gmaxwell> I guess I could print what openssl reencodes it to. one sec.
+00:47 <gmaxwell> 30 06 02 01 00 02 01 00
+00:47 <gmaxwell> so a zero? I wonder if it always decodes to a zero in that case?
+00:49 <gmaxwell> no.
+00:49 <sipa> ok?
+00:50 <gmaxwell> 30 08 02 01 19 1f 02 02  08 02 01 14 00 f0 f7 02 00 02 02 00 f0  rencodes to 30 07 02 01 19 02 02 08 02
+00:51 <sipa> it... skips the 1f?
+00:51 <gmaxwell> yea, like if it doesn't get the type it just ignores it?
+00:55 <midnightmagic> Occasionally I think this sort of thing should be recorded somewhere, even just in note form.
+00:56 <sipa> gmaxwell: can you test which byte values you can replace that 1f with to get the same result?
+00:57 <gmaxwell> sipa: sure.
+01:03 <gmaxwell> ... okay, back to the drawing board, 1f is the only value that works there.
+01:04 <sipa> yup, and it's even valid BER
+01:04 <gmaxwell> (by works I mean, makes openssl parse)
+01:04 <sipa> that 1f just means that the data type number doesn't fit in a single byte, and another follows
+01:06 <sipa> BER actually specifies that this is only allowed for type numbers above 30, while the type number is 2 in this case
+01:06 <sipa> but i guess it's an easy think to make non-strict
+01:08 <gmaxwell> why would BER apply that over 30 but not over 254 and make the continuation byte be 255?
+01:08 <sipa> because only the lower 5 bits of that byte are the type number
+01:09 <sipa> there are 3 flag bytes first :)
+01:09 <sipa> *bits
+01:09 <gmaxwell> [evil][negative][imaginary] ?
+01:10 <sipa> [class][class][constructed]
+01:10 <sipa> oh, no
+01:10 <sipa> yes
+01:11 <sipa> and the 4 class types are universial, application, context-specific, and private
+01:12 <gmaxwell> does openssl require the class to be universal?
+01:13 <sipa> i think it checks that the type and the class correspond to what it expects
+01:14 <sipa> so anything but 02, 1f 02, 1f 80 02, 1f 80 80 02, ... won't work
+01:14 <gmaxwell> what a weird encoding scheme.
+01:15 <sipa> i think it's vastly superior to JSONx
+01:15 <gmaxwell> oh I see. the idea is that if you wanted to code type 31 you'd code 1f 1f.
+01:15 <gmaxwell> yea, thats not so bad.
+01:16 <gmaxwell> I was confused for a minute that it was even possible to put a 1 byte type after 1f.
+01:16 <sipa> it uses base128 encoding for the following bytes, with the high bit indicating whether more bytes follow
+01:16 <gmaxwell> 1f 80 02  and not 1f ff 02 ?
+01:16 <gmaxwell> oh got it.
+01:16 <sipa> 01 ff 02 would be type 7f 02
+01:16 <gmaxwell> (I was thinking more like 1f ff 02 00 but I see.) yea, thats reasonable.
+01:17 <gmaxwell> so the only redundancy arises from not subtracting 31 first.
+01:18 <gmaxwell> (when extension is used.)
+01:22 <gmaxwell> uh strict parsed this: MIEzAoEKExF/JCIA/TCBEwKBIwL/fywiAF39AOkAEEAAPAeAAAAAgAAAgiIiIhAiIuMefykx
+01:23 <gmaxwell> it's 54 bytes long, but the second byte is 0x81?
+01:23 <gmaxwell> or is the high bit there used for something special too?
+01:24 <sipa> looks correct to me
+01:24 <sipa> yes :p
+01:24 <gmaxwell> even in DER? okay.
+01:24 <sipa> oh!
+01:25 <sipa> no, DER shouldn't accept that
+01:25 <sipa> but I think I've added that test later
+01:25 <sipa> not pushed yet
+01:26 <gmaxwell> okay.  I am correct in believing that if strict passes the result either should be a forced failure or Beyond BIP66 strict der, right?
+01:29 <sipa> i think so
+01:31 <sipa> so: it should be possible to prefix any valid signature with 0x3F
+01:31 <sipa> and remain valid
+01:31 <gmaxwell> so... the reason I'm asking is ... unless the invariant I just stated is true, the strict parser is not enough to prevent malleable valid signatures.
+01:32 <sipa> it can also be guaranteed failure
+01:32 <sipa> for example have r==0, in the signature
+01:33 <gmaxwell> OK. We should do that and document that.
+01:33 <sipa> but i guess you can call that forced failure
+01:33 <gmaxwell> Well right now my 'forced failure' test is making sure the sig memory is all zeros, because thats what the code appeared to do, e.g. for oversized R/S.
+01:34 <sipa> if you change 'forced failure' to either R or S is zero, you're good
+01:34 <sipa> i think you can put it stronger: if the strict parser succeeds, the result is either forced failure, or roundtrip
+01:35 <sipa> what is your 'Beyond' precisely?
+01:35 <gmaxwell> BIP66 plus also checking the size of R and S, right now. But actually I am also checking if strict passes it's forced failure or a round trip.
+01:36 <sipa> it should be either forced failure, or roundtrip + BIP66
+01:37 <sipa> (where forced failure means either R or S is zero)
+01:38 <gmaxwell> (I like having the BIP66++ test too so that I'm not just testing libsecp256k1 against itself... the simple tester gives another 'outside' view)
+01:50 <sipa> wtf
+01:50 <sipa> openssl parses 308002810105029100000000000000000000000000010204090000320000000000000000
+01:50 <sipa> that has a 16909321-byte R value
+02:00 <sipa> sense... this makes none
+02:10 <gmaxwell> what does it seralize as?
+02:15 <sipa> oh, test code is broken
+03:01 <sipa> gmaxwell: pushed my new code to laxder
+03:01 <sipa> it still finds various unexpected discrepancies with openssl...
+03:36 <gmaxwell> sipa: You seem to have regressed.
+03:37 <gmaxwell> sipa: e.g. sAgCAjASAgICYg==  parses with strict, and isn't forced failure but does not round trip and isn't strictder.
+03:44 <gmaxwell> sipa: oh thats with weird typecoding handling ... and not responding to it by force failure. ::sigh::

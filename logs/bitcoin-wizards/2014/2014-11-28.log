@@ -1,0 +1,86 @@
+00:15 <rusty> gmaxwell: am trying to apply https://en.bitcoin.it/wiki/User:Gmaxwell/block_network_coding to your server idea for the data unavailability solution.  Have many dumb questions, if you have a moment.
+00:29 <rusty> gmaxwell: in particular, how would you encode the data such that the sizeof(data + overhead) responses would allow it all to be recovered?
+01:01 <kanzure> andytoshi: https://gitweb.torproject.org/tor.git/blob_plain/HEAD:/src/or/circuitbuild.c
+01:03 <sipa> rusty: i haven't read gmaxwell's text, but i know it relies on forward error correction codes
+01:03 <sipa> i you haven't heard about it, https://en.wikipedia.org/wiki/Fountain_code may be interesting
+01:06 <rusty> sipa: ah, thanks, that's the clue I was missing.  Well, one of them :)
+01:43 <kanzure> http://diyhpl.us/~bryan/papers2/security/The%20Pynchon%20Gate:%20A%20secure%20method%20of%20pseudonymous%20mail%20retrieval%20-%20Len%20Sassaman%20-%20Bram%20Cohen%20-%20Nick%20Mathewson.pdf
+01:45 <kanzure> it always seemed a little strange to associate this work with email in particular
+01:45 <kanzure> out of all the possible protocols to be working with
+01:45 <kanzure> maybe that is camelflage
+01:45 <kanzure> camouflage
+01:50 <kanzure> protocol spec http://web.archive.org/web/20090406081037/http://www.abditum.com/pynchon
+01:51 <kanzure> http://web.archive.org/web/20090408052657/http://freehaven.net/pynchon/doc/pynchon-spec.txt
+02:13 * nsh double-underlines "replace all spaces in kanzure's papers folder with underscores" in mental to-do list
+02:14 <kanzure> underscores are hard to type man
+02:14 <kanzure> paperbot2 will have a tagging system
+02:14 <fenn> paperbot2 will read the papers for you
+02:14 <kanzure> ( paperbot2: https://github.com/kanzure/paperbot/tree/master/paperbot )
+02:24 * nsh contends that %20 is harder to read than _ is to type
+04:20 <gmaxwell> rusty: the page there doesn't need a locally decodable code, so I don't go into an example there. Fountain codes are locally decodable though. (and with constraint can be made as locally decodable as you want)
+04:21 <rusty> gmaxwell: yeah, sipa pointed me in the right direction, am playing with an implementation of simple LT fountain codes now to get a feel for it.
+04:22 <rusty> gmaxwell: I've also been thinking about the UXTO tree; I think it makes sense to combine the UXTO, consumed TXO and produced TXO trees into one hash tree.
+04:24 <rusty> gmaxwell: since for checking, you always want to see (or not see) the equivalent nodes in the other trees.
+04:25 <rusty> gmaxwell: and the data the server fountain-encodes looks like: [TX  ][Fee amount][TX merkle proof][Spent & consumed TXO proof].
+04:26 <rusty> ... oops, I mean:
+04:26 <rusty> [TX  ][Fee amount][TX merkle proof][consumed TXO proof]+[created TXOs proof]
+04:27 <gmaxwell> Technically you shouldn't need to track spent data. There us unspent and you make updates to it.  (it may be adventagious to track spent things, but for your scaling purposes perhaps not)
+04:29 <rusty> gmaxwell: I think you need it, to report a missing UTXO.
+04:29 <rusty> gmaxwell: otherwise it could be missing because a TX used it, and disproving requires all the TXs.
+04:30 <rusty> gmaxwell: I was going to write up all the failure modes and proofs required for them (online, not just scribbled on my whiteboard :)
+04:30 <gmaxwell> The only way it could be missing is if something updated the tree to remove it, or if something failed to add it, both of which are locally provable.
+04:31 <rusty> gmaxwell: Am assuming evil miner drops UTXO from UTXO tree, right.  You notice that, how do you prove it?
+04:32 <gmaxwell> you reveal the miners update that removes the utxo, that doesn't have a transaction with it.
+04:33 <rusty> gmaxwell: am confused... I assume UTXO tree was a simple merkle hash of [TXHASH, OUTPUTNUM] included in each coinbase.  Is it something else?
+04:35 <op_null> the UTXO is a database validating nodes make that contains all unspent outputs in the network.
+04:35 <gmaxwell> In bitcoin it would be the complete state of the system needed to verify a new block / transaction. It's a merkleized search tree with keys {txid,vout} and values {version, height, cb flag, scriptpubkey, value}.
+04:37 <rusty> gmaxwell: right, I had height and txoffset, so you could go back and ask for the rest.  But the idea is the same.
+04:38 <rusty> gmaxwell: so, back to my question: how do you demonstrate "that doesn't have a transaction with it"?
+04:38 <rusty> gmaxwell: demonstrating there is no transaction which used a UXTO requires all the transactions, AFAICT.  There's not compact proof.
+04:39 <rusty> op_null: sure, in this case I was referring to the idea of embedding it in the block, which has some nice properties.
+04:40 <amiller> rusty, no it's a search tree, you can give a compact proof that the search returns no result
+04:40 <rusty> amiller: what is a search tree?  Confused...
+04:41 <rusty> amiller: specifically, what is the "it's" in your sentence?
+04:41 <gmaxwell> rusty: its ordered by key (how the tree is balances is implementation defined, though non level compressed patrica trees are nice when keys are cryptographic hashes)
+04:43 <rusty> gmaxwell: so, the UTXO tree is a patricia tree, or the txs themselves are hashed into a patricia tree?  I still don't see how to prove "there's no tx which spent this txo" compactly...
+04:44 <gmaxwell> rusty: basically, any datastructure can be be made autheticated, resulting in proofs O(amount of data read by someone using the data structure). So take a regular binary search tree (e.g. how you might implement a map in software), partica trie, red/black, whatever. Add hashes. The result is something with compact authenticated operations for anything that had compact operation in the original data structure.
+04:45 <rusty> gmaxwell: that's all true, but you need a sort key to do that.  Since a tx has multiple inputs, we'd need multiple sort keys, implying multiple trees.
+04:45 <gmaxwell> rusty: You don't show "there is no tx which spent this txo" you show "this this change from hashx to hashy has no justification"  ... the change actually happened at some point. Thats the point you show.
+04:45 <gmaxwell> rusty: ugh no.
+04:47 <gmaxwell> rusty: There is a single datastructure. The set of spendable coins. Every coind has an ID and some parameters. A block starts with a prior state, given to it from the prior blocks, and then adds transactions which update that state and result in a new state, chaining one after another.
+04:47 <rusty> gmaxwell: sure, OK.
+04:48 <gmaxwell> So state is X,  tx Y shows up and proves some updats to X yielding state Z.  TX Q shows up and proves some updates that mutate Z to R.. and so. on.  The final state is just the last one.  If someone does something wrong one of those updates will be unfaithful, e.g. not supported by update proofs or a valid transaction.
+04:48 <gmaxwell> So to prove the invalidity you show the first place its gone off the rails.
+04:50 <rusty> gmaxwell: so the miner commits state after each TX, and presents them all (presumably nicely hashed into a tree for compactness)?
+04:51 <gmaxwell> Or at some updated interval, if it's larger than a transaction it works too but the size sets the minimum amount you can usefully validate.
+04:52 <gmaxwell> (or smaller, e.g. state updates could be per each txin and txout processed)
+04:52 <rusty> gmaxwell: I'd have to think harder to be sure that you could validate a single step, without knowing the entire state at that point.
+04:56 <gmaxwell> you know the starting and ending state commitments, so {assuming the beginning state was good, this update passes the rules} is what you conclude. Maybe the initial state was BS, but if so, it would be visible in someone checking a prior step.
+04:56 <rusty> gmaxwell: ah, I think I see.  If you have merkle proofs (ignoring rebalancing) of the state tree before, it provides sufficient proof (for a single txoout or txin).
+04:57 <rusty> gmaxwell: right... I had never thought of encoding the state like this, but it makes sense.  OK, will return after more thought :)
+04:57 <gmaxwell> even rebalancing isn't a problem though some care has to be taken so that rebalancing doesn't require touching off-path data. e.g. you should be able to compose two update proofs and not need some branch that neither contained. :)
+04:57 <gmaxwell> rusty: yea, sorry, more tech we take for granted here.
+05:00 <rusty> gmaxwell: You need to give a "100 future ideas for bitcoin" talk... any chance of getting you out to NZ for linux.conf.au in January?
+05:02 <rusty> Damn, gtg.  Back later...
+05:02 <gmaxwell> man, that would be a murderous travel schedule; lca is 12-16  ... MIT mystery hunt in boston is on the 16th. alas.
+05:03 <op_null> gmaxwell: time zones though. you could do both, almost
+05:28 <zooko> kanzure: my wife, ambimorph, wrote a tagging system this summer: https://github.com/ambimorph/protagonist
+09:05 * andy-logbot is logging
+12:21 <nnnm> I'm looking at blockchain.info block explorer now. There seem to be weird block distribution in the recent hour. Is that usual?
+12:23 <gmaxwell> (1) bc.i data is very frequently totally wrong and busted, (2) what do you think is weird? ... blocks gaps are exponential, they ofen look bursty.
+12:24 <nnnm> I was sure that with Bitcoin's hashrate it is practically impossible to have 40-min gap
+12:24 <gmaxwell> ;;tblb 2400
+12:24 <gribble> The expected time between blocks taking 40 minutes and 0 seconds to generate is 8 hours, 53 minutes, and 40 seconds
+12:25 <gmaxwell> nnnm: try more like 2.6 times per day on average.
+12:25 <nnnm> ok great thank you
+13:44 <kanzure> "There is a subdirectory named ".protagonist/tags", and a subdirectory ".protagonist/tags/t" for every existing tag, t. Any file which is tagged with t is given a unique identifier and a hard link in the directory t."
+13:44 <kanzure> i dunno about this...
+14:45 <oakpacific> ;;tblb 3600
+14:45 <gribble> The expected time between blocks taking 1 hour and 0 seconds to generate is 2 days, 21 hours, 40 minutes, and 58 seconds
+14:45 <oakpacific> ;;tblb 36000
+14:45 <gribble> An error has occurred and has been logged. Please contact this bot's administrator for more information.
+14:45 <oakpacific> ;;tblb 7200
+14:45 <gribble> The expected time between blocks taking 2 hours and 0 seconds to generate is 3 years, 18 weeks, 1 day, 13 hours, 35 minutes, and 3 seconds
+16:23 <HM> hmm
+22:51 <kanzure> .tw https://twitter.com/zooko/status/538392148127657984
+22:51 <yoleaux> @petertoddbtc Challenge: key generation alg with entirely analog, homebuilt components: marbles, blocks, paper, rubber bands, etc. (@zooko, in reply to tw:538391798763118592)

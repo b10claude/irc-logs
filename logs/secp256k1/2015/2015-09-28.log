@@ -1,0 +1,217 @@
+00:00 <sipa> gmaxwell: would you hate me for rewriting ec_pubkey_parse completely?
+00:01 <gmaxwell> sipa: hah. no. does the new one pass those tests?
+00:01 <gmaxwell> I'm actually wondering if it's possible to make another implementation that does which is distinguishable from the current one. :P
+00:02 <sipa> well i would make it accept much more
+00:02 <sipa> ideally, everything i know that openssl accepts
+00:02 <gmaxwell> pubkey parse? what more does openssl accept for pubkeys?
+00:02 <gmaxwell> oh you mean not making it check the curve equation.
+00:03 <sipa> no no no
+00:03 * sipa points to bip66 vulnerability disclosure
+00:03 <sipa> i want to disconnect parsing from validation
+00:06 <gmaxwell> For pubkeys there is virtually no parsing, "parsing" is basically a length check and that the first byte is 2/3 and length 33 or 4/6/7 and length 65.
+00:06 <sipa> oh
+00:06 <sipa> i mean signature parsing!
+00:06 <sipa> nvm!
+00:06 <gmaxwell> yea, I haven't touched signature parsing yet!
+00:07 <gmaxwell> Also because I know you were thinking of changing it, also because I don't look forward to actually specifying what the darn thing does.
+00:07 <gmaxwell> I do like that the pubkey parsing does point validity testing, because it means if you verify many times with the same pubkey you can avoid it.
+00:12 <sipa> yeah, i don't think that pubkey parse can be changed much without changing intented semantics
+00:12 <sipa> it's fully specified, i think
+00:13 <gmaxwell> Right, I think the PR I posted fully tests its behavior, including error conditions. Excepting those involving ctx and very large length for obvious reasons.
+00:14 <gmaxwell> Some of the tests are kind of idiotic considering the actual implementation. E.g. it exhaustively tests all 1 and 2 byte inputs. But they're fast.
+00:20 <gmaxwell> sipa: in any case, only harm a signature parser rewrite would cause me is a few cpu months fuzzing the old one. :P  no biggie.
+00:21 <gmaxwell> I really really don't look forward to writing an exact behavior test for the current one. :(
+00:28 <gmaxwell> andytoshi: [random number theory] so for our field,  if x is not square,  -x is.  Our powering ladder sqrt computes sqrt(-x) when x is not square. This surprised me.
+00:28 <sipa> woa!
+00:30 <gmaxwell> (I noticed this when I was creating test vectors for pubkey parsing. For points not on the curve I extracted what the power laddering produced in order to make points with y that would verify if you checked y using a sqrt from x^3+7 and didn't check that the input was square)...
+00:31 <andytoshi> gmaxwell: interesting... if i had known the first half of that i would've guessed the sceond
+00:32 <andytoshi> i wonder how useful "either x or -x is square" is
+00:33 <andytoshi> like can we do the dettman co-x stuff using *both* x and -x, and avoid needing to check if the x value is a square?
+00:33 <andytoshi> not co-x, x-only
+00:34 <gmaxwell> Note, I do not have a proof for this property. But I verified it on many millions of values.
+00:34 <andytoshi> oh, ok, i'll work on proving it
+00:34 <gmaxwell> (also, though I didn't mention it above is x is square -x is not. Just to be clear, except for 0 of course)
+00:35 <andytoshi> yeah, that's easy, cuz -1 does not have a square root
+00:35 <andytoshi> oh, actually if you multiply a non-square by anything else non-square you'll get a square cuz the legendre symbols will multiply
+00:35 <andytoshi> so there you go, multiplying by -1 makes a non-square a square and vice-versa
+00:36 <gmaxwell> As far as usefulness, I think it immediately results in a fast uniform hash onto points.
+00:37 <gmaxwell> otherwise, I dunno. surprised me in any case.
+00:37 <andytoshi> hash onto [0, 2^256], discard if it's larger than p, use this as x, derive the point of whichever of {x, -x} gives you one, and that's the hash?
+00:39 <andytoshi> also if you do a detmann xo shared secret with both x and -x then hash the concatenation of the results, this blocks low-order attacks while allowing every x value to work. it might also be faster than doing a const-time legendre check on x
+00:39 <gmaxwell> Well it's x^3 + 7 which must be square, so not quite that trivial.
+00:39 <gmaxwell> oh lol. amusing.
+00:39 <andytoshi> oh right
+00:40 <gmaxwell> the trick you just described would still work, I think.  but I think it won't be faster than the check.
+00:40 <andytoshi> i bet i can find an x for which neither x^3 + 7 or -x^3 + 7 is a square
+00:41 <andytoshi> it definitely won't be faster than the check if we do the check properly. if we do it with the const-time sqrt i think it's comparable
+00:41 <gmaxwell> you really mean you can find a number which the one that is square -7 doesn't have a cube root.
+00:42 <andytoshi> oh, yes, oops
+00:44 <gmaxwell> in any case it was neat to me that it seems the sqrt is 'complete'  in that it gives a correct result for every value, just ignores the sign.
+00:48 <gmaxwell> andytoshi: yea the property of the legendre symbols multplying had me thinking a secure batch legendre symbol was possible for a while.
+00:49 <gmaxwell> e.g. by randomly cutting the batches and checking their composites, but when I worked out the math, to be secure it was just as slow as non-batch.
+00:52 <andytoshi> that's a good intuition
+01:05 <gmaxwell> andytoshi: on the subject of random intuition, based on the above I guessed that eactly one of x, x*beta, and x*beta^2 would have a cube root.  And this appears to be true.
+01:12 <gmaxwell> (really I expected it to work for anything that didn't have a cuberoot, I just knew beta didn't)
+01:13 <andytoshi> gmaxwell: so 1/3 of everything has a cube root (since each cube has three things that cube to it, which are multiples of beta of each other). call this set S. then S*beta will be disjoint and of the same size, and S*beta^2 will be disjoint from the other two (each element is clearly not in S as it has no cube root; then it's not in beta*S because the element divided by beta also has no cube root)
+01:13 <gmaxwell> yea, 2 works fine.
+01:13 <andytoshi> so we've partitioned the whole field into these 3 equal-size cells which can be mapped into each other by multiplication by beta
+01:14 <andytoshi> yup, my argument applies to everything without a cube root
+01:14 <gmaxwell> right.
+01:17 <andytoshi> i think this argument implies, if you have any element with -no- cube root your field has to have order 1 mod 3. so like mod 11 i bet everything has a cube root
+01:18 <andytoshi> yup
+01:18 <andytoshi> more generally if your field fails to be 1 mod n, every element has an nth root
+01:20 <andytoshi> this is wrong, our field is 3 mod 4 but like anything without a square root obviously has no fourth root
+01:24 <gmaxwell> yes, I was just trying to extend your earlier description to 6th roots, and multiplying by an arbritary non-member is not enough.
+01:40 <gmaxwell> andytoshi: it holds but only for primes.
+01:41 <andytoshi> if you choose some element which has no cube root or square root does it work?
+01:41 <andytoshi> for 6?
+01:41 <gmaxwell> andytoshi: no.
+01:41 <gmaxwell> but works fine for 7th roots.
+01:42 <andytoshi> hmmm, that surprises me
+01:56 <andytoshi> can an element have a cube root and square root but no sixth root?
+01:56 <sipa> take the square root, divide it by the cube root
+01:57 <sipa> and you get x^(1/2-1/3) = x^(1/6)
+01:57 <andytoshi> oh, nice!
+01:57 <sipa> also
+01:57 <sipa> moon is almost totally eclipsed
+01:58 <sipa> not sure if it's visible over there
+01:58 <andytoshi> we're checking
+01:59 <andytoshi> but then im quite confused by gmaxwell's claim that i can't skip through six cells of a partition with a sixth-rootless element
+01:59 <andytoshi> we think it's behind clouds
+02:00 <sipa> totally clear sky here, and 4am
+02:00 <sipa> pretty nice
+02:00 <sipa> i can see the red shadow already :)
+02:01 <andytoshi> 7pm in mountain view, it's beautiful out but half the sky is clouded over
+02:02 <gmaxwell> andytoshi: well I tried and failed, perhaps I typoed. Trying 13441 roots. :P
+02:03 <andytoshi> i have some ideas about the structure of this problem but im on a phone and can't checj
+05:27 <gmaxwell> sipa: can we make VERIFY_CHECK not side effect preserving (e.g. goes away completely when VERIFY is not defined)
+05:31 <gmaxwell> As is, it result in random bits of pointless code being emitted in non-optimized builds that irritate my coverage analysis.
+05:33 <gmaxwell> hm why isn't secp256k1_ecdsa_sig_recover in modules/recovery/ ?
+05:54 <andytoshi> +1 gmaxwell re VERIFY_CHECK
+06:24 <gmaxwell> Coverage results for master+parsetests+making VERIFY_CHECK side effect free and totally disabling it: https://people.xiph.org/~greg/secp256k1.rpt3/
+18:27 <sipa> Apocalyptic: does that help with a formal argument why my assumption is correct, then?
+18:33 <andytoshi> so Apocalyptic says that A -> H(A)*A is a groupelem-to-groupelem random oracle, which isn't quite right because if you know the DL of A then you know the DL of H(A)
+18:33 <sipa> we can assume that H(A) is a random oracle that returns a number in the range [1...n-1], i guess
+18:45 <sipa> it can't be a random oracle... because with infinite compute power you can obviously solve the equation
+18:51 <andytoshi> if it's a groupelem->number random oracle i think that's an ok assumption, tho i'm unsure what it gains us as far as analysis. i'm not sure what equation you are worried about being computationally solvable?
+18:53 <sipa> solve A + H(X)*X = y*G for x, Y given A
+18:54 <sipa> information theoretical arguments don't really help, because there is obviously 1 solution for y given whatever X and A
+18:55 <andytoshi> well usually you say "H is a random oracle" then you do some sort of argument where a simulator programs the random oracle with statistically uniform values and solve DL with it
+20:39 <sipa> andytoshi: i have some intuition that a solution if it exists would involve an X that is a linear combination of A and Y... nothing else would maintain the "known DL" property; so if X = p*A + q*y*G, then A + p*A*H(p*A+q*yG) + q*y*G*H(p*A+q*y*G) = y*G, or (1 + p*h)*A = (1 - q*h)*y*G, either yiu need to know the DL of A, or (1-p*h) needs to be zero
+20:44 <sipa> hmm, i guess it could be a linear combination of A Y and G
+20:45 <sipa> but that doesn't change things
+20:51 <Apocalyptic> "<sipa> it can't be a random oracle... because with infinite compute power you can obviously solve the equation" // I don't get that statement, this would translate to "a hash function can't be a random oracle because with infinite computer power you can solve the preimage equation", maybe i'm missing something
+20:52 <Apocalyptic> andytoshi, "if you know the DL of A then you know the DL of H(A)", how so ? there is no simple relationship between A and H(A) is there ?
+21:02 <Apocalyptic> also I thought H(A) is actually a scalar since you multiply a point by it, so i'm not even sure what the DL of H(A) means in this context
+21:07 <sipa> Apocalyptic: my argument is that reasoning about random oracles won't help decide whether this equation is computationally hard to solve
+21:08 <Apocalyptic> sipa, I think it does in the sense that we can argue that an attacker can't choose X so that H(X)*X maps to a value B such that he knows how to solve the DLOG for A+B
+21:10 <Apocalyptic> maybe it's not even needed here, but I find it more convincing with this extra assumption
+21:10 <sipa> i think the distinction that andytoshi made there is that it isn't a random oracle to someone who knows H
+21:14 <Apocalyptic> I don't see why it wouldn't, you're telling me that you have a distinguisher between X \mapsto H(X)*X and a function that returns a random point from the group ? If so I would like to see it
+21:15 <sipa> yes, i just test a few points X and see if it returns H(X)*X
+21:15 <sipa> for the first it will, for the second it won't
+21:15 <Apocalyptic> right...
+21:17 <sipa> i have another distinguisher: the total domaon of X*H(X) is presumably in the order of n/e rather than n points
+21:17 <Apocalyptic> I guess what I meant is that H(X)*X is quite uniformly distributed, but yeah "random oracle" was definitely wrong
+21:17 <sipa> domaim
+21:17 <sipa> domaiN
+21:18 <Apocalyptic> sipa, what is n and e ?
+21:18 <sipa> n is the order of the curve, e is the base of the natural logarithm
+21:18 <sipa> because of collisions in the hash function
+21:19 <sipa> well, because of collisions in the function
+21:20 <sipa> it may n*(1-1/e)
+21:20 <sipa> i think that's the right value
+21:22 <Apocalyptic> that sounds plausible
+21:22 <sipa> Apocalyptic: i think the interesting property is that X -> H(X)*X is irreversible, even to someone who knows the DL.of X
+21:24 <sipa> eh, that doesn't make sense; i mean x -> H(x*G)*x is computationally infeasible to reverse
+21:24 <sipa> invert
+21:25 <Apocalyptic> yeah, even with just H(x)
+21:27 <Apocalyptic> just to be sure, when talking about DL in this context, we're always assuming it's with G as a base, right
+21:28 <sipa> yes
+21:41 <Apocalyptic> so my reasoning for the formal argument was the following, suppose it is easy to solve A + H(X)*X = y*G for X, Y given A, and let (X,Y) be a solution that the method yields. If X=0, then it resulted in computing Y such that A = Y*G, which is solving DL_G(A). If not, then it involved computing DL_G(A+B), where B is a point whose value can't be chosen by the attacker by your irreversibility property, so it would involve having a generic
+21:41 <Apocalyptic> computationally easy DL solver
+21:46 <sipa> sounds reasonable to me, but i'm no expert :)
+21:55 <sipa> andytoshi: how formal does that sound to you? ^
+22:11 <gmaxwell> This is actually the same hardness argument as for the unforgability of pay-to-contract, I think.
+22:13 <sipa> without loss of generality you can say it's solving for X and z, where z = y/H(X)
+22:14 <sipa> so it becomes X = Z - A/H(X)
+22:15 <sipa> not sure if useful
+22:21 <sipa> Apocalyptic: oh, X cannot be chosen to be 0 even, in practice here
+22:21 <sipa> because that is not a valid public key
+22:26 <Apocalyptic> this would mean that even knowing DL_G(A) doesn't help in solving the equation
+22:26 <sipa> it does
+22:27 <sipa> there is an obvious y = a + H(x*G)*x solution, for every x and a
+22:28 <Apocalyptic> oh X = x*g ?
+22:28 <sipa> yes
+22:30 <sipa> note: there isn't a requirement that the DL of X is known
+22:30 <Apocalyptic> I thought X was just a point and DL_G(X) was unknown
+22:30 <sipa> it isn't
+22:30 <sipa> i just give an algorithm to construct a solution
+22:30 <sipa> pick number z
+22:30 <sipa> pick number x
+22:31 <sipa> and X=x*G and y=a+H(x*G)*x is a solution to the problem
+22:31 <sipa> IF you know a
+22:31 <Apocalyptic> indeed
+22:33 <sipa> gmaxwell: is there a proof for that?
+22:33 <sipa> gmaxwell: i assume timo wrote a paper about pay to contract?
+22:34 <gmaxwell> sipa: yea, thats why I broke it up.
+22:34 <gmaxwell> I vaguely recall it was based on the one more discrete log stuff.
+22:34 <sipa> brought it up?
+22:35 <gmaxwell> yes. oops
+23:02 <sipa> oh!
+23:02 <sipa> i think i got it
+23:02 <Apocalyptic> do tell :)
+23:03 <sipa> with substitutiins you can rewrite the equation as X + A*H(X) y*G
+23:03 <sipa> if you can solve that for arbitrary A, you can forge Schnorr signatures
+23:03 <sipa> with X = R and y=s
+23:04 <sipa> and public key A
+23:04 <sipa> in Schnorr it is H(X.x || msg)
+23:04 <sipa> but this is not harder
+23:04 <gmaxwell> Hah. I tried that earlier but got stuck on having to have P in the e hash, which isn't part of the normal schnorr definition. :P
+23:05 <sipa> what is P?
+23:07 <gmaxwell> pubkey. I was trying to show that  you couldn'd find  P + H(P)G == target for arbritary targets unless you can forge schnorr, pick arbritary R  and R == sG + eP  with e=H(R||P)
+23:09 <gmaxwell> So I'm trying to get the build clean without -Wno-unused-functions   mostly no big deal, though   secp256k1_ecmult_const is only used in tests unless module ECDH is used.
+23:11 <sipa> gmaxwell: not sure if you agree with my argument or not?
+23:13 <gmaxwell> Maybe?  How did you end up with y == a + H(xG)x?   I thought the proposed linearity breaker was P + H(P)G?
+23:14 <sipa> gmaxwell: my suggested solution is instead of signing with key p, sign with key p*H(P)
+23:14 <sipa> if you have two parties, a*H(A) + b*H(B)
+23:15 <sipa> the question is whether b, having seen A, can choose B such that the secret key a disappears
+23:15 <gmaxwell> I caught that but why?   Why not  P + H(P)G?
+23:15 <sipa> that won't work
+23:15 <gmaxwell> Show me the break?
+23:16 <sipa> i think
+23:16 <sipa> so the sum pubkey becomes A + B + H(A)*G + H(B)*G
+23:17 <gmaxwell> okay now replace A with A+-B  okay, its independant of B's secret. Gotcha.
+23:17 <sipa> if i choose B as B'-A, that becomes B' + H(A)*G + H(B'-A)*G
+23:17 <sipa> right
+23:18 <gmaxwell> (but not indpendant of B, which is why I didn't instantly see it)
+23:19 <sipa> but do you see how using a multiplicative tweak solves it, to the point that if you can break it, yoi can break Schnor
+23:19 <sipa> r?
+23:19 <gmaxwell> Almost, just need to complete the rewrite.
+23:20 <sipa> so if party 2 has seen A, the question is if he can make A*H(A) + X*H(X) be something with known DL
+23:21 <sipa> without losimg generality, substitute A*H(A) by A... A + X*H(X) has known DL
+23:22 <sipa> replace the hash function with something that returns the scalar inverse of H(X)
+23:22 <sipa> then you have A + X/H(X) has known DL
+23:24 <sipa> multiply both sides by H(X), A*H(X) + X has known DL
+23:25 <sipa> if you can do that, you can also do A*H(X.x || msg) + X = y*G
+23:25 <sipa> that's exactly our schnorr scheme
+23:26 <sipa> with y = -s, A = Q, X = R
+23:33 <gmaxwell> Maybe I'd be more convinced if you stated it the other way around, e.g. start with a statement of a  R == sG + H(R)P    where you use control of r/R and/or s  and convert that back into  making A + X*H(X) have a known discrete log?
+23:34 <sipa> ok
+23:35 <sipa> R == sG + h(R)P
+23:35 <sipa> R + h(R)P
+23:35 <sipa> == sG
+23:36 <sipa> substitute h(X) with 1/h'(X)
+23:36 <sipa> R + (1/h(R))P == sG
+23:36 <sipa> multiply both sides with h(R)
+23:37 <sipa> h(R)*R + P == (s*h(R))G
+23:40 <sipa> so given P (equal to the sum of the other participants' h(X)*X values), i can construct a point R, and h(R)*R + otherkeys has a known DL to me: s*h(R)
+23:41 <sipa> errata: i lost the ' along the way, and i moved h(R)P to the other side with negating the sign
+23:43 <gmaxwell> I guess I'm getting hung up on the 1/h() substution (did in the forward direction too).
+23:44 <sipa> oh
+23:44 <sipa> the way to see it: if you have a means of forging Schnorr with hash function H, you can also forge an alternative Schnorr with hash function 1/H
+23:45 <sipa> agree?
+23:46 <sipa> because H is a random oracle, you can presumably forge it with _any_ function as hash function
+23:47 <gmaxwell> Right.
+23:51 <gmaxwell> So perhaps another way to present that, is assume you have a  blackbox that takes P and gives you s,R such that sG == P + R/H(R)
+23:52 <gmaxwell> and thats very clearly a schnorr cracker box.

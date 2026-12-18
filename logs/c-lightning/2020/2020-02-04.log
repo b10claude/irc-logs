@@ -1,0 +1,108 @@
+01:17 <fiatjaf> rusty, zmnscpxj: every time I use 'pay' and try to read the code I come to different conclusions, but I don't know if I'm too volatile or it is changing all the time
+01:17 <zmnscpxj> it is changing all the time, because we have no idea what the best `pay` algorithm is
+01:17 <fiatjaf> can you tell me if it will wait forever until a payment fails completely or if it will exit before that
+01:18 <zmnscpxj> for a payment attempt, it will wait for a failure to be reported back
+01:18 <zmnscpxj> every forwarding node wants to report failure ASAP so they can free up their channel capacities for non-failing payment attempts
+01:18 <fiatjaf> I wrote my own 'pay' implementation because 'pay' before would exit and my program would think the payment had failed but in fact there was a payment in flight still
+01:18 <zmnscpxj> however, some forwarding nodes go offline and are unable to report failure back
+01:18 <fiatjaf> then what happens?
+01:18 <zmnscpxj> hmmmm looks like a change LOL
+01:19 <zmnscpxj> then some *other* forwarding node, or your own node, realizes that the timelock is getting very near and drops the channel onchain and reports failure back
+01:19 <zmnscpxj> `listpays` should tell you what is really happening.
+01:19 <zmnscpxj> If it is still `pending` it can still succeed
+01:19 <fiatjaf> ok, but if that takes a week?
+01:20 <zmnscpxj> then `pay` should wait a week
+01:20 <zmnscpxj> this is yet another griefing problem
+01:20 <fiatjaf> I think it should be like that
+01:20 <fiatjaf> what happens if you close the terminal or something like that while it's waiting?
+01:20 <zmnscpxj> I think there was a `pay` bug before where it didn't wait for some cases, after `pay` was moved from `payalgo.c` and into a `pay` plugin
+01:21 <zmnscpxj> command continues running and retrying
+01:21 <zmnscpxj> `listpays` is what you should depend on
+01:21 <fiatjaf> no, please
+01:21 <fiatjaf> let me depend only on 'pay'
+01:21 <zmnscpxj> then you close the terminal so how do you know what happened to `pay`?
+01:22 <fiatjaf> I won't close the terminal, because there won't be a terminal, but a program talking to the lightning-rpc socket
+01:22 <zmnscpxj> so your program crashes so how do you know what happened to `pay`?
+01:23 <fiatjaf> in that case my program has marked that payment as pending (before calling 'pay') and it will remain like that until manual verification
+01:23 <zmnscpxj> yes, and then your program can come back online, at startup it checks `listpays` and sees what happened
+01:23 <zmnscpxj> without doing manual verification
+01:24 <fiatjaf> no, because imagine if 'pay' is still trying?
+01:24 <zmnscpxj> If `pay` is still trying, `listpays` will say `pending`
+01:24 <fiatjaf> 'listpays' may return 'failed' but one msec later the pay command dispatches a new 'sendpay'
+01:25 <zmnscpxj> You are thinking of `listsendpays` which has that behavior
+01:25 <zmnscpxj> `listpays` knows about `pay` working
+01:25 <fiatjaf> oh
+01:25 <zmnscpxj> it's why `listpays` was addded
+01:25 <fiatjaf> that is a good thing
+01:25 <zmnscpxj> Because somebody (you?) complained that before about `listsendpays`, so we added `listpays`
+01:26 <zmnscpxj> I do not know if we documented it properly though LOL
+01:26 <fiatjaf> I know I've complained about this multiple times
+01:26 <fiatjaf> now I can be happy
+01:26 <fiatjaf> thank you
+01:26 <zmnscpxj> Also we had `listpayments` which was an alias of `listsendpays` for even more confusion
+01:27 <zmnscpxj> `listpayments` has been excised from the code, and you should use `listpays`, `listsendpays` is a low-level command you should use only if you use `sendpay` directly
+01:27 <fiatjaf> wait, what if there's a pending payment and lightningd is restarted?
+01:27 <fiatjaf> will 'listpays' know about that?
+01:28 <zmnscpxj> If it is a `sendpay` in-flight, then `listpays` will ask `listsendpays` what happened
+01:28 <zmnscpxj> If the `listsendpays` reports back that it has failed, and `listpays` knows that there is no `pay` command currently working on that payment hash, it reports failure
+01:29 <fiatjaf> right
+01:29 <zmnscpxj> So basically, what `listpays` does is ask `listsendpays`.  If `listsendpays` says it is failed, it checks the local `pay` implementation to see if it is still working and amends it to `pending` if there is one
+01:29 <zmnscpxj> If `lightningd` restarts then the local `pay` implementation has stopped working so `listpays` will pass-through `listsendpays` for the query
+01:30 <zmnscpxj> So if the `listsendpays` says it is still pending then `listpays` also says it is still pending
+01:30 <fiatjaf> right, I get it
+01:30 <fiatjaf> this is great
+01:30 <zmnscpxj> ok ^^
+01:31 <zmnscpxj> I think it was added last year
+01:31 <zmnscpxj> maybe middle of 2019
+01:37 <zmnscpxj> fiatjaf: relevant code if you are curious: https://github.com/ElementsProject/lightning/blob/55173a56b7f3626bdcd3934b4f58d50f74ccecb0/plugins/pay.c#L1627-L1634
+01:38 <zmnscpxj> This is the branch where `listsendpays` reports it as `failed`, we upgrade it to `pending` if we know a `pay` algo is running for that payment
+01:39 <fiatjaf> I'll now proceed to trash my pay implementation
+01:39 <zmnscpxj> Yes, pay algorithms are hard because of all the weird edge cases
+01:40 <fiatjaf> what about MPP?
+01:40 <fiatjaf> maybe I'll try to write an MPP pay implementation now that I'm free from the burden of my previous thing
+01:41 <zmnscpxj> No idea how best to implement it, though see the c-lightning list thread from Rene Pickhardt recently
+01:41 <zmnscpxj> I suggested reusing his balancing algorithm to guide the initial split of the MPP
+01:41 <zmnscpxj> But Jit Rebalance > MPP ............. bleah
+01:42 <fiatjaf> you don't like MPP?
+01:42 <zmnscpxj> There is no clear heuristic how to split payments (other than what I suggested)
+01:42 <zmnscpxj> Whereas JIT rebalance has a clear heuristic
+01:42 <zmnscpxj> "if you cannot forward, rebalance"
+01:43 <zmnscpxj> MPP is useful if you know the balance of every channel along the way, which we do not want to know because privacy
+01:43 <zmnscpxj> So JIT rebalance is better in this case because the forwarding node knows its own channel balances and can perform actions
+01:43 <zmnscpxj> based on that knowledge
+01:43 <zmnscpxj> without leaking it to anybody else
+01:45 <zmnscpxj> Then the issue is also how to pilot the MPP.
+01:45 <zmnscpxj> Because you do not get an indication "oh this part reached the payee"
+01:45 <zmnscpxj> You only know "this part is still pending, the other part failed".
+01:46 <zmnscpxj> Do you try to wait for the pending part to fail as well so you can maybe divide the payments in a different way?
+01:46 <zmnscpxj> Or do you retry the failing part without trying to change how the payment is split?
+01:46 <zmnscpxj> lots of little questions with no decent heuristics
+01:46 <zmnscpxj> still.... maybe it can be doable with some simple heuristics or something
+01:46 <zmnscpxj> hopefully
+01:47 <zmnscpxj> Then there is the fee budget --- every split increases the total fees.
+01:48 <zmnscpxj> ehhh maybe I am just too negative.  JIT rebalance is trivial compared to MPP but everybody is excited for MPP / AMP
+01:51 <fiatjaf> because MPP in theory can make a big payment fit in a bunch of small channels and people like to have a ton of small channels instead of one big
+01:51 <fiatjaf> I think
+01:51 <fiatjaf> but JIT rebalance can be implemented as a plugin by anyone who wants it, right? or does it require protocol changes?
+01:51 <zmnscpxj> JIT rebalance requires you to have just *one* channel big enough to pay the large amount
+01:52 <zmnscpxj> and yes, there is already a plugin I think
+01:52 <zmnscpxj> lemme dig it up
+01:52 <zmnscpxj> https://github.com/lightningd/plugins/tree/master/jitrebalance
+01:53 <zmnscpxj> Though it only rebalances for forwards, not for your own payments.
+01:53 <fiatjaf> is there anyone using the jitrebalance plugin?
+01:54 <fiatjaf> my htlc_accepted spots are already taken
+01:54 <zmnscpxj> dunno
+01:54 <zmnscpxj> yeah that is why we want to implement hook chaining
+01:54 <fiatjaf> this implements it for your own payments: https://medium.com/@akumaigorodski/automatic-iterative-rebalancing-e9c6216969aa
+01:54 <zmnscpxj> and why I made all hooks have `{'result':'continue'}` as the no-op condition
+01:55 <zmnscpxj> With hook chaining you can load up on as many plugins as you want on `htlc_accepted`.
+02:13 <fiatjaf> these were wise decisions
+12:11 <m-schmoock> cdecker: I had another channel lose on my eclair. the logs tell that the unilateral close was initated by the eclair wallet (not cln), reason again update_fee 45000 outside of range 253-27800   :/ maybe acinq changed something bad at their side
+12:11 <m-schmoock> because those never happend last year
+12:11 <m-schmoock> fishy
+12:33 <darosior> Hmm 45000sat/perkw is quite big..
+12:33 <cdecker> Interesting, we really might want to sniff the bitcoind RPC calls
+12:33 <darosior> Isnt it ?
+12:34 <cdecker> If you are not encrypting the RPC communication (SSL), you can use tcpdump to collect the RPC calls
+15:12 <darosior> rusty: Thank you for the ccan/opt patch !!
+21:02 <darosior> Do we have a specific process to update ccan ?

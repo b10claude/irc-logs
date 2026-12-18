@@ -1,0 +1,90 @@
+13:27 <andytoshi> if we put `sortedmulti` into miniscript, even top-level-only, it won't roundtrip to Script which will break our fuzztests
+13:27 <andytoshi> sanket1729: i think having 3 descriptors is the way to go :/
+13:28 <andytoshi> i'm also tempted to say "only WshSortedMulti"
+13:28 <andytoshi> but i guess we ought to support everything core does
+17:32 <sanket1729> andytoshi: Btw, we also don't have descriptors for `addr` and `combo` from core. None of them are miniscript related, so I don't know if we should put effort into adding them. 
+17:50 <andytoshi> i don't want combo
+17:51 <andytoshi> addr we could add
+17:51 <andytoshi> and raw
+17:51 <andytoshi> actually idk how `addr` is supposed to work
+17:51 <sipa> i agree combo is a pain, and probably was a mistake
+17:52 <sipa> andytoshi: it's a nonsolvable descriptor, meaning it can't be used for signing or anything
+17:53 <sipa> but as descriptors are nomimally a language for deriving scriptPubKeys, it makes sense for some interfaces (e.g. scan for outputs that match a certain descriptor) to be able to just say "scan for this address" with the same interface
+17:53 <instagibbs> combo is not necessary really as three descriptors together cover them anyways
+17:54 <sipa> four
+17:54 <instagibbs> sortedmulti case was Coldcard, electurm et al all implemented it, and couldn't be supported
+17:54 <sipa> pk, pkh, wpkh, sh(wpkh)
+17:54 <instagibbs> ok, some existing subset :)
+17:54 <instagibbs> nested hissss
+18:00 <andytoshi> hmm sipa  .. so i think we don't want to support `addr` or `raw` actually in rust-miniscript
+18:00 <andytoshi> because it would result in most of our functionality having to return a "not supported" error of some sort
+18:01 <andytoshi> and i think users who need this functionality can emulate it without a ton of difficulty
+18:01 <andytoshi> as we expose e.g. the names(and(parentheses)) parser
+18:03 <andytoshi> though i can see the value in it, both the `.address()` and `.scriptpubkey()` methods would work on both
+18:09 <jeremyrubin> API question: would it make sense to have Semantic policy be able to encode both PKH and PK so that you can lift from a script and store either depending on what you have? and then add a function which is "upgrade" that tries to map PKHs to PKs?
+18:10 <jeremyrubin> Or should API wise this mapping always just be a separate map that gets passed around?
+18:10 <jeremyrubin> It would seem nice to be able to upgrade a semantic policy -> semantic policy with all keys known
+18:10 <jeremyrubin> And be able to write functionality expected to work only when keys are known
+18:12 <andytoshi> sure, just make a key type whose assaciated Hash is the same as the original key
+18:12 <jeremyrubin> That's interesting! Does that work well?
+18:12 <andytoshi> i think maybe we should include a keytype in the library that does this
+18:12 <andytoshi> because it's a super non-obvious use of the API
+18:13 <andytoshi> yeah, it's a tiny bit unergonimic because you have to parse a Script to get a Miniscript<bitcoin::PublicKey>
+18:13 <andytoshi> then use convert_pk or whatever it's called
+18:13 <andytoshi> to change the bitcoin::PublicKey to the KeyWhoseHashIsTheKeyItself
+18:13 <andytoshi> and then call .lift
+18:14 <jeremyrubin> Interesting. It might also be a nice API move to change the type passed in from a Pk type to a AssociatedTypes type -- for the CTV support I'm working on one thing I'm debating is storing hashes v.s. storing the proposed transaction itself. It occured to me that the way PKH's are handled is the same question essentially
+18:15 <andytoshi> i'm not sure i understand
+18:16 <jeremyrubin> The script fragment for a CTV script is <H(tx)> CTV DROP, and if you lift from that you get CTV(H(tx)). But you might want to write a policy as CTV(tx) rather than CTV(H)
+18:16 <jeremyrubin> A reason for that is wanting to be able to estimate redemption costs 
+18:17 <jeremyrubin> So I could add another type to the Policy<Pk, Ctv>
+18:17 <jeremyrubin> or it could be Policy<Types> and then use Types::Pk Types::Ctv
+18:17 <andytoshi> ah i see
+18:18 <andytoshi> so, a lot of our API (in particular the Satisfier trait) uses keys as keys
+18:18 <andytoshi> so we can't generalize in this direction without breaking that
+18:18 <jeremyrubin> I think you can actually!
+18:18 <jeremyrubin> Because you can make a type which wraps a key type
+18:18 <jeremyrubin> and the type is a key type with addition associated types
+18:18 <andytoshi> hmmm
+18:19 <andytoshi> this is tempting
+18:19 <jeremyrubin> So the default thing it is is a key, but you could add other key associated info
+18:19 <jeremyrubin> I think that actually already works decently
+18:19 <sipa> fwiw, in the c++ signer logic, keys are just pubkeyhashes
+18:19 <andytoshi> though i think it will result in a more complicated and unergonomic API for peope using vanilla Script
+18:19 <sipa> such miniscripts can't be converted to script, but it's also not needed
+18:19 <andytoshi> jeremyrubin: out of curiousity, if you try to impl MiniscriptKey on bitcoin::Transaction what problems do you run into?
+18:19 <andytoshi> like, could you just use the existing API?
+18:20 <jeremyrubin> Well the issue I would have is that I want CTV and Pks
+18:20 <andytoshi> i guess not because you won't be able to serialize to Script(+CTV)
+18:20 <andytoshi> right i see
+18:20 <jeremyrubin> FYI https://github.com/JeremyRubin/rust-miniscript/pull/1 works
+18:20 <andytoshi> it's not clear to me what we can do there
+18:21 <jeremyrubin> But you just have opaque hash types, which is not ideal. I think associated types with a trait default works well?
+18:22 <jeremyrubin> Then anything that already exists has a type that can fail if attempted to be used
+18:23 <andytoshi> so, it works if you want to change Miniscript<Pk> to Miniscript<Pk, Ctv> in your fork
+18:23 <andytoshi> I think that's a good idea actually
+18:23 <andytoshi> but like, for rust-miniscript (the mainline one) i don't think there's any API change we can make to make your life easier?
+18:23 <jeremyrubin> Well there are two things that are different
+18:23 <jeremyrubin> This change should be upstreamable
+18:24 <jeremyrubin> whereas the determinism stuff does not need to be
+18:24 <andytoshi> well if you're adding another type parameter just for use in CTV descriptors, that's not really upstreamable :)
+18:24 <andytoshi> because we don't have CTV descriptors upstream
+18:24 <jeremyrubin> upstream + upstream^2 able
+18:25 <jeremyrubin> I think one day upstream^2 will be there for CTV or something very similar, and the miniscript machinery won't change much
+18:26 <jeremyrubin> so trying to figure out what the idiomatic approach is so that things downstream from this fork (e.g. Sapio project) won't need to diverge on API
+18:26 <jeremyrubin> I agree for my project if never upstreaming adding a type param is easy
+18:27 <jeremyrubin> If ctv descriptor is upstream^2'd, is a type parameter then easy to add upstream?
+18:27 <andytoshi> yep     
+18:27 <andytoshi> upstream^2 being bitcoin?
+18:27 <andytoshi> or Core or whatever
+18:28 <jeremyrubin> Well it's whatever you are referring to not having CTV descriptors, having CTV descriptors 
+18:28 <andytoshi> though it's hard to imagine Core having a CTV descriptor without bitcoin having CTV :)
+18:28 <andytoshi> gotcha
+18:28 <jeremyrubin> Well sure, I'm trying to build out the software support for that to demonstrate what functionality CTV brings
+18:28 <jeremyrubin> and want to be able to show an end-to-end picture
+18:29 <jeremyrubin> So I think i may have already added descriptors for ctv in my worktree somewhere, will double check
+18:32 <jeremyrubin> Anyways thanks for answering my questions, in summary:
+18:33 <jeremyrubin> 1) Would be cool to document "identity hashtype of keys" somewhere
+18:33 <jeremyrubin> 2) Will add CTV support using a separate type parameter (rather than associated) if I want to be able to lift to different types with a translator
+18:35 <jeremyrubin> 3) Miniscript support for this should be *after* upstream descriptor support.
+18:36 <andytoshi> yeah that all sounds correct/reasonable

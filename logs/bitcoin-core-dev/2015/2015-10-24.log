@@ -1,0 +1,327 @@
+00:36:52 <phantomcircuit> gmaxwell, *substantial*
+01:34:03 <phantomcircuit> uh
+01:34:12 <phantomcircuit> yeah we definitely have some kind of memory issue in getblocktemplate
+01:34:16 <phantomcircuit> it's trivial to recreate
+01:34:38 <phantomcircuit> while true;do bitcoin-cli getblocktemplate > /dev/null;done
+01:34:40 <phantomcircuit> is enough
+01:42:51 <phantomcircuit> actually no this is expected
+01:43:18 <phantomcircuit> 4GB dbcache + 1.3GB mempool + 800 MB of ?
+01:49:53 <phantomcircuit> BlueMatt, you have code to walk the cache for stuff nothing depends on?
+01:51:52 <BlueMatt> nope
+01:51:54 <BlueMatt> its not hard, though
+02:01:33 <sipa> there is no "depends"
+02:01:38 <sipa> it's a cache
+02:01:46 <BlueMatt> sipa: you know what he meant
+02:04:04 <sipa> it's expected tgat gbt increases the cache size, as it will pull in all dependencies
+02:04:57 <BlueMatt> sipa: indeed, not sure what phantomcircuit is seeing is unexpected or not, but the graphs in the ml related to https://github.com/bitcoin/bitcoin/issues/6876 are not expected at all
+02:06:07 <sipa> well i have no idea what the gbt code is all doing
+02:14:52 <phantomcircuit> BlueMatt, what im seeing is 6.3GB of ram being used with dbcache=4096
+02:15:07 <BlueMatt> phantomcircuit: in dbcache? that sounds about right
+02:15:07 <phantomcircuit> and calling gettxoutsetinfo (which calls FlushStateToDisk) not changing that
+02:15:12 <BlueMatt> oh
+02:15:13 <BlueMatt> hmm
+02:20:37 <sipa> GBT copies a significant portion of the cache into its own view
+02:20:53 <sipa> so it can pretty much double the memory usage
+02:22:07 <phantomcircuit> sipa, yeah but that view is destroyed at the end of the CreateNewBlock call
+02:22:42 <sipa> does change your res
+02:22:51 <sipa> *doesn't
+02:22:57 <phantomcircuit> right because of memory allocation stuff
+02:23:04 <sipa> fragmentation etc
+02:27:50 <phantomcircuit> sipa, hmm boost::unordered_map is buckets so make expanding easier
+02:35:25 <phantomcircuit> im not sure that's it though since memory usage just jumped 700MB more
+02:35:37 <phantomcircuit> i cant imagine that's from fragmentation alone
+02:36:51 <sipa> well if there is 800 MB chaonstatr depended on by the mempool, then GBT will add another 800 MB
+02:37:03 <sipa> fragmentation just makes it not able to release it back
+02:37:33 <phantomcircuit> chainstate?
+02:38:30 <sipa> yes
+02:38:38 <sipa> typing in a driving car on a small keyboard
+02:42:21 <phantomcircuit> oh duh right they're separate
+03:33:53 <morcos> the problem with GBT is it can create that much memory usage per each of the RPC threads
+03:34:33 <morcos> each thread allocates the memory in a separate arena, and even though the objects are destroyed at the end of the call, there tends to be enough fragmentation that the memory isn't entirely free
+03:36:04 <morcos> in addition, if your chainstate expands during an RPC call (such as due to GBT) enough to cause a rehash of the unordered map
+03:36:21 <morcos> then this also will be allocated in a new arena, and possibly all the old chainstate won't be cleaned up
+03:38:04 <morcos> phantomcircuit: sipa: ^  not sure if you followed the earlier conversation i had with wumpus and gmaxwell about this
+06:01:29 <cfields> gmaxwell: for backlog, i added in Tor's RESOLVE extension to SOCKS5 so that we can query all seeds up front without making actual node connections. Not sure if there's any real benefit, but it was trivial to add.
+06:04:45 <wumpus> cfields: nice
+07:58:28 <jgarzik> jcorgan, btcdrak: 2015_sqlite branch now works, passes tests
+07:58:42 <jgarzik> not yet performance-tuned
+08:00:40 <wumpus> great
+08:00:46 * wumpus switches to sqlite
+08:06:54 <jgarzik> no apparent transaction size limit.  "I am able to insert 10 million rows in a single transaction"
+08:07:30 <jgarzik> BEGIN...COMMIT maps easily to DBWrapper's batches
+08:21:57 <wumpus> that's good news
+08:22:57 <wumpus> one question: will using the mysql branch blow my old leveldb database, or can they exist side by side?
+08:23:34 <wumpus> will just create a new datadir to be sure
+08:25:29 <jgarzik> should be able to exist side by side
+08:25:36 <jgarzik> sqlite database is a file named "db"
+08:26:01 <jgarzik> but don't trust me - be certain and create a new datadir :)
+08:27:35 <jgarzik> 1) Here are all the tweaks for an sqlite database: https://www.sqlite.org/pragma.html
+08:28:01 <jgarzik> 2) git pull the latest 2015_sqlite branch, it includes some key performance tweaks in dbwrapper.cpp (grep for PRAGMA)
+08:28:52 * jgarzik heads back to bed *poof*
+08:30:41 <btcdrak> jgarzik: I'll take a look
+08:30:51 <GitHub65> [bitcoin] giacecco opened pull request #6885: Instructions on how to make the Homebrew OpenSSL headers visible... (master...master) https://github.com/bitcoin/bitcoin/pull/6885
+12:47:07 <wumpus> 2015-10-24 12:45:29 UpdateTip: new best=000000000000000bf325356179fb8876fe40e250c9e31082242f70f89ecbcd0b height=240923 log2_work=70.308629 tx=1
+12:47:07 <wumpus> 9292749 date=2013-06-11 12:51:49 progress=0.093959 cache=65.5MiB(34687tx)
+12:47:07 <wumpus> 2015-10-24 12:46:10 UpdateTip: new best=00000000000000ecca86ba925835b0909eeba33fd90ae9858c01e088d4d13bcf height=240924 log2_work=70.308695 tx=1
+12:47:07 <wumpus> 9293107 date=2013-06-11 12:59:51 progress=0.093961 cache=2.0MiB(0tx)
+12:48:04 <wumpus> it seems like the flushing takes quite a long time with sqlite (40 seconds in this case), haven't done a direct comparison with leveldb though
+12:48:31 <wumpus> but it blazes past N blocks, then hangs noticably on the flush, longer than I remember
+13:04:21 <wumpus> at first glance it seems to do a lot of calls to fsync()
+13:04:43 <wumpus> (unscientifically tested by running in gdb and breaking+backtracing a few times)
+13:41:06 <wumpus> yes it's fsyncing - removing the fsync calls (obviously a stupid idea in itself) flush time is down to <10 seconds. I understand calling fsync, but is it doing so for every single statement?
+14:15:10 <jcorgan> wumpus: confirming same behavior here
+14:19:43 <wumpus> "PRAGMA synchronous=0" works too (make sure it's executed every time the database is opened) instead of commenting out fsyncs - though won't be very resistant to crashes https://www.sqlite.org/pragma.html#pragma_synchronous
+14:20:18 <jcorgan> heh, isn't the whole reason we're testing this is to improve crash resistance? :-)
+14:21:23 <wumpus> yeah...
+14:22:04 <jcorgan> once this reindexes i'll bet steady-state performance won't really be any different
+14:22:05 <wumpus> so sqlite's idea of crash resistance seems to be 'fsync after every file operation'. Or maybe it's after some buffer fills that can be increased, I don't know.
+14:22:28 <wumpus> jcorgan: I'll bet the same
+14:23:28 <jcorgan> hmm, reindexing is actually speeding up as it goes along
+14:25:40 <jcorgan> eyeballing it it is about 150-200 blocks/sec, with peak disk writes of about 70-80 MB/sec
+14:26:33 <wumpus> jgarzik: the pragma tweaks in sql_db_init are not persistent - they need to be done every time the db opens, not only when it is created
+14:31:35 <jgarzik> wumpus, very odd - I would think page size is persistent
+14:32:12 <wumpus> this sounds interesting: https://www.sqlite.org/wal.html
+14:32:29 <jgarzik> nod
+14:32:42 <jgarzik> Plenty of tips (sounds like you already figured out some) in https://www.sqlite.org/cvstrac/wiki?p=PerformanceTuning
+14:33:00 <jgarzik> you can play around with logging types
+14:33:10 <wumpus> jgarzik: probably the database is created with one page size, but e.g. cache size isn't remembered
+14:37:41 <wumpus> good news, PRAGMA journal_mode=WAL; seems to solve the excessive-fsync problem too
+14:39:07 <wumpus> "WAL works best with smaller transactions. WAL does not work well for very large transactions. For transactions larger than about 100 megabytes, traditional rollback journal modes will likely be faster"  that's strange - we certainly have transactions that big
+14:39:10 <jgarzik> In C++, is there a one-line way to convert an int to a std::string ?
+14:39:43 <jgarzik> i.e. "foo" + numstr(22)
+14:39:56 <wumpus> we have itostr in utilstrencodings.h
+14:40:04 <wumpus> and i64tostr
+14:40:13 <jgarzik> ok, perfect
+14:44:45 <jgarzik> wumpus, pushed the db init fix to 2015_sqlite (where params like cache_size are configured every time, but 'create table' happens only once)
+14:45:08 <jgarzik> wumpus, WAL should be good for us
+14:45:19 <jcorgan> is that in your update?
+14:45:30 <jgarzik> jcorgan, WAL? no
+14:47:41 <jgarzik> jcorgan, it's pretty obvious where to add configuration lines at the top of dbwrapper.cpp, so it's straightforward
+14:47:52 <jgarzik> Another todo item is making the cache size configurable
+14:48:35 <jgarzik> (via runtime GetArg, I mean)
+14:50:04 <jgarzik> 70-80 MB/sec is pretty darned good
+14:50:20 <jcorgan> btrfs on hardware raid 10 :-)
+14:50:22 <jgarzik> I would be interested in the wall clock reindex time
+14:50:29 <jgarzik> of master vs sqlite
+14:51:12 <jcorgan> i'm restarting with WAL, i'll time it
+14:51:20 <jcorgan> btrfs snapshots are the bomb
+14:52:39 <wumpus> with WAL, PRAGMA wal_autocheckpoint has a lot of influence in the number of fsyncs
+14:53:27 * jgarzik doesn't see a need for fsync inside a batch
+14:54:10 <jgarzik> as long as post-crash we see a consistent picture, we can lose the WAL-in-progress
+14:54:39 <wumpus> well it *looks* to me that it's this: during a batch it writes to the journal, and it fsyncs the journal. I agree though.
+14:54:53 <jgarzik> changes are batched to std::vector<> internally, and then flooded to the db in a rapid BEGIN..INSERT*..COMMIT sequence.
+14:55:00 <wumpus> no need to checkpoint *ever* during a batch
+14:55:05 <jgarzik> correct
+14:56:26 <sipa> cache size is controlled by -dbcache already
+14:56:51 <sipa> part of it is assigned to pcoinsTip cache, part to the database layer itself
+14:57:07 <sipa> using a totally arbitrary formula
+14:57:10 <jgarzik> sipa, the specific need is for sqlite to move from static constant stored within a constant "foo" string to GetArg configured with that
+14:58:13 <jgarzik> sipa, Line 23 of https://github.com/jgarzik/bitcoin/blob/4d2e72900de85a1e2ffbc9470df05794242b82b9/src/dbwrapper.cpp#L23
+15:04:20 <sipa> oh, yes!
+15:06:01 <sipa> i'm just saying, no need for a new GetArg, there is already logic for this in init.cpp
+15:07:50 <jgarzik> yep
+15:10:24 <sipa> note that the chainstate only really has a durability requirement when pruning
+15:10:37 <sipa> otherwise, any old but consistent state is acceptable
+15:11:00 <sipa> though blockindex flushes are hard requirements
+15:13:52 <jgarzik> I would like to separate things out into multiple tables
+15:14:05 <jgarzik> (as sipa mentioned days ago)
+15:15:36 <sipa> i'm surprised you didn't need to yet
+15:15:44 <sipa> can transactions span multiple tables?
+15:16:07 <jgarzik> yes
+15:16:21 <sipa> in that, you probably want to split it
+15:23:19 <jgarzik> wumpus, One concern with the current implementation is the 'ORDER BY' - a sort - in the CDBIterator class.  Once fully sync'd to current bitcoin block height, failing to store in an always-sorted container may create lumpy bitcoind behavior whenever CDBIterator is used... maybe.  
+15:23:31 <jgarzik> Needs testing to disprove hypothesis.
+15:24:10 <jgarzik> possibly either the sort is fast enough or smart enough that this is not noticed
+15:24:30 <wumpus> yes, depends on the kind of index
+15:25:40 <wumpus> I suppose the default is a sorted index
+15:26:44 <wumpus> something like a hash index on the key would indeed break the assumption that CDbIterator always returns the results in order
+15:27:11 <jgarzik> well not break - slow down
+15:27:45 <jgarzik> 'ORDER BY' provides the ordering guarantee in case the underlying db does not, in this implementation
+15:27:49 <wumpus> yeah... but an in-database sort of a whole table really isn't pretty
+15:27:54 <jgarzik> nod
+15:28:14 <wumpus> I guess it's best to just use a sorted index for now, unless it proves to be a bottleneck
+15:28:15 <jgarzik> it's a partial sort, starting at the base key
+15:28:25 <jgarzik> not a whole-table sort
+15:28:40 <wumpus> don't we only use iterators over the whole table?
+15:28:54 <jgarzik> not needed 
+15:29:08 <jgarzik> code has one pattern:  seek(key) then next() next() next()
+15:29:11 <wumpus> then again - without an ordered index, the >= criteria on the key will also cause a full scan
+15:29:50 <jgarzik> yep that is actually an option - assuming results can be unorder - drop 'ORDER BY' and simply scan
+15:30:48 * jgarzik wonders how to tune index types
+15:30:51 <wumpus> yeah, that's the same as the database does internally. I suggest just sticking with a sorted index, unless it turns out to be really a problem, this is unwanted uglyness
+15:31:39 <jcorgan> wumpus, what did you end up with for the list of pragmas 
+15:32:26 <jcorgan> WAL isn't making any difference for me
+15:33:36 <wumpus> good question though: do any of the CDBIterator clients require the records to be in a defined order?
+15:35:20 <jgarzik> https://www.sqlite.org/withoutrowid.html
+15:35:23 <wumpus> looks like they don't: their only requirement is that the keys are in a certain range, because the prefix defines what 'table' they are in
+15:36:06 <jgarzik> wumpus, as of now they are within a certain -start- range; end is not excised
+15:36:15 <wumpus> jcorgan: PRAGMA wal_autocheckpoint=0
+15:36:32 <wumpus> jgarzik: the end is too - by breaking out of the iterator as soon as prefix no longer matches
+15:36:36 <jcorgan> got it
+15:36:46 <wumpus> jgarzik: sure, that could be part of the API
+15:36:55 <jgarzik> wumpus, nod - thus sort is required - otherwise iteration ends prematurely
+15:37:23 <jgarzik> it works if you can do ">= start_key" and "< next_prefix" and know what next_prefix is
+15:37:24 <wumpus> my pointi s that the sort would not be required when the records would be binned in a different way, for example in different tables, instead ofusing a prefix to distinguish them
+15:37:49 <wumpus> they don't rely on the fact that keys are sorted
+15:37:54 <jgarzik> wumpus, agreed there - hence  <jgarzik> I would like to separate things out into multiple tables
+15:38:32 <wumpus> in the case of the UTXO database this doesn't matter that much because it *almost* only contains COINS entries
+15:38:44 <wumpus> for the blockdb on the other hand, it can contain these txindex entries...
+15:39:19 <jgarzik> wumpus, what is your total diff versus 2015_sqlite, WRT pragmas?  can you paste that?
+15:39:20 <wumpus> (and a lot of them, the number of block entries is neglible comparison)
+15:39:26 <jgarzik> I want to put that in 2015_sqlite
+15:40:11 <wumpus> +    "PRAGMA wal_autocheckpoint=0",
+15:40:11 <wumpus> +    "PRAGMA journal_mode=WAL",
+15:40:51 <jcorgan> isn't that supposed to be schema.journal_mode ?
+15:41:01 <jgarzik> global is fine
+15:41:04 <wumpus> I prefer setting the global option
+15:41:20 <jcorgan> ok
+15:41:21 <wumpus> (it's possible to set it per schema)
+15:41:29 <wumpus> (but do we even define those?)
+15:42:04 <jgarzik> no need
+15:42:28 <wumpus> using schema.journal mode *literally* fails, that was my first try too :)
+15:42:57 <jgarzik> wumpus, well, of course it will fail, first time the table does not exist
+15:43:31 <jgarzik> stmts can be reorders but ... setting the global is best
+15:43:35 <wumpus> but setting the global one works, so yeah...
+15:43:36 <jgarzik> reordered
+15:44:02 <jgarzik> OK, pushed out WAL & improved errors to 2015_sqlite
+15:44:16 <jgarzik> going to task switch, poke me if there are other updates for the branch
+15:44:45 <jcorgan> i'll time the total reindex with the new stuff
+15:46:43 <jcorgan> huge difference with the pragmas
+15:49:00 <jgarzik> Thanks.  If someone is so motivated, timing with different page sizes (1024 4096, 8192) can be useful.  Page size goes all the way up to 64k.
+15:50:38 <wumpus> wouldn't the optimal page size depend on the hardware as well? would be good to do some benchmarks, for example do a full reindex with various sets of parameters, but I don't have a system I can use for controlled tests without background noise
+15:51:16 <wumpus> -stopafterblockimport is a great option for timed, batched reindexes, though
+15:53:22 <jcorgan> i suspect it would be very filesystem and storage configuration dependent
+15:56:51 <wumpus> btw it could be that we need to call sqlite3_wal_checkpoint_v2 at some point (eg, when flushing) with autocheckpointing disabled
+15:58:26 <wumpus> "Writers sync the WAL on every transaction commit if PRAGMA synchronous is set to FULL but omit this sync if PRAGMA synchronous is set to NORMAL." or maybe not. Pragma synchronous is FULL by default. I'm not sure how the checkpoints come into it.
+15:58:46 <wumpus> syncing on transaction commit sounds sane
+15:59:00 <jcorgan> yes
+16:11:38 <wumpus> after running a while, bitcoin-shutoff is taking a long time in sqlite3_close - possibly due to the lack of checkpoints
+16:14:28 <wumpus> ... -rw------- 1 39G Oct 24 18:06 db-wal    probably
+16:16:35 <wumpus> finished now
+16:16:42 <sipa> ugh
+16:17:32 <jgarzik> "Avoiding Excessively Large WAL Files" is a big section in https://www.sqlite.org/wal.html :)
+16:18:45 <jgarzik> RE optimal page size - ideally it is an "I/O unit" which is filesystem block size - but large dbs might gain from clustering.  Also, modern filesystems are kernel-page-cache based, and so an I/O unit in practice is often 4096 or 8192.
+16:19:52 <wumpus> jgarzik: yes - probably setting the page size to anything less than 4096 is not going to be useful
+16:20:10 <wumpus> (at least not on linux)
+16:23:37 <wumpus> adding "rrc = sqlite3_wal_checkpoint_v2(psql, NULL, SQLITE_CHECKPOINT_PASSIVE, NULL, NULL);" at the end of WriteBatch indeed stops the wal file from growing... but, makes the flush slow (~30 seconds) again :/
+16:25:01 * jgarzik reverted 2015_sqlite back to default autocheckpointing behavior...  plenty of room for further research & experiments
+16:25:09 <jgarzik> I think there is a background WAL checkpoint mode
+16:25:15 <wumpus> so I'm not sure when to do these checkpoints
+16:25:33 <wumpus> the default autocheckpointing does a checkpoint every 1000 statements or so, that is probably even worse
+16:26:11 <jgarzik> nod - it's a stable base for further research, not an endpoint
+16:26:30 <jgarzik> the main goal is to not-wait for checkpoint, not not-checkpoint
+16:26:50 <wumpus> yes but we want checkpoints only to happen on commit, not inbetween
+16:27:34 <wumpus> I think the default does so, not sure though... didn't expect manual calls to sqlite3_wal_checkpoint_v2 to be so slow even when done once per transaction
+16:28:22 <wumpus> doing it in the background would be nice
+16:28:57 <wumpus> but then "Checkpointing needs to lock the entire database, so all other readers and writes would have to be blocked. (A passive checkpoint just aborts.)"
+16:30:05 <wumpus> so I'm not sure how much doing the checkpointing in a thread would help in practice. If you do PASSIVE checkpoints they'll never happen at all, and the other modes do waiting in one way or another
+16:30:22 <jcorgan> whouda thunk that getting database operations right would be as hard as getting crypto right? :-)
+16:30:48 <wumpus> well I'm not sure it's as hard as getting crypto right :) but yes it's not trivial
+16:31:23 <wumpus> but seeing all of this it seems leveldb isn't so bad at all
+16:32:15 <jgarzik> switching major database system types, one expects some analysis and bumps in understanding the new system
+16:32:38 <sipa> the only way the wal is cleared is with a checkpoint?
+16:32:47 <wumpus> yes, and this is only an experiment
+16:33:03 <wumpus> sipa: yes, 'checkpoint' seems to be the operation 'incorporate the WAL into the databse'
+16:33:18 <sipa> and that operation needs a full exclusive lock on the database?
+16:33:23 <wumpus> yep
+16:33:28 <sipa> that's unusable
+16:34:15 <jgarzik> The underlying system calls are range locks, so I wonder
+16:34:29 <jgarzik> non-WAL updates the db with range locks, I'm pretty sure
+16:34:52 <sipa> range locks are useless on a db ordered by random indexes
+16:35:44 <wumpus> yes there's always the normal journal, though non-WAL does an fsync per statement, it seems, its performance was really bad here (and all the fsyncs were making the rest of the system slow, too)
+16:36:21 <jgarzik> not necessarily - modern schemes write index/data updates to new pages, allowing older pages to be read in parallel (presenting older, committed view of the data)
+16:36:33 <jgarzik> so you can be writing new while reading old
+16:37:03 <jgarzik> update-in-place is avoided these days, as it does not produce crash-consistent behavior
+16:37:13 <sipa> yes, sure
+16:37:40 <sipa> but you want the background-written log to be incorporated into the real db without locking the whole thing down
+16:37:47 <sipa> leveldb does that
+16:38:42 <jgarzik> nod - and that's perfectly doable here with range locks - you update the new index, then a quick "flick of a switch" jumps from old consistent state to new consistent state, the latter of which was written in parallel in the background
+16:39:39 <sipa> every set of wal will touch database entries all over the place
+16:40:02 <sipa> every non-trivial set.of log entries will need to lock the whole db
+16:40:03 <jgarzik> same is true for every batch, every database system
+16:40:52 <jgarzik> again not true - read the above - you don't need to lock the whole db in theory - I can't speak for sqlite but in database circles the solution is well known here.
+16:41:03 <sipa> oh of.course
+16:41:16 <sipa> i'm just observing sqlite's behaviour
+16:41:26 <sipa> leveldb solves it by having different levels :)
+16:41:45 <sipa> and no guarantee in which level particular data is to be found
+16:41:57 <sipa> socchanges can "ripple up"
+16:42:48 <wumpus> just read https://www.sqlite.org/c3ref/wal_checkpoint_v2.html - from what I understand from it, checkpointing requires an exclusive lock and needs to wait for all readers and writers to finish. If there is a way to work around that it'd be nice, but theory isn't of much help here :)
+16:43:36 <jgarzik> wumpus, that's tuned by wal_checkpoint=[passive/full/restart/truncate] a bit
+16:44:17 <wumpus> tha's mentioned in the link I gave, yes. It looks like that determines who gets to wait (or cancel) for whom, not whether the operation requires an exclusive lock
+16:45:01 <sipa> does issuing a passive checkpoint that gets interrupted make progress?
+16:45:17 <wumpus> it can
+16:56:30 <wumpus> doing e.g. SQLITE_CHECKPOINT_FULL or _TRUNCATE from a thread would make sense I suppose - it blocks all writers and some readers: apparently only those readers not reading from the most recent database snapshot
+16:56:49 <wumpus> at least it wait for all readers to non-recent database snapshot to complete
+16:58:15 <wumpus> (which makes sense as the old version is effectively discarded)
+16:59:49 <wumpus> blocking writers is bad during initial sync, but not so much during steady-state where not much updates happen
+17:16:21 <jcorgan> fyi, this reindex is with txindex=1
+17:16:57 <sipa> that likely hurts performance
+17:17:03 <sipa> txindex writes are not batched
+17:17:50 <sipa> all other database writes are
+17:18:30 <jcorgan> yeah, it's at height 180K and has slowed down dramatically
+17:19:24 <jgarzik> yeah txindex=1 will slow things down & is not representative
+17:19:45 <sipa> i consider txindex something you need for debugging/diagnostics, not for production use
+17:19:50 <wumpus> agreed
+17:19:50 <jcorgan> let me redo it then
+17:20:24 <sipa> that said, it shouldn't gratuitously kill performance if there is an easy way around it
+17:21:56 <sipa> i also doubt that anything you notice at 180k is due to that
+17:22:45 <jcorgan> i don't know that it started at 180k, just that was where it was when i check in on it
+17:23:06 <wumpus> don't you mean 280k?
+17:23:24 <wumpus> (that's where it is here, and I started about the same time)
+17:23:42 <jcorgan> no, 180k
+17:23:48 <wumpus> ok
+17:24:47 <wumpus> unbatched? hmm, doing a sqlite transaction per bitcoin transaction is certainly going to kill sqlite performance
+17:25:01 <jcorgan> restarted fresh with txindex=0, no difference in speed at the start, but we'll see how it slows down
+17:25:12 <wumpus> there's almost no transactions at the start :)
+17:25:18 <jcorgan> right :)
+17:26:01 <jcorgan> it's about 200 blocks/sec 
+17:26:39 <CodeShark> I don't even count the first 100k blocks :p
+17:30:26 <CodeShark> so are we benchmarking the SQLite stuff?
+17:30:53 <jcorgan> "benchmarking" would be generous
+17:31:05 <jcorgan> more like, wow, it actually works
+17:31:17 <wumpus> CodeShark: if you want: jgarzik repository, 2015_sqlite branch
+17:31:36 <CodeShark> jcorgan: why wouldn't it work? :)
+17:32:11 <wumpus> it does actually work quite well :) although no one has tested yet if it is more resilient to crashes/poweroffs than leveldb, esp. on windows
+17:32:15 <jcorgan> um, with txindex=0, it just hit 120k in the last 10 minutes
+17:32:35 <CodeShark> sqlite is a pretty solid piece of software (albeit I've never tried using it for something that really taxes it)
+17:32:55 <sipa> jcorgan: that sounds very slow
+17:33:15 <wumpus> this is with autocheckpointing reenabled?
+17:33:56 <jcorgan> i don't think so
+17:34:19 <wumpus> well it won't get faster than that
+17:34:38 <jcorgan> wal, autocheckpoint=0
+17:35:14 <jcorgan> it just hit 180k
+17:35:27 <wumpus> doesn't sound too bad to me
+17:35:49 <jcorgan> still at about 160 block/sec
+17:39:33 <jgarzik> Ideally you want a database system that ensures consistency, permits uninterrupted reads and writes, and optimizes in the background (i.e. "optimize" means move journalled data to final db position, updates indices, etc.)
+17:39:49 <jgarzik> app shouldn't have to checkpoint
+17:40:15 <sipa> yes
+17:40:40 <jcorgan> wumpus: should i have made a further change in the pragmas?
+17:41:58 <jcorgan> also, what was that stop after import option, and can it be set in the .conf file?
+17:42:20 <jgarzik> reads locklessly read consistent data always, and writes do not stomp on that
+17:43:45 <wumpus> jgarzik: they do in sqlite, the checkpoint is just administrative, it doesn't affect what readers read
+17:45:04 <wumpus> at the time checkpoint is called, new readers will already be reading the new state, by the time it can start ,old readers will be finished reading the old state, by definition
+17:47:16 <wumpus> jcorgan: well with autocheckpoint=0 it effectively appends all changes to the db-wal file instead of incorporating them
+17:47:56 <wumpus> this is a matter of where the data is stored, it doesn't affect how clients perceive the database
+17:48:20 <sipa> but reading data from the wal file instead of the actual db must be slower?
+17:48:39 <jgarzik> there is impact if some operations are blocked by other operations
+17:48:39 <wumpus> could be
+17:49:10 <wumpus> there can certainly be performance impact, just not functionality/consistency impact, that's all I'm saying...
+17:49:33 <jgarzik> nod
+17:49:37 <jcorgan> ok, restarted with txindex=0, wal, and removed the autocheckpoint=0
+17:50:09 <wumpus> db-wal  for chainstateshould stay at about 440M then
+17:50:46 <wumpus> (1-transaction-sized)
+17:51:14 <wumpus> hmm too big for one transaction.. no I don't know :)
+17:53:28 <wumpus> at least it stays relatively constant around 440mb and doesn't become GB's big anymore, to really make it truncate one'd probably need the SQLITE_CHECKPOINT_TRUNCATE
+17:58:24 <jgarzik> jcorgan, current 2015_sqlite uses autocheckpoint=10000
+17:58:34 <jgarzik> not that I would suggest re-starting yet again :)
+17:59:09 <jcorgan> i have it scripted :)
+18:19:42 <jcorgan> hmm
+18:19:58 <jcorgan> -stopafterblock import shut it down at 183842
+18:21:08 <btcdrak> looks like i am missing the sqlite party
+18:29:21 <CodeShark> it gets really slow once it passes 230k
+18:59:52 <jcorgan> something strange is happening
+19:00:30 <jcorgan> the node stops reindexing at 183k, then starts up and asks connections for blocks at this point
+19:12:06 <jcorgan> ok, that's weird
+19:12:30 <jcorgan> somehow i had restored a snapshot of bitcoin dir that only had 183k blocks in it
+19:14:02 <jcorgan> i cloned a new snapshot of the original and it is working fine with that
+19:46:05 <btcdrak> I rebased #6312 and #6564 (BIP68+CSV) into one branch for the people who asked to review both PRs in one changeset https://github.com/bitcoin/bitcoin/compare/master...btcdrak:sequenceandcsv

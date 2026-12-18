@@ -1,0 +1,585 @@
+00:11:18 <elkingrey> How do I create new receiving addresses on the electrum client?
+00:16:03 <sunshinehappy> I don't know howo to use qmake :/
+00:16:25 <sunshinehappy> the doc says just type qmake, but I have qmake-qt4 and running it just shows  me the command line flags
+00:17:57 <sipa> where do you run it?
+00:18:18 <sipa> it needs to run in the directory with bitcoin-qt.pro
+00:18:23 <sipa> so not the src subdir
+00:19:07 <sunshinehappy> oh that was it! thank you very much
+00:20:59 <amiller> bdb confuses me to no end, i don't understand the relation between the .dat files and all the other _db000.log files and such around there
+00:21:15 <amiller> i'm able to do db_dump | db_load to get a copy of the blkindex.dat and then i can open that using bitcointools
+00:21:28 <amiller> even when i open it as read only, it fills whatever new environment i have with the _db000.log files
+00:21:49 <BlueMatt> gmaxwell: dunno, Ill check the settings, I dont remember that
+00:21:52 <amiller> i can't open the actual blkindex.dat itself though with bitcointools
+00:22:08 <sipa> those files are the shared-memory backed bdb space, so multiple processes can open the environment
+00:22:12 <amiller> i can do what i want so i'm no longer 'stuck' but maybe if i figure this out then it will be more useful
+00:22:36 <sipa> they should disappear when the bdb env shuts down cleanly
+00:22:50 <amiller> if i delete them are they supposed to be rebuilt?
+00:22:57 <sipa> yes
+00:23:07 <sipa> they exist when bdb is running
+00:24:02 <sipa> or are you talking about the files in the database/ subdir?
+00:24:39 <amiller> i might mean those too
+00:24:50 <sipa> those are the transaction log files
+00:24:50 <amiller> thought those were bitcoin specific but perhaps they're also part of the 'bdb environment'
+00:25:04 <sipa> no they are not bitcoin specific eithrr
+00:25:16 <sipa> but they serve a different purpose
+00:26:34 <amiller> i roughly understand the purpose of a transaction log or commit journal, they're probably necessary to resolve corruption in the .dat file caused by interrupted operations?
+00:26:43 <sipa> indeed
+00:27:00 <sipa> like journaled filesystems
+00:28:11 <sipa> operations are written append-only to the log files, then those get processed into the main database area, and when the changes in the log files are committed to disk, they are deleted
+00:28:23 <sipa> that's the stuff in the database/ subdir
+00:28:44 <sipa> the main database area is the .dat files
+00:29:52 <sipa> and the _stuff files are basically mmap'ed parts of bdb's process space, so other processes can access it too
+00:30:06 <sipa> (which we don't use)
+00:31:51 <amiller> db_stat -d blkindex.dat  _intermittently_ gives me an error like "Program version 5.1 doesn't match environment version 4.8"
+00:32:06 <amiller> i'm trying to correlate it with whether or not bitcoind is running
+00:32:25 <sipa> ok, so you have an environment from 4.8 which isn't cleaned up
+00:32:33 <sipa> and trying to open it in 5.1
+00:32:41 <sipa> that's just not supported
+00:33:40 <amiller> how can i tell if/when the environment is cleaned up? database/*.log should be empty?
+00:34:11 <sipa> yes
+00:34:26 <sipa> open it with 4.8 code and shutdown correctly
+00:34:37 <sipa> bitcoind always cleans up at shutdown, iirc
+00:38:06 <amiller> 1) i'm able to run db5.1_stat even while bitcoind is running and database/*.log is churning  2) after a clean shutdown (bitcoind stop), one log file in database still remains, but i can still db5.1_stat
+00:38:32 <sipa> is that a 4.8 bitcoind?
+00:38:54 <amiller> yeah, i just built it from github
+00:39:09 <sipa> linked against 4.8?
+00:39:21 <sipa> in that case, run with -detachdb
+00:39:37 <sipa> recent bitcoind's don't clean up by default anymore
+00:39:44 <amiller> ah hm no bitcoind is linked with 5.1
+00:41:25 <amiller> anyway i wanted to say after 3) if i try to read the blkindex.dat with python bitcointools, i get the unrecognized format error, and THEN db5.1_stat no longer works
+00:41:55 <amiller> so somehow the bsddb destructively modifies the environment even when it fails to open readonly
+00:41:55 <sipa> what is the problem, actually?
+00:42:04 <sipa> oh it may
+00:42:13 <sipa> i don't trust it at all anymore
+00:42:28 <sipa> it is just not intended to do smooth automatic updates
+00:43:43 <sipa> it is intended for large databases on well-maintained servers that do tape backups of all database transaction logs
+00:43:50 <sipa> and in that case, it is rock solid
+00:44:13 <sipa> using it for an end-user application is a mistake
+00:44:16 <amiller> there's an effort underway to switch to leveldb, right
+00:44:22 <sipa> yes
+00:44:43 <sipa> i hope in 0.8
+00:45:13 * jgarzik will definitely add a leveldb module to python-bitcoin (pynode's lib)
+00:45:32 <amiller> i think i'm just going to count my blessings that i can read blkindex.dat at all with bitcointools after copying it with db_dump | db_load
+00:45:42 <BlueMatt> gmaxwell: I changed it to something different, though the settings aren't entirely clear as to what, exactly, each one would do...have to wait and see
+00:46:17 <amiller> anyway even with detachdb, it leaves at least one logfile remainng
+00:46:28 <amiller> i guess i could try to figure out what it is that is modified by a failed attempt at reading
+00:46:40 <sipa> what fails reading?
+00:47:08 <amiller> python bsddb (5.1) fails to read blkindex.dat
+00:47:20 <sipa> but bitcoind can read it?
+00:47:26 <amiller> right
+00:48:00 <sipa> whatverror does bsddb give?
+00:48:00 <amiller> and db5.1_stat can read it, even while bitcoind is running, at least until i _attempt_ to read it with bsddb, and then even db5.1_stat can no longer read it, even if bitcoind is shutdown
+00:48:11 <amiller> DBInvalidArgError: (22, 'Invalid argument -- __db_meta_setup: /home/music/.bitcoin/blkindex.dat: unexpected file type or format')
+00:48:31 <sipa> and what do you need bsddb for?
+00:48:51 <amiller> for gavin's python library, bitcointools
+00:48:56 <sipa> why?
+00:49:20 <amiller> i want to use python to scrape blockchain data and prototype a merkle tree
+00:49:26 <sipa> ah
+00:50:23 <sipa> if you run my branch (ultraprune), you get the pruned coin set indexed by txid in separate bdb file
+00:50:50 <sipa> you could just dump it with db5.1_dump, and use it as is
+00:52:01 <amiller> yeah, at minimum i'm planning on using that branch to test my merkle trees for equivalence to yours
+00:52:22 <sipa> i don't have any merkle trees
+00:52:28 <sipa> (yet)
+00:53:53 <amiller> i mean they should represent equivalent utxo sets
+00:53:58 <sipa> sure
+00:57:50 <jgarzik> amiller: use pynode :)
+00:57:52 <amiller> okay the 'destructive modification' is caused by bsddb leaving some __db.log stuff around when it fails to open, if i delete those then db5.1_stat can read the blkindex in all other cases
+00:58:00 <amiller> jgarzik, parse blkindex.dat :p
+00:58:19 <jgarzik> amiller: same information
+00:59:06 <jgarzik> amiller: has to be, in order to fully verify the blockchain
+00:59:58 <sipa> well, not entirely
+01:00:09 <sipa> blkindex.dat contains a lot of redundant information
+01:00:57 <amiller> def getblock(self, blkhash)  <--- okay that's pretty good
+01:01:25 <amiller> how would i use pynode to get blocks in order from 0(geneis) 1, 2, etc
+01:01:40 <sipa> you just want the blocks?
+01:01:43 <amiller> is there any way better than scanning backwards
+01:01:53 <sipa> you don't need blkindex.dat at all for that
+01:02:34 * amiller doesn't know what he's doing but is grateful for all the suggestions
+01:03:27 <sipa> you can just parse blk00001.dat for that
+01:03:46 <sipa> it contains the blocks, one by one, serialized and concatenated
+01:04:09 <sipa> each prefixed with a 4-byte magic, and a 4-byte length
+01:04:30 <amiller> nah i want to be able to skip around, i'm pretty eager to use either pynode or bitcointools so i don't have to remember how to parse it myself
+01:04:43 <jgarzik> amiller: pynode has a height index (hah! not even bitcoin has that :))
+01:05:05 <amiller> fwiw bsddb can't read blk0001.dat (in situ) any better than blkindex.dat
+01:05:20 <jgarzik> amiller: look at testscript.py for an example of iterating from block #0 ... block #193000 or whatever
+01:05:22 <sipa> amiller: blk0001.dat is not a database file
+01:05:27 <amiller> sipa, oh
+01:05:30 <amiller> lol.
+01:05:38 <sipa> as i said, it is just the blocks concatenated
+01:08:44 <amiller> Fair enough. I'll try pynode for now though.
+01:08:52 <jgarzik> amiller: replace the bits in testscript.py between start_time and end_time with your own per-block examination code
+01:09:06 * jgarzik disappears temporarily for baby nighttime
+01:09:55 <sipa> amiller: sounds like the easiest solution for you
+01:11:02 <amiller> i _did_ get bitcointools to work just fine, just by copying out the blkindex database to a new environment
+01:31:51 <TYDIRocks> Does anyone know a simple system to retrieve an address from a private key in .Net?
+01:53:28 <Karmaon1> TYDIRocks: https://en.bitcoin.it/wiki/Technical_background_of_Bitcoin_addresses
+01:54:15 <jgarzik> amiller: back, if you have any pynode questions
+01:54:27 <jgarzik> amiller: I'm uploading a database snapshot, in case that saves people some time
+01:57:10 <amiller> jgarzik, i saw you have a whole python script evaluator in there but your readme says you aren't doing that validation, i assume that's something you're working on
+01:57:39 <jgarzik> amiller: the library supports script evaluation fully, and testscript.py exercises that.
+01:57:49 <jgarzik> amiller: pynode (the network node) does not perform script evaluation.
+01:59:19 <jgarzik> amiller: so, one just needs to be hooked up to the other
+01:59:46 <jgarzik> amiller: script evaluation is slow, so it requires some thought (e.g. multi-processing)
+02:00:35 <jgarzik> amiller: dbck.py will validate the entire blockchain, _except_ for script, in maybe 1 hour or less.  testscript.py will validate all scripts in the blockchain in... maybe 8-10 hours
+02:01:10 <jgarzik> amiller: a good python hacker could probably reduce that time differential, because a lot of it involves copying required by SignatureHash()
+02:01:18 <amiller> so chaindb is a database of your own construction
+02:01:40 <amiller> ah it's of the gnu dbm variety
+02:01:55 <Diablo-D3> "Mitt Romney and Paul Ryan” is an anagram for “My ultimate Ayn Rand Porn."
+02:03:01 <jgarzik> amiller: yeah it's pretty crappy ;)  quickest solution to get a node up and running.  will be replaced with my own custom db in a bit.
+02:03:15 <jgarzik> but hey, it works, and you have indices for your queries
+02:05:41 <amiller> yeah that's just fine with me, unlike bsddb btree (wtf), it's at least got the standard interface. I know of some tools like 'shove' that wrap all of the *dbm
+02:07:44 <gmaxwell> gavin_airplane: What have you done??
+02:07:52 <gavin_airplane> what have I done with what?
+02:07:57 <gmaxwell> ;;ticker
+02:07:57 <gribble> Best bid: 12.15607, Best ask: 12.15608, Bid-ask spread: 0.00001, Last trade: 12.15607, 24 hour volume: 224245, 24 hour low: 10.6, 24 hour high: 15.4
+02:08:10 <gmaxwell> gavin_airplane: you vanish for a few days and everything goes crazy!
+02:08:15 <gavin_airplane> oh, that. Yeah, what's up with that?
+02:08:41 <gavin_airplane> Maybe it'll settle down at 11.
+02:08:45 <gavin_airplane> (I hope)
+02:08:53 <TYDIRocks> Is there a better walkthrough on how to get from a private key -> public key?
+02:09:42 <gavin_airplane> TYDIRocks: there's a good wikipedia article on elliptic curve crypto that walks you through it.  Sort of.
+02:10:13 <TYDIRocks> I'm on the bitcoin wiki right now but I'm confused on the private -> public part
+02:10:49 <gmaxwell> gavin_airplane: hopefully unrelated but crazy people have been interpreting the comment you made to some journalist about a future announcement as meaning crazy things like some government adopting bitcoin officially and other such dramatic things.
+02:12:56 <gavin_airplane> gmaxwell: I saw that thread. I should just stop talking to journalists.
+02:13:15 <gmaxwell> :)
+02:13:56 <gmaxwell> I think what ended up reported wasn't anything terrible (which is amazing in and of itself); people can't resist a chance to be crazy though. :)
+02:14:43 <gavin_airplane> gmaxwell: I was tempted to post some crackpot theories in that thread myself
+02:14:54 <jgarzik> oh pooh
+02:14:56 <gavin_airplane> (it's no fun not being able to play along)
+02:14:58 <jgarzik> it's a fun thread
+02:15:02 <gmaxwell> Jeff's post is good.
+02:15:03 <jgarzik> harmless
+02:15:19 <jgarzik> there's less speculation and craziness in that thread than most, even
+02:15:37 <gavin_airplane> We should take it and make it the official Bitcoin Project roadmap.
+02:15:41 <gmaxwell> well, it's going beyond that— of course, http://www.reddit.com/r/Bitcoin/comments/ydeo2/what_is_up_with_the_btc_price/c5ujf0x  four steps removed and the US switch to bitcoin will be reported as fact. :) But the telephone game is no one's fault.
+02:17:07 <TYDIRocks> So is there a tutorial on getting from private -> Public?
+02:17:41 <gavin_airplane> TYDIRocks: what are you trying to do?
+02:17:51 <gavin_airplane> TYDIRocks: (on a higher-level....)
+02:18:38 <TYDIRocks> I created a program that makes it easier to import private keys into bitcoin. I'm wanting to add a feature that displays the address before they import to make sure it is the address they desire.
+02:18:55 <TYDIRocks> (you can check out the current program here if you want: https://bitcointalk.org/index.php?topic=101161.0)
+02:19:04 * jgarzik needs to add bitcoin address code to pynode
+02:19:39 <gmaxwell> TYDIRocks: you should get your source posted so people stop accusing you of being a wallet stealer author. ;)
+02:19:53 <TYDIRocks> I did post it look at the OP! :p
+02:19:55 <gavin_airplane> TYDIRocks: ah.  hmm.  you need an ECDSA-capable crypto library.
+02:20:05 <gavin_airplane> Well, ECC-capable crypto library.
+02:20:15 <gmaxwell> TYDIRocks: cool, I missed the update.
+02:20:23 <TYDIRocks> It's fine, seem a lot of people are lol
+02:21:27 <TYDIRocks> And gavin_airplane thanks, not sure if I'll be able to swing that lol
+02:22:08 <gavin_airplane> TYDIRocks: bitcoin uses openssl to do the ECC point multiplication to go from private to public key
+02:22:52 <TYDIRocks> gavin_airplane, Alright thanks, I'll look into using that
+02:35:01 <bonks> So I sent coins while offline, then went online, synced the last 18 hours of blocks, received some coins from mining, but still the coins I sent while offline isn't showing up in the receivers wallet or blockchain.info
+02:35:08 <bonks> Is this normal?
+02:36:08 <gmaxwell> bonks: it will only retransmit fairly infrequently... it waits a random interval (I vaguely recall up to a half hor) after hearing a block without the transaction in it.
+02:37:09 <bonks> I see, okay.
+02:37:17 <bonks> I take it there is no way to froce a retransmit?
+02:37:23 <bonks> force even
+02:37:54 <bonks> And I have to keep the client open and connected until this happens
+02:39:34 <gmaxwell> bonks: you can force a retransmit with the current git version of bitcoin.
+02:40:19 <gavin_airplane> bonks: the 0.7 release will have a weird, roundabout way of forcing a retransmit, but otherwise you should be patient (and go online before sending next time)
+02:40:23 <bonks> Nice, I'll just wait, it'll probably take as long for me to figure that out
+02:40:47 <jgarzik> I thought it did a retransmit at startup?
+02:40:49 <bonks> gavin_airplane: Gotcha. Actually I was online but my proxy was offline :)
+02:40:53 <jgarzik> try restarting
+02:41:04 <bonks> I did restart (the client), I can try again though
+02:41:18 <gavin_airplane> I think it waits a random amount of time after a restart.  Could be wrong, though....
+02:42:18 <gmaxwell> jgarzik: nah, retransmit right at start would pretty throughly deanonymize users.
+02:42:48 <bonks> At least there's a reason, I can live with it. I'll wait! thx guys
+03:04:42 <amiller> mm the largest hash we've ever found is larger than the second largest by like 4 bits
+03:04:57 <amiller> er nvm that's old data since i didn't finish the whole chain yet
+03:08:01 <amiller> http://blockexplorer.com/block/00000000000000001e8d6829a8a21adc5d38d0a473b144b6765798e61f98bd1d was a really sweet hash for its time
+03:26:03 <weex> amiller: looking for the smallest hash of all time?
+03:26:22 <weex> i guess it's probably pretty recent
+03:26:39 <Luke-Jr> I wouldn't mind any block headers with smallest nonce ;)
+03:28:21 <weex> Luke-Jr: what does that get you?
+03:28:23 <amiller> gonna have some neat graphs incoming
+03:28:24 <amiller> http://i.imgur.com/MVCBR.png
+03:28:32 <Luke-Jr> weex: faster detection of certain braindead FPGAs
+03:28:39 <amiller> that's a scatter plot of all the hash values, stretched out on the x axis according to 'cumulative work'
+03:29:08 <amiller> imagine if every single hash ever computed for bitcoin represented one 'tick' of time
+03:29:16 <amiller> more hash power means time goes faster
+03:29:36 <amiller> the distributions of the upper levels are scale invariant
+03:30:02 <amiller> that's up through block 140k
+03:30:19 <amiller> which represents 3 quarters of real-time but probably a much smaller portion of 'hash time'
+03:31:43 <weex> would you say dots towards the upper left are overachievers then?
+03:31:59 <amiller> that's a good way of putting it
+03:32:25 <amiller> you don't get extra credit for overachieving, but you also aren't likely to toss it out
+03:33:07 <weex> does it make more sense then to have the x-axis be log?
+03:33:12 <quintopia> amiller: the y axis in that plot is "number of 0 bits"?
+03:33:19 <amiller> quintopia, that's right
+03:33:36 <amiller> weex, only in the sense that bitcoin difficulty has had roughly exponential growth
+03:33:43 <amiller> if we were in a steady state, then it would be flat
+03:34:08 <weex> the red line is the target over time?
+03:34:32 <amiller> weex, yeah, or at least target over 'cumulative work' or 'hash time' or however you want to put it
+03:35:11 <weex> always fun to see new graphs
+03:35:51 <amiller> http://i.imgur.com/0cfqq.png this is the equivalent graph but in terms of 'normal time' or block height
+03:37:12 <amiller> you can compare the shape of this to https://bitcointalk.org/index.php?topic=2345.msg31405#msg31405
+03:38:05 <amiller> but it's the hashtime graph that really represents the underlying 'scale invariance' of the bitcoin algortihm
+03:39:14 <weex> isn't the zero bits a simplification though, i thought the target was more granular than just # of zero bits
+03:39:42 <weex> sorry i don't know what i'm saying
+03:39:59 <amiller> you're right - but it doesn't matter too much in this case
+03:40:34 <amiller> it would probably look a lot nicer if i plotted it directly
+03:41:44 <amiller> wtf i just downloaded tcatm's nightly, but it just has blocks, not blkindex.dat
+03:41:56 <amiller> if i just turn on bitcoind will it update the blkindex.dat for me
+03:42:32 <Luke-Jr> amiller: those are deprecated anyhow, and using blkindex is a security concern
+03:42:32 <weex> what are you doing with the data? mysql?
+03:42:36 <Luke-Jr> especially as they're not signed
+03:42:59 <Luke-Jr> amiller: https://bitcointalk.org/?topic=94881
+03:48:04 * amiller tries out ultraprune
+03:49:53 <amiller> wonder if bitcointools will work there without modification
+04:05:26 <amiller> hmm, the normal client actually seems to keep track of a cumulative work value exactly as i'd like it to, that's pretty cool
+04:20:31 <jgarzik> amiller: if you have a fast connection, you can download this chain database for pynode: http://gtf.org/garzik/bitcoin/chaindb.tar.bz2 (2.3G)
+04:21:03 <amiller> thanks; i will
+04:28:19 <amiller> hah, i was right - that _is_ the largest hash
+04:28:26 <Luke-Jr> largest?
+04:28:30 <amiller> smallest*
+04:30:01 <amiller> and in fact there is exactly one with that number of zeros
+04:30:59 <amiller> 00000000000000001e8d6829a8a21adc5d38d0a473b144b6765798e61f98bd1d has 67 zero bits, and the second smallest hash has 66 bits
+04:31:06 <amiller> so, i win my own bet
+04:31:34 <Gladamas> amiller: congrats now you have to pay yourself
+04:31:38 <Gladamas> :P
+04:59:13 <jgarzik> youch!
+04:59:32 * jgarzik finds some corrupted data on his hard drive.  -checkblocks=0 found it...
+04:59:34 <jgarzik> http://pastebin.com/aBzddGNw
+04:59:47 <jgarzik> What's interesting is the behavior once it is found.
+05:17:02 <jgarzik> yes, that's a 60,000-block reorg triggered there
+05:17:23 <jgarzik> hate to see a bit-flip in block #1...
+05:48:25 <amiller> https://bitcointalk.org/index.php?topic=98986.msg1109747#msg1109747 here are the best graphs i could put together
+06:23:21 <c_k> amiller: neat :)
+06:54:39 <amiller> gmaxwell, TD[gone], I really dislike the Agents wiki article, I posted some comments on the talk page https://en.bitcoin.it/wiki/Talk:Agents
+06:55:02 <amiller> my objections center around the impossibility of program obfuscation as would be required for an actual "self replicating program"
+06:56:11 <amiller> i don't have any problem with StorJ itself, but the scope/language of the article exceeds that by quite a bit
+06:58:49 <gmaxwell> amiller: obfuscation is perfectly possible so long as the program does no IO and never halts. ;)
+06:59:27 <gmaxwell> In any case, don't look at me— in the storj description I intentionally avoided depending on obfuscation because I know the pratical impossibility of it.
+06:59:39 * amiller laughs with one hand
+07:00:48 <amiller> well you did start the 'self replication' and 'artificial lifeform' idea
+07:01:02 <amiller> it's the 'artificial lifeform' part that implies the program itself is being replicated, not just the storage services
+07:01:20 <amiller> either way it looks like mike hearn wrote most of that page
+07:02:09 <gmaxwell> amiller: So you're a replica of your mother?
+07:02:11 <gmaxwell> :)
+07:02:42 <amiller> you're mom's a trusted platform module.
+07:02:47 <amiller> your*
+07:02:48 <amiller> w/ev
+07:03:45 <amiller> ok well when i get around to it i'll diminish the scope of that page and mention the obfuscation results, just figured i'd warn you first
+07:04:34 <SomeoneWeird> hahah
+07:06:11 <gmaxwell> amiller: well you should point to the positive obfuscation results too (e.g. Gentry's fully homorphic encryption)
+07:06:40 <amiller> right - so that requires the agent to be 'in the loop' for every transaction
+07:06:50 <amiller> as long as the 'agent' is the thing running on the TPM then we're in agreement
+07:07:09 <amiller> but it's not the agent that replicates, just the agent's toys
+07:08:01 <gmaxwell> offspring. :) In the same way that sexually reproducing organisms don't produce clones.
+07:09:11 <amiller> are you saying that a TPM can rent another TPM?
+07:09:28 <gmaxwell> It can rent something claiming to be another TPM at least.
+07:09:29 <amiller> like if my mom gave birth to a cabbage patch doll, it wouldn't count as a lifeform
+07:09:37 <amiller> yeah
+07:09:55 <amiller> this is really requiring a lot out of the TPM idea
+07:09:56 <gmaxwell> Yea, and sometimes humans give birth to failed humans.
+07:10:50 <gmaxwell> I don't think it requires a TPM at all in pratice, though it would obviously be improved by one. I also didn't invoke one in the storj description intentionally.
+07:12:26 <gmaxwell> (trees might be better lifeform examples, in that they're also fixed in one place and reproduce by broadcast and hope)
+07:13:23 <amiller> i think we've gotten as much as we can out of that analogy
+07:13:29 <amiller> you clearly understand/agree with my point about obfuscation
+07:13:36 <amiller> everything else is just about the semantics of the language
+07:13:57 <amiller> i'm saying that the way it's described, it suggests a completely different mechanism to almost everyone that reads it
+07:14:36 <gmaxwell> Yea well, I didn't write it, if I did it wouldn't have done that. :)
+07:14:38 <amiller> even though storj is technically within the lines, most readers are going to imagine a different kind of mechanism, the kind that would imply program obfuscation
+07:14:58 <gmaxwell> oh well, they shouldn't— in fact I point out specifically that it can't trust the children to behave.
+07:15:34 <gmaxwell> (in particular because I envisioned humans providing bootstraping codes, so it would have to use an economic hack to discourage defection)
+07:16:40 <gmaxwell> I actually think most people haven't thought about the subject enough to think that obfuscation is possible in the first place. :)
+07:17:40 <amiller> the vision is of a program that runs entirely by itself, and it hops from rental server to rental server as needed
+07:17:46 <amiller> you interact with the program itself, not any of the hosts
+07:18:02 <amiller> if you send the program bitcoins, it spends it according to the predefined rules it's coded with
+07:18:15 <amiller> when you talk to the program, you get proof that it's running correctly
+07:18:59 <amiller> those are the ideal visions that i am pretty sure most people reading the wiki article or your forum post will get (i did, but yeah i also spent about a month thinking about all the great things you could do with program obfuscation before i found out it's been tried)
+07:19:36 <amiller> i'm rereading through the wiki and your post and my guess is TD understands obfuscation limits too since i can't point to anything really _wrong_ in there, so i may be overreacting here
+07:19:41 <gmaxwell> I think you should go read what I wrote, because I spent most of the words on the reproduction part, and I think it was quite clear that every hosted instance was seperate. (Because I knew things like the obfuscation results long before writing that)
+07:20:13 <amiller> someone who doesn't know better won't see the line that you were careful not to cross
+07:20:28 <amiller> so i'd be happy with a section about program obfuscation that at least makes that line explicit
+07:25:17 <gmaxwell> Perhaps, but thats always the case. I mean, you take the risk by introducing complicated ideas just to say they don't work. E.g.  "Here is 2Na + 2H2O ---> 2NaOH + H2 ; and here is why the liberated H2 doesn't spontaniously undergo nuclear fusion" (and then everyone has forgotten about ionic bonds and is wondering about nuclear chemistry)
+07:30:57 <amiller> it's a matter of subjective judgment then - i've stated my opinion, maybe we could ask some other people to review it too?
+07:33:31 <gmaxwell> Don't look at me, I only claim responsiblity for my post.
+08:25:48 <Imperial> Does the bitcoin client have any of plans of introducing protocol handling links, such as    donatebtc://<address>:<amount> ? -- or is this idea too risky?
+08:26:34 <gmaxwell> We have URL support, its just not currently activated due to some platform implementation issues. It's not terribly risky, as it does prompt you to accept.
+08:28:19 <Imperial> Thought so, good to know. I just found https://propster.me/ and it's like flattr but with bitcoins, and AFAIK all he does have it show the bitcoin address to donate to the people, I was expecting an easy to use button to donote mBTC easily. Great to know it's planned
+08:39:24 <wumpus> bitcoin: URIs work, you currently have to drag/drop them to the client window to use them though
+12:01:38 <Eliel> amiller: if the program is built with neural networks as a major part of it's operation, that alone should be enough obfuscation to prevent analysis or simple modification.
+13:17:57 <killerstorm> hi. Does 'multisig escrow' exist is any usable form right now? Is there a front end anywhere? Services which use it?
+13:59:29 <denisx> anybody has the email contact of m0mchil?
+14:24:02 <DrHaribo> Safe mode: WARNING: Displayed transactions may not be correct!  You may need to upgrade, or other nodes may need to upgrade.
+14:24:10 <DrHaribo> anyone else seeing this? running bitcoind 0.6.3
+14:29:31 <DrHaribo> ERROR: FetchInputs() : 85bed80631 mempool Tx prev not found 76f76cd9e7
+14:29:40 <DrHaribo> I take it getting a lot of these is a bad sign? ;)
+14:57:00 <killerstorm> hi. Does 'multisig escrow' exist is any usable form right now? Is there a front end anywhere? Services which use it?
+17:14:34 <Joric> 'The Bitcoin Project will be making a major announcement in September that should contribute some stability' what's that?
+18:27:08 <sipa> killerstorm: no, the upcoming 0.7 release will have low-level RPC calls that allow construction of multisig transactions, but for end-user applications you'll have to wait a bit longer
+18:36:27 <killerstorm> I wait for it about a year already... Maybe I should implement it myself?
+18:36:43 <killerstorm> That was my plan actually, I just wanted to check that there is no existing UI which does this.
+18:36:59 <killerstorm> As in UI in alternative clients, or perhaps some addon or patch.
+18:38:15 <killerstorm> A year ago I wanted to to make a financial derivative trading platform which use secure escrow. (So it won't be another bitcoinica/bitdaytrade/however that crap was called.)
+18:38:27 <killerstorm> I decided to wait a bit until this escrow is implemented...
+18:45:28 <Luke-Jr> killerstorm: it has only been supported by the network since April..
+18:45:31 <amiller> Eliel, that's totally not a reliable property of neural networks :/
+18:45:52 <Luke-Jr> killerstorm: also, you should probably make it a webapp so users don't worry over trojans
+18:46:04 <amiller> you (everyone) should really read this article, it's specifically about program obfuscation but it's broadly applicable http://www.cs.princeton.edu/~boaz/Papers/obf_informal.html
+18:46:11 <amiller> it describes "fuzzy security" vs "well defined security"
+18:46:46 <killerstorm> Luke-Jr: Do you mean web wallet?
+18:47:09 <Eliel> amiller: a perfect solution is not necessary. It's enough that some variations accomplish the goal.
+18:47:19 <Luke-Jr> killerstorm: no
+18:47:32 <amiller> Eliel, it's not about a solution being perfect, but about whether the goal is properly defined
+18:47:58 <amiller> if you don't define your goal, you can't tell whether an implementation accomplishes it or not
+18:48:24 <killerstorm> Luke-Jr: Then how will users make txns which spend multisig outputs? In command line?
+18:48:55 <amiller> so when you say "prevent analysis or modification", do you mean that _some people_ won't analyze it?
+18:49:28 <amiller> another good variation is to include a comment at the top of the code that says "please don't modify"
+18:49:31 <amiller> that will also prevent analysis
+18:52:39 <Eliel> amiller: the problem is that the software has to be executable, which requires that it's parseable. This is in direct odds with obfuscation goals. Therefore, I suggested neural networks because while they're executed, their operation is much more complex and harder to analyze/understand.
+18:53:11 <amiller> why neural networks? why not just use jsminify or something?
+18:53:56 <amiller> when you say 'much more complex' i'm pretty sure you have no way of quantifying or even stating what you mean by that
+18:54:10 <Eliel> amiller: you would be correct.
+18:55:08 <Eliel> amiller: are you saying that neural network is easier or similar in difficulty to analyze as regualar code that's been ran through jsminify?
+18:55:49 <amiller> i'm trying to train myself to reserve phrases like "difficult to analyze" for when i have a precise statement to go along with it
+18:57:13 <Eliel> but basically, I think multi-sig offers a potential solution to untrustworthy hosting.
+18:57:25 <Eliel> you don't need to obfuscate the private key
+18:57:35 <amiller> it's obvious that i'm prone to getting all hot and bothered about barak's obfuscation results, i didn't know anything about it until about a year and a half ago and i'm a novice at cryptography. So I'm overreacting mostly to language that might have saved me several weeks of thought
+18:58:02 <amiller> mult-sig lets you spread your trust more thinly but it doesn't change the fact that you have to trust some people
+18:58:06 <amiller> still multi-sig is a different topic
+18:58:46 <Eliel> I think the idea that an agent must be limited to a single computer is dead on arrival.
+18:59:11 <amiller> what security claims do you think an agent would make
+18:59:29 <Eliel> multiple systems ought to form the agent
+18:59:29 <amiller> like would you trust the agent even if you don't trust the host?
+18:59:58 <amiller> like if you have an agent that runs on EC2 and Google Cloud and Heroku, then it's still vulnerable to all sorts of coercion attacks
+19:00:47 <Eliel> of course. That's still too centralized to handle pinpoint strikes.
+19:01:15 <amiller> what makes it an agent as opposed to just a distributed network that collects donations?
+19:01:59 <Eliel> coordinated activity towards persuading others to send it those donations?
+19:03:10 <amiller> do think i'm an anomaly in that i read that article and imagined an agent where you don't even have to trust the host it runs on?
+19:03:47 <amiller> if i'm the only person that somehow went off on that tangent then i'll just be glad i learned my lesson
+19:04:44 <amiller> you saying "well obfuscation might be possible as long as you don't care if it works" doesn't help, i truly didn't mean to get back to this side of the conversation
+19:05:02 <Eliel> I'm a bit lost
+19:05:08 <Eliel> what are you talking about?
+19:05:37 <Eliel> I'm trying to say obfuscation is not needed.
+19:05:51 <Eliel> it can be helpful but I don't think it's needed
+19:07:15 <Eliel> but in the meantime, I better read that article you linked to
+19:07:29 <sunshinehappy> I am getting 401 Authorization Required for this https://en.bitcoin.it/wiki/API_reference_(JSON-RPC)
+19:07:40 <sunshinehappy> I did set my RPC name and pass.. any idea how to fix it?
+19:08:59 <amiller> Eliel, well please do, I hope you enjoy its clarity, but I don't expect it will add anything you haven't already thought of
+19:10:27 <amiller> i'm troubled by the lack of a definition of an agent, since "autonomous self replicating code" suggests something stronger to me, and in this discussion you've covered three counter points, 1) "fuzzy obfuscation is possible if you squint", 2) "if you don't want to trust 1 central host, maybe you'll trust 2/3 central hosts", and 3) "an agent is defined by how it interacts with people, not by any security claims it makes"
+19:10:44 <sunshinehappy> i goti t
+19:10:47 <killerstorm> sunshinehappy: Wrong name and pass, obviously. How do you use them?
+19:11:06 <sunshinehappy> I changed the port from 8332 to 8333
+19:12:19 <amiller> in other words, "1) i didn't stab the guy, 2) fred stabbed him first 3) he had it coming anyway"
+19:13:41 <amiller> i apologize again for being irritable
+19:13:43 <Eliel> amiller: defining agent is similar in difficulty to defining "person" if you ask me. Can we do that?
+19:14:01 <amiller> i don't buy that, an agent is a technical proposal
+19:15:02 <amiller> and here we're in the business of secure distributed protocols and cryptography
+19:15:21 <sipa> sunshinehappy: the rpc api is a start; it's not intended for end users yet, but it allows developers at least to create third party tools that experiment with multisig
+19:16:23 <Eliel> I would define agent as something (regardless of how it works, technically, probably more ways than one) that manages to keep it's identity (security claims? functionality?) despite active attempts to violate it.
+19:17:43 <amiller> that sounds good to me - it seems like you're going for a strong security claim then which i like
+19:18:10 <amiller> "active attempts" <-- we'd have to define a reliance set then, for example if it runs on a TPM then we'd say active attempts except for the people who build TPMs, we're obviously vulnerable to those
+19:18:37 <Eliel> yes, I don't think invulnerability is not a sensible goal
+19:18:44 <Eliel> ... one "not" too many there
+19:19:23 <amiller> i gotcha, well what would be the right reliance set? i suppose that would depend on who is vulnerable to the agent's failure, and what it's expected to do
+19:19:42 <amiller> for example you could define an agent that stores secrets for you
+19:20:12 <amiller> then the security claim would be about the host(s) eavesdropping on the secrets
+19:20:27 <amiller> for example a publisher agent where you give it a secret message and it publishes it one year from now
+19:22:00 <amiller> you can still distribute it across EC/Heroku/AppEngine and you'd need multiparty computation for that
+19:22:54 <amiller> you could substitute your definition of "agent" for "secure distributed system" and i think they'd be the same definition?
+19:23:14 <sunshinehappy> is it port 8333 or 8332? :/
+19:24:21 <Eliel> amiller: I think the implied different between what I'd regard as an "agent" vs "secure distributed system" is that "agent" implies capability for independent action.
+19:25:10 <sunshinehappy> RPC works wiith bitcoind with not bitcoin-qt
+19:25:11 <weex> i think we need an #agent-dev
+19:25:12 <Eliel> but for the purpose of what you want to talk about, this distinction is not important.
+19:25:16 <sunshinehappy> and I can't have bot open
+19:26:37 <amiller> weex, there's not enough content here for a whole channel, but i can take it to a pm... looks like we're about about 1.5 pages so far
+19:27:14 <weex> you can keep it here just not sure the definition of an agent has much to do with bitcoin
+19:27:15 <amiller> Eliel, I could buy that as the important distinction... would you elaborate a bit on 'independent'?
+19:27:41 <amiller> well it _is_ on the bitcoin wiki
+19:28:41 <weex> citations still needed :P
+19:30:16 <Eliel> amiller: independent action as in action taken that is not strictly necessary to upkeep the identity and that is not requested by any external entity. I suppose it'd need to have a purpose too.
+19:31:51 <amiller> weex, https://bitcointalk.org/index.php?topic=53855.msg642768#msg642768 and https://en.bitcoin.it/wiki/Agents (i'm not sure if that's what you meant to ask for)
+19:33:53 <Eliel> I suppose independent action could also have the property that it's unpredictable without detailed information about the Agent's inner state.
+19:34:19 <amiller> that's interesting, if access to the agent's internal state is considered 'privileged'
+19:35:18 <Eliel> such an action probably needs an advanced AI system integrated with the agent.
+19:36:31 <amiller> a simple example would be an agent that receives donations, and every day it flips a coin and donates half of its balance to either the EFF or Wikileaks depending on the outcome
+19:37:01 <amiller> the action would be unpredictable unless you knew its internal state (random seed), it wouldn't be in response to any external request, and it would use bitcoin so it's on topic.
+19:37:34 <sunshinehappy> what is the "wallet.dat" format?
+19:38:40 <Eliel> amiller: that's a bit too constrained that I'd view it as independent. But it is kind of in that direction.
+19:39:13 <Eliel> amiller: that's completely algorithmic if it uses pseudo random numbers.
+19:39:54 <amiller> perhaps it uses its received transactions as seeds, therefore it's deterministic given its input, but it may receive arbitrary input
+19:40:08 <Eliel> ok, that's closer.
+19:40:12 <amiller> the security claims are pretty clear though - you wouldn't want someone to hack it so that it always spits out coins for wikileaks and never EFF
+19:40:21 <amiller> and you wouldn't want the host to just take the private key and drain all the funds
+19:40:47 <Eliel> I think for it to be independent, it needs to observe it's environment and take action based on those observations.
+19:41:29 <amiller> well i'd rather make the argument that even with this weaker definition of independence, there's no satisfactory security claim
+19:42:13 <amiller> unlike a person, you'd want an agent to always follow the rules - its code is part of its identity, so you wouldn't want the hosts to be able to change the rules for their own benefit
+19:42:23 <amiller> (otherwise it's not an agent, it's a sock puppet)
+19:43:03 <Eliel> yes, independence means it needs to be able to selectively suppress the identity if necessary for continued survival.
+19:43:28 <amiller> that's peculiar
+19:44:40 <amiller> by that definition, agents are inherently untrustworthy beacuse they can be coerced with guns to their heads
+19:45:07 <amiller> i like it the other way around, where it would rather die than alter its identity
+19:45:16 <Eliel> that can be sidestepped by making them distributed enough that there's too many heads to point guns at.
+19:45:49 <amiller> the problem is that if the agent says "i spent all your coins because it was necessary for my survival and there was no other way", there's no way to tell if it's lying
+19:46:09 <amiller> this suddenly reminds me of the three laws of robotics and the interesting paradoxes that arise when you relax one or two of them
+19:46:28 <amiller> https://en.wikipedia.org/wiki/Liar!
+19:48:37 <Eliel> I suppose ability of self-preservation is not required for independency. It is for strong-independence though.
+19:48:53 <amiller> i think this is a very interesting question then about the definitions and relative priorities of "independence" "identity" and "self preservation" for an agent, definitely a productive discussion
+19:50:39 <Eliel> although, usually by allowing itself to be "killed", the security claim or functional claims are also violated.
+19:53:40 <Eliel> so, for strong security/functional claims, it needs to be able to deal with being "killed" too.
+20:02:14 <amiller> an interesting part of this is that the security claims are about what the agent does on behalf of its benefactors/sponsors, who aren't necessarily its original creators or hosts
+20:02:25 <Eliel> a network similar to tor could be very useful in helping agents survive attacks. Especially if most agents participated in it. Would make it necessary to attack all agents to hit one in most cases.
+20:03:17 <amiller> somehow i'd rather trust an agent than a person given the same responsibility, and i'd rather trust an agent than the agent's hosts - there's a sense that the agent should be more infallible than either of those, but really it's just the same
+20:04:08 <amiller> like a "user-agent" is a browser, but my browser doesn't have any responsibility to anyone else - maybe what we're talking about are "public agents"?
+20:17:41 <Eliel> yes, I think that makes sense
+20:18:00 <Eliel> someone has to create them but exert no control over them after creation
+20:18:12 <Eliel> which is kind of challenging since software usually needs updates
+21:02:39 <jgarzik> amiller: were you able to get pynode going?
+21:12:05 <gmaxwell> BlueMatt: wine: Unhandled page fault on write access to 0x00000014 at address 0x530b17 (thread 0009), starting debugger...
+21:12:23 <gmaxwell> So, the page at 0x0 can be made mapped; it's a kernel setting.
+21:12:40 <gmaxwell> but I'd want to know _why_ it's trying to access 0x0+some offset, thats actually suggestive of a bug.
+21:13:10 <gmaxwell> I would not expect SSP to cause that.
+21:13:59 <sipa> maybe SSP requires a specific non-implemented kernel call, and a dummy returns a dummy address, which is then written to?
+21:23:30 <sunshinehappy> Berkeley DB
+21:23:30 <sunshinehappy> how do I use Berkeley DB to read my wallet.dat
+21:23:49 <sipa> why do you need to read that file?
+21:26:15 <Luke-Jr> he's busy trying to write a wallet stealer trojan
+21:26:18 <Luke-Jr> <.< j/k, hopefully
+21:27:49 <gmaxwell> sipa: SSP shouldn't require kernel anything, it basically just adds function calls to the entry and exit of every function— the former to write a canary to the end of the stack, the latter to check it before return.
+21:28:06 <gmaxwell> (also, my own code runs w/ SSP in wine fine for me)
+21:28:29 <gmaxwell> If it were something like that I'd expect it to always fail.
+21:29:55 <sipa> gmaxwell: hmm, i c
+21:30:05 <sipa> same wine?
+21:30:24 <gmaxwell> No entirely different (I use fedora), and different GCC too, so that may be a factor.
+21:31:13 <gmaxwell> There also could be some specific issue with exception handling; I've never used it on C++ code.
+21:31:41 <sunshinehappy> please help
+21:31:55 <sipa> sunshinehappy: first explain what you're trying to achieve
+21:32:19 <sunshinehappy> I want to read and edit wallet.dat directly
+21:32:29 <sipa> that's a means, not a purpose :)
+21:32:32 <gmaxwell> sunshinehappy: to what end?
+21:32:41 <sunshinehappy> because I don't trust it
+21:33:17 <gmaxwell> I'm not sure I follow.
+21:33:27 <sunshinehappy> I don't know what's in wallet.dat
+21:33:31 <sunshinehappy> the format isn't specified
+21:34:04 <gmaxwell> well, then, perhaps you shouldn't use a wallet.dat that came from a potentially hostile source.
+21:34:18 <sunshinehappy> I create wallet.dat myself
+21:34:26 <sunshinehappy> using bitcoin-qt
+21:34:35 <sipa> it contains private/public keys, transactions, account information, the last known best block hash, and in former versions it also contained user settings
+21:37:02 <sunshinehappy> why is it so secret?
+21:37:08 <Gladamas> sunshinehappy: because anyone who has access to your wallet.dat can spend any coins ever received to the addresses in your wallet
+21:37:28 <Gladamas> sunshinehappy: because anyone who has access to your wallet.dat can spend any coins ever received to the addresses in your wallet
+21:37:43 <gmaxwell> Gladamas: Can anyone who has access to your wallet.dat can spend any coins ever received to the addresses in your wallet??
+21:39:32 <sipa> sunshinehappy: you mean why you should keep the file secret, or why is the format secret?
+21:39:39 <sunshinehappy> no
+21:39:41 <sunshinehappy> yes
+21:39:42 <sipa> as to the latter: it's not secret at all, it's just complicated
+21:39:48 <sipa> and custom
+21:40:07 <sunshinehappy> so I could make my own bitcoin client which doesn't use .dat
+21:40:10 <gmaxwell> It's a database file, there isn't anything secret about it. But as sipa says, its non-trivial.
+21:40:33 <sipa> sunshinehappy: if you'd write your own bitcoin client, i'd strongly advise against using the same kind of wallet format
+21:40:56 <sipa> it's just how satoshi chose to work, but there is no reason at all why other clients should behave in the same way
+21:41:36 <sipa> that said, i think you can ask me about any byte in any of the key-value pairs in the format, and i'll explain what it means
+21:41:56 <sipa> though explaining everything would take a long time
+21:41:57 <sunshinehappy> cool
+21:42:08 <sunshinehappy> what does "encryption" do?
+21:42:29 <sunshinehappy> isit just encrypting the private key fields inside the db
+21:43:06 <sipa> it encrypts the private keys in your wallet using AES256-CBC, with a randomly generated master key; this master key is again encrypted using AES256-CBC, with a key derived from a password you specify, using iterated SHA512
+21:43:25 <sunshinehappy> cool thank you
+21:43:54 <sunshinehappy> so yo ucould have a wallet where only a few of the keys are encrypted?
+21:44:20 <sipa> no, either all private keys are encrypted, or none
+21:44:30 <sipa> the software doesn't support only encrypting some
+21:44:32 <sunshinehappy> :S
+21:44:40 <sipa> why would you want that?
+21:45:04 * Eliel suspects supporting multiple wallets would solve whatever sunshinehappy wants to accomplish.
+21:45:24 <sipa> yes, i suspect that too
+21:47:42 <sunshinehappy> so I'm confused about this situation:
+21:48:00 <sunshinehappy> 1) delete wallet.dat and launch bitcoin-qt to create a new one, encrypt it
+21:48:18 <sunshinehappy> 2) close that and launch bitcoind, then run bitcoind getnewaddress to add a new address to the wallet
+21:48:32 <sunshinehappy> 3) close bitcoind and open bitcoin-qt.. there are 2 addresses here.. encrypted?
+21:48:53 <sipa> ok
+21:49:08 <sipa> so bitcoin keeps a pool of 100 'future' addresses to be generated already in the wallet
+21:49:24 <sipa> this is to make sure that backups also contain keys that were only 'added' later
+21:49:43 <sunshinehappy> oh!
+21:49:47 <gmaxwell> They are just hidden and performing a getnewaddress unhides them. This is why you do not need to provide the encryption key to getnewaddress. (well, until the keypool runs out)
+21:49:48 <sipa> when you request a new address in -qt or using getnewaddress, it just takes one such key from the pool (which is already encrypted)
+21:50:08 <sunshinehappy> error: {"code":-12,"message":"Error: Keypool ran out, please call keypoolrefill first"}
+21:50:11 <sipa> however, actual new keys are only generated when the wallet is unlocked (so when you typed your password)
+21:50:17 <sunshinehappy> thanks a lot sipa!! You know lots about this :D
+21:50:26 <sipa> and indeed, that way the keypool can run out
+21:50:34 <sipa> well, i wrote parts of it :)
+21:50:38 <sunshinehappy> keypoolrefill DOES required authentication
+21:51:13 <gmaxwell> Right, it will also refill automatically when it can (e.g. when you're already unlocked and call getinfo) (er, unless thats changed)
+21:51:46 <sipa> gmaxwell: it still should, afaik
+21:56:01 <sunshinehappy> is it possible to put a virus in a .dat?
+21:57:32 <gmaxwell> It may be.
+21:57:42 <sunshinehappy> is this intentional?
+21:58:14 <gmaxwell> 0_o
+21:59:57 <cande> hm
+22:00:06 <cande> i'm having trouble upgrading bitcoin on my ubuntu
+22:00:21 <cande> i added ppa:bitcoin/bitcoin
+22:00:40 <cande> but there is no package called "bitcoin" when i run sudo apt-get install
+22:00:52 <gmaxwell> sunshinehappy: it's not intentional, but the bdb database reader is not really intended for hostile input, and probably has not been tested against or evaluated for security for malicious files.
+22:02:32 <sunshinehappy> I'm not so keen on bdb :(
+22:03:07 <Joric> if blockchain.info wants js parser i probably could hack one, i'm not promising full bsddb support though
+22:05:50 <Eliel> amiller: about obfuscation, I don't think obfuscation can be done in anything but fuzzy-security way. That's because what obfuscation basically tries to do is to make the code so complex to parse/analyze into meaningful parts that those who would want to, can't.
+22:06:28 <Joric> i didn't find any 3rd party bsddb parsers or format documentation, only C source code
+22:06:35 <gmaxwell> Eliel: you're making my case that amiller confused himself by knowing more that other people. :)
+22:06:47 <Eliel> amiller: in other words, it's an attempt to make the code more complex than most of (all?) the "opponents" can handle
+22:07:26 <gmaxwell> Eliel: There is a formal concept of strongly obfuscated programs, which give you cryptography like guarentees. But it's been proven that such programs are very limited. Which is what amiller was reacting to.
+22:08:51 <Eliel> gmaxwell: I do believe that if you build a cryptographic system where you can do useful arithmetic and multiplication by encrypted numbers and then decrypt the result, you could do the calculations in untrusted environment provided the decryption step can be done in a trusted environment.
+22:09:12 <Eliel> but that's not obfuscation. That's encryption
+22:09:21 <amiller> that's homomorphic encryption, it's good.
+22:09:35 <gmaxwell> Eliel: it's obfuscation too, since the place running it can't tell what is being computed.
+22:09:58 <sipa> Joric: i doubt any non-C code exists to parse bdb
+22:10:12 <amiller> the idea of an "agent", to me, is about being able to trust a program, more than you trust any of the hosts it runs on, but that's what you can't do
+22:10:34 <amiller> that's what i hear when you say "autonomous program" rather than "trusted guy who runs a program for you"
+22:11:07 <amiller> anyway this is where we were before, i swear i didn't meant to drag it all up again - we made some interesting _progress_ in discussing other examples and definitions
+22:12:36 <Joric> sipa, i know, right? well, not yet
+22:12:47 <sipa> Joric: i certainly wouldn't bother
+22:13:01 <sipa> it's going to be extremely complex, and we're moving away from bdb anyway
+22:13:24 <sipa> complex and version-dependent, as bdb as very low compatibility guarantees even
+22:15:45 <Eliel> amiller: I just finished reading the article you linked to and wanted to let out my thoughts on the subject.
+22:17:14 <Joric> sipa, i forgot there's a java implementation if it's not just bindings
+22:17:22 <Joric> 'Oracle: Berkeley DB, Java Edition 5.0.34: November 09, 2011'
+22:18:14 <amiller> http://stackoverflow.com/questions/195657/can-i-use-bdbberkeley-db-file-created-by-c-implementation-python-bsddb-by-or#195737
+22:18:19 <amiller> According to the Berkeley DB Java Edition FAQ, Berkeley DB and Berkeley DB Java Edition are not compatible with one another because they have a different file layout structure.
+22:18:21 <amiller> awesome.
+22:18:34 <Joric> bah
+22:19:35 <sipa> bdb's database files are really just memory dumps of its internal structure
+22:19:41 <sipa> afaik
+22:20:03 <sipa> they are not intended to be read by several applications, only by several processes
+22:20:56 <sipa> my impression of bdb: intended for big databases, running on well-maintained servers, with manual upgrade procedures, with tape backups of the entire transaction logs
+22:27:59 <amiller> jgarzik, i'm sorry, but no i didn't use pynode, i ended up just finishing my task with bitcointools
+22:29:07 <amiller> sipa, i want to try ultraprune but i'm not sure what steps to take - it seems i need to manually alter my dbs?
+22:30:41 <sipa> amiller: it uses separate datafiles
+22:30:47 <sipa> but you'll need to re-import
+22:31:17 <amiller> will -loadblocks do it?
+22:31:29 <sipa> yes
+22:31:43 <sipa> and its blk* files are compatible with earlier versions, but smaller
+22:31:52 <sipa> so you can -loadblock in both directions
+23:00:59 <amiller> sipa, ultraprune is taking 830MB of ram during this initial -loadblock phase, that's higher than i'd expect
+23:01:13 <sipa> which checkout?
+23:01:21 <sipa> from when, i mean
+23:01:40 <gmaxwell> amiller: ram or just virtual address space?
+23:01:41 <amiller> actual
+23:02:14 <sipa> what's the last commit?
+23:03:08 <amiller> f51448802f9b867e2caf7ab14ce9630d6cf9a1dc from Aug 10
+23:03:43 <sipa> named?
+23:04:02 <sipa> (not at my own pc right now)
+23:05:01 <amiller> "Automatically reorganize at startup to best known block" <---- first line of commit message, it's the current head at github.com:sipa/ultraprune
+23:05:10 <sipa> oh, ok
+23:05:26 <sipa> certainly shouldn't use that much memory
+23:06:13 <amiller> i'll kill it abruptly and see if i can reproduce
+23:07:45 <sipa> how did you measure, btw?
+23:08:05 <amiller> top?
+23:08:18 <sipa> under RSS?
+23:08:35 <amiller> RES, yeah (not VIRT)
+23:09:34 <sipa> ok, i'll look into it tomorrow
+23:16:23 <sipa> pfff, chances exist that we'll have the hottest day ever (since recorded history, somewhere in the 1800's) here
+23:29:34 <amiller> sipa, once i start seeing lines like this in my debug.log, the memory consumption starts to grow:    ProcessBlock: ORPHAN BLOCK, prev=000000000000075c1369
+23:30:18 <jgarzik> amiller: well sure... it stores orphans in memory
+23:30:20 <sipa> not too surprising, as orphan blocks are kept in RAM
+23:32:02 <sipa> that's completely unrelated to ultraprune, though
+23:33:26 <sipa> amiller: what are you -loadblock'ing, by the way?
+23:33:48 <sipa> a normal blk0001.dat file should not contain orphans
+23:35:18 * amiller has no idea, probably the deprecated one
+23:36:49 <sipa> i suppose that during -loadblock, orphans should be discarded instead
+23:40:45 <jgarzik> sipa: eu1.bitcoincharts.com's downloads do contain orphans, and they are popular downloads
+23:42:05 * amiller switches to lukejr's download and tries again
+23:44:23 <amiller> thanks, its much better now, i'll give that a few more minutes and work on pynode when its done
+23:46:45 <sipa> jgarzik: stales, not orphans, iirc
+23:54:33 <jgarzik> genjix: Random factoid...   Curiosity just finished its 56 million km remote software upgrade, for both primary and backup computers, a day or so ago.
+23:54:53 <jgarzik> doing an it-cannot-fail remote upgrade just reminds me so much of bitcoin software development

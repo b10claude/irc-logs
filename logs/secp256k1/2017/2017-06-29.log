@@ -1,0 +1,79 @@
+00:32 <gmaxwell> andytoshi: a724d7296dbf9fefe48e463d406658460499dd52 was naughty, it's overriding cflags to add an O3 even if they're set. should only be setting cflags if none are specifically set.
+00:52 <gmaxwell> andytoshi: your tests are not written respecting the input trashing properties of secp256k1_ecmult_multi
+00:56 <andytoshi> gmaxwell: oops, the -O3 thing would've been an oversight, i don't know why i would've put that into a commit at all
+00:57 <andytoshi> and i'll take a look at the tests, i did take measures to respect the inputs (the tests did not even pass initially because i was sendin corrupted input into calls)
+00:58 <gmaxwell> andytoshi: you're doing stuff like creating random inputs then using ecmult_multi twice, the places you do it now you get away with it because of magic.
+00:58 <gmaxwell> though I went to add more tests and they failed and I was confused, because I didn't realize that it trashed its inputs, because the other tests weren't using it as if it did. :)
+00:58 <andytoshi> ok, maybe i was depending on magic..
+00:58 <gmaxwell> e.g. look at your 1 and 2 point test.
+00:59 <gmaxwell> Check 1- and 2-point multiplies against ecmult.
+00:59 <gmaxwell> 2 works because 1 happens to leave the input alone.
+00:59 <andytoshi> ohh right
+01:02 <gmaxwell> That might actually be the only one that depends on it strongly. Didn't help me that it was first. :P
+01:02 <andytoshi> yeah, it was on oversight, it used to not trash the inputs, then i did a pattern-matching fix for all the calls that were after loops
+01:03 <andytoshi> and i guess i missed the initial ones cuz they're weirdly shaped
+01:07 <gmaxwell> andytoshi: do you want me to give patches or just tell you improvements to make in the tests?
+01:12 <gmaxwell> So elsewhere in the tests I use valgrind instrumentation to taint values (when we're compiled with -DVALGRIND)  adding a if VERIFY  that does that inside ecmult to its inputs might be prudent, though I don't know if we want test instrumentation like that leaking into the main codebase.
+03:40 <gmaxwell> (or I suppose 13^4 isn't so big, so the exhaustive test could do aB+cD  for all a,B,c,D.
+13:16 <andytoshi> gmaxwell: if you can tell me what's wrong i'd prefer that
+20:54 <sipa> cfields: hi!
+20:55 <cfields> heh, hi
+20:55 <sipa> how much detail do you want?
+20:56 <cfields> zero more detail :)
+20:56 <cfields> I need to read and catch up first
+20:56 <gmaxwell> I think you shout step back and unbefuddle the different things we're talking about. :P
+20:56 <gmaxwell> not give more detail.
+20:57 <sipa> a Schnorr signature is verified by takes (R,s), doing some computation on s (together with the public key and message), and checking whether the result matches R
+20:58 <cfields> yes     
+20:58 <sipa> if you have two Schnorr signatures to verify, you can just add up the left and right hand sides
+20:59 <sipa> you need to multiply each by a random number first
+20:59 <sipa> to avoid cancelling things out unintentionally, but apart from that, that's basically it
+21:00 <cfields> ok, easy enough
+21:01 <sipa> instead of checking R = s*G + P*H(m || P || R), you check h1*R1 + h2*R2 = h1*s*G + h1*P1*H(m1 || P1 || R1) + h2*s*G + h2*P2*H(m2 || P2 || R2)
+21:02 <sipa> note that the result is really just one big multi-multiply-add
+21:07 <gmaxwell> Maybe some overview?
+21:07 <gmaxwell> ---     
+21:07 <gmaxwell> aggregate signature  -- N keys, one signature, key holders interact, faster processing than N but slower than 1
+21:07 <gmaxwell> batch signature      -- N keys, N signatures, key holders do not interact, faster processing than N
+21:07 <gmaxwell> batch aggregat       -- the aggregates above can be batched, so you get non-interactive batching of multiple interactive batches
+21:07 <gmaxwell> Block Wide agg.      -- N keys, N messages, 1 signature:  There are three kinds we know of == Interactive, this is just the first thing but users in the block all interact-- not realistic == Non-interactive pairing crypto also called OWAS.  Needs pairing which is a 8x slowdown and new crypto assumptions
+21:07 <gmaxwell>  == Mimble Wimble style agregation, no pairing but needs 32 bytes of additional per original sign ature.
+21:07 <gmaxwell> The blockwide agg stuffs all have negative interactions with caching-- because you can't validate the blockwide aggregate
+21:07 <gmaxwell> without validating the whole thing. Though for OWAS part of the computation can be cached (though it requires about 400 bytes of memory
+21:07 <gmaxwell> per transaction).
+21:07 <gmaxwell> Batch/Agg don't really have any negative interaction with caching. Just don't batch things you've already checked.
+21:07 <gmaxwell> The MW style blockwide aggregate only saves 32bytes per signature and requires some gnarly layer violations, so it hasn't
+21:07 <gmaxwell> been that exciting to me.
+21:07 <gmaxwell> ----
+21:11 <cfields> sipa: ok. took a bit to parse, but I'm following. just trivial factoring.
+21:12 <sipa> cfields: now, if one of the signatures is invalid, that equation will fail
+21:12 <sipa> cfields: it won't tell you which of the signatures was invalid
+21:12 <sipa> <lunch break>
+21:12 <cfields> right
+21:14 <cfields> gmaxwell: yes, you're right. I was befuddled wrt terminology.
+21:14 <cfields> thanks for that.
+21:16 <sipa> so ultimately, everything here leads to one big equation with one term for each signature, and one term for each public key
+21:17 <sipa> for example a batch of 20 aggregate signatures each composed of 5 signatures
+21:17 <sipa> means you have 100 pubkeys total, and 20 signatures total
+21:17 <sipa> so 120 terms in the equation
+21:19 <cfields> makes sense
+21:22 <sipa> now, if you want to compute a*A + b*B, you can rewrite that as (a-b)*A + b*(A+B)
+21:22 <sipa> agree?
+21:28 <cfields> yes     
+21:28 <sipa> so, if you have multiply-adds a*A + b*B + c*C + ...
+21:28 <sipa> sort the a,b,c,...
+21:28 <sipa> take the largest two, and apply the above transformation
+21:29 <sipa> now you have strictly smaller integers to work with
+21:29 <sipa> and repeat
+21:29 <sipa> with very high probability, you end up with all 0s and 1 1
+21:30 <cfields> hmm?
+21:33 <sipa> say you start with 7*A + 5*B + 4*C
+21:34 <sipa> in one step you get (7-5)*A + 5*(A+B) + 4*C
+21:34 <sipa> or 2*A + 5*(A+B) + 4*C
+21:34 <sipa> next step, 5 and 4 are largest
+21:35 <cfields> ok i see
+21:35 <sipa> so you get 2*A + (5-4)*(A+B) + 4*(C+A+B) = 2*A + 1*(A+B) + 4*(A+B+V)
+21:35 <sipa> and so on
+21:36 <sipa> in almost every step, you reduce a number by 1 bit
+21:37 <cfields> right
+21:47 <cfields> ok, I see the advantage. Very simple in those terms. Thanks for spelling it out.

@@ -1,0 +1,90 @@
+05:02 <zmnscpxj__> we going for a 0.9.0.1?
+08:15 <shesek> has something changed recently with the mrkd dependency? building fails for me with "mrkd: not found", on an environment where building used to work (recently built v0.9.0 on it). I tried installing python's requirements.txt with pip (which also wasn't necessary before), and now its failing with: SyntaxError: invalid syntax   File "/home/nadav/.local/lib/python3.5/site-packages/mrkd.py", line 40   return f'{self.double_emphasis(text)}({section})'
+08:16 <shesek> perhaps it requires python 3.6?
+10:29 <cdecker> shesek: yes, mkrd uses f-strings (formatting strings) which were stabilized in 3.6
+10:29 <cdecker> Usually you don't need mrkd at all, since we check in the compiled manpages, but every once in a while someone (i.e., me) forgets to check them in as well
+10:44 <shesek> I have both python 3.5 and 3.6 installed, but can't seem to get it to run with 3.6. would be great if you could add them :)
+10:51 <shesek> is there a way to just skip generating the manpages as a temporary workaround? 
+11:12 <darosior> shesek: a quick hack would be to remove the make doc-all target from the make all, or to comment the mrkd one-liner. Otherwise if you have mrkd installed in a venv it should be ok, and if you installed it with pip3 install --user it should be fine after sourcing /usr/bin/env i guess
+12:06 <shesek> darosior, thanks!
+12:06 <cdecker> Alternatively you can call `make all-programs` instead, which skips all doc-related things as well
+12:06 <shesek> nice, that's even easier :)
+12:48 <sha-265> I'm trying to use this script to over come missing blocks in pruned node: https://gist.github.com/jonasnick/e4a2b41215a35a461099a5ca2d8affc4
+12:49 <sha-265> but I get an error:
+12:49 <sha-265> >  bitcoin-cli-wrapper.sh exited with code 2: bitcoin-cli-wrapper.sh: 20: bitcoin-cli-wrapper.sh: Syntax error: "(" unexpected
+13:31 <cdecker> That script is missing a shebang. The first line must read something like this `#!/bin/bash` otherwise the OS doesn't know how to execute it
+13:38 <sha-265> You're right, that solved the problem
+13:38 <sha-265> Thanks
+13:38 <cdecker> No problem
+13:47 <vincenzopalazzo> Hi guys, I have a stupid question about getinfo command result
+13:48 <zmnscpxj_> ok
+13:48 <vincenzopalazzo> When I run getinfo result I have a address array empty
+13:48 <cdecker> reproduced #3915 btw :-)
+13:48 <zmnscpxj_> That is the addresses that we think the node has
+13:48 <zmnscpxj_> you can give more via --addr and --announce-addr indications
+13:49 <zmnscpxj_> I think we have code that tries to detect NAT and tries to use uPNP to open a port at the router
+13:49 <zmnscpxj_> if the router does not support it then we end up with nada addresses
+13:49 <zmnscpxj_> I think
+13:49 <cdecker> Oh please, let's not go upnp, it's a horrible protocol
+13:50 <zmnscpxj_> oh, do we not go upnp?
+13:50 <zmnscpxj_> not familiar with our network code
+13:50 <vincenzopalazzo> Oh I think is an android system problem, I fund a problem now because I'm working on the Lam android app
+13:51 <zmnscpxj_> anyway if you have NAT problems or a dumb ISP, you can just go with Torv3 addresses, that helps
+13:51 <vincenzopalazzo> yep, with tor work well
+13:51 <cdecker> Only reference I could find is the instalation instruction for MacOS
+13:51 <zmnscpxj_> huh
+13:53 <zmnscpxj_> @cdecker re 3915, could also crash with an invalid root if we freed something without deleting from the list
+13:53 <zmnscpxj_> that would be rather scary though
+13:53 <cdecker> The issue is relatively simple: for each payment we check whether it is pending. 
+13:53 <cdecker> If we used the presplit modifier no attempt with the bolt11 annotation was ever sent to lightningd (we annotate solely the root to save space)
+13:54 <cdecker> Which then bites us when we try to compare the b11 strings, which are null
+13:55 <cdecker> Modifying the presplit modifier to annotate it's splits and switching over to comparison to payment_hash to make sure we catch keysends as well
+13:55 <zmnscpxj_> why only presplit tho? why not adaptive or retry as well?
+13:57 <zmnscpxj_> `payments` is only modified by adding a new root payment
+13:57 <cdecker> adaptive and retry act _after_ the attempt was sent to lightningd which has stored it
+13:57 <cdecker> presplit skips the root payment being sent to lightningd at all
+13:57 <zmnscpxj_> ah
+13:57 <zmnscpxj_> right
+13:59 <zmnscpxj_> ...and I just now realized that we build up an entire tree of sub-payments without ever freeing it
+13:59 <zmnscpxj_> that I can see
+14:00 <cdecker> Yes, we could free payments once they are completed, i.e., we no longer need them to determine whether we have pending parts
+14:01 <zmnscpxj_> but we cannot safely free them on failure, at least until all parts have failed
+14:01 <cdecker> Yep, as soon as no part is in-flight we could free
+14:02 <zmnscpxj_> *and* we probably should check if the user tried paying an invoice that failed before, because those could have parts that are still in-flight
+14:03 <zmnscpxj_> actually we should probably check if the user is paying the same invoice twice as well.....
+14:03 <zmnscpxj_> it looks like we do not actually check that.....
+14:04 <cdecker> I think we are, there's a test at least
+14:05 <zmnscpxj_> what test item? I cannot find it in our code at all
+14:05 <zmnscpxj_> I mean two parallel attempts at paying
+14:06 <cdecker> Need to check, I remember a test in sendpay for the same payment_hash that is passed through to the caller
+14:06 <zmnscpxj_> In `sendpay` yes
+14:07 <zmnscpxj_> But I do not think that would work if we had two *parallel* `pay` calls
+14:07 <zmnscpxj_> for the same unpaid invoice
+14:08 <cdecker> True
+14:08 <zmnscpxj_> Probably means we might need a list of commands that a root payment gives
+14:09 <cdecker> Nah, we just need to check the `payments` list before initializing the new root payment in json_paymod
+14:10 <zmnscpxj_> and do what? fail the second command?
+14:10 <zmnscpxj_> I think it is not a good API to fail the second `pay` if the first one is not complete yet
+14:11 <zmnscpxj_> since if the first one completed, the second one will succeed (due to `sendpay` immediate success)
+14:11 <zmnscpxj_> that would lead to racy expectations for the second command
+14:11 <zmnscpxj_> since the serialization of the commands would have led to the second command succeeding, then if we have two parallel commands, both of them should succeed if the either of them succeed
+14:11 <cdecker> Yes, fail the second call. It's wrong to call pay with the same invoice twice (at least concurrently)
+14:12 <zmnscpxj_> but you cannot be sure about concurrently
+14:12 <zmnscpxj_> the first one could complete before the second one reaches `pay` due to other delays
+14:12 <zmnscpxj_> and then it becomes inconsistent
+14:12 <zmnscpxj_> i.e. target "sequential consistency"
+14:13 <zmnscpxj_> sometimes the second one fails (because the first one was not completed yet) sometimes it succeeds (because the first one *was* completed yet)
+14:13 <zmnscpxj_> that is not something I think is good for clients building on top of lightningd
+14:13 <sha-265> https://gist.github.com/sha-265/f1c20e304e433642221d892851dc0258
+14:13 <zmnscpxj_> that is why I think we should target sequential consistency i.e. if two commands are in parallel, we should act as if one completed in full before the other
+14:13 <sha-265> after the first payment the `pay` pluging is crashing
+14:13 <zmnscpxj_> and in that case the second command succeeds
+14:14 <sha-265> * plugin
+14:15 <cdecker> sha-265: that's the issue #3915 we're discussing 
+14:15 <cdecker> We reproduced it and have a solution in the works
+14:17 <sha-265> oh nice
+14:53 <cdecker> zmnscpxj_: if you have time, could you take a look at https://github.com/ElementsProject/lightning/pull/3927 to see if it's alright?
+14:53 <cdecker> Running it against the full test-matrix currrently
+14:53 <cdecker> I'll also push back the hotfix release v0.9.0.1 by 24hours to see if we get anything else
+16:07 <cdecker> Opened a tracking issue for a hotfix release I've been prepping over the weekend: https://github.com/ElementsProject/lightning/issues/3928
+16:07 <cdecker> Please report any urgent issues that need to be backported before we release v0.9.0.1

@@ -1,0 +1,120 @@
+11:35 <sanket1729> sipa: achow101: Should BIP 371 not be considered final then?
+11:35 <sanket1729> context: https://github.com/bitcoin/bitcoin/pull/22558#issuecomment-1058426300
+11:35 <sanket1729> andytoshi: ^ we are about to make a rust-bitcoin release with taproot psbt support
+11:35 <achow101> sanket1729: it's still listed as draft
+11:36 <achow101> but if people are already using it, then it should be final
+11:40 <sanket1729> We are using it unreleased library code and are about to make a release for it. Should not wait till discussion there settles?
+11:41 <achow101> given https://github.com/bitcoin/bitcoin/pull/22558#issuecomment-1058452156, I think it won't be changed
+11:45 <darosior> https://github.com/bitcoin/bitcoin/pull/22558#issuecomment-1059262707 seems to imply Ledger are OK with the change?
+11:47 <sanket1729> Thanks, it's a shame :( . I really liked separating the key -> leaf hashes map from derivation information. Not a big deal, can live with it
+13:55 <jeremyrubin> fwiw i'm getting close to having support for taproot done in Sapio, have been finding some of the PSBT taproot flows very confusing
+13:58 <jeremyrubin> some of the issues that came up are:
+13:58 <jeremyrubin> 1) No way of going from descriptor -> taprootspendinfo (there should just be a `pub fn spend_info(&self) -> Arc<TaprootSpendInfo>` but there is only a non-pub fn
+13:59 <jeremyrubin> 2) To build it manually, you need to do iter_scripts and then use TaprootBuilder to make a TaprootSpendinfo... however, iter_scripts/TapTree::iter is not documented to go in the correct order to put it into TaprootBuilder, so it's not clear that is correct to do
+14:01 <jeremyrubin> 3) There should be an API that allows one to fill out PSBT fields for a given descriptor? As of now you can iter over the map of scripts and then query the descriptor for their control blocks but there isn't an API for it
+14:47 <sanket1729> jeremyrubin: 1) That will be made up in an upcoming open PR. 3) Yes, that is also in works and partially completed :) 
+14:47 <sanket1729> *made pub
+14:48 <sanket1729> I was working on an API that looks at descriptor/infers the type of descriptor and puts in redeem_script/witness_script/taproot internal keys/control blocks
+14:49 <sanket1729> But got sidetracked by conference stuff. Hopefully, I should have something today/tomorrow
+14:50 <sanket1729> I encountered the same pain points when trying to use it when demoing a complex miniscript script path spend in the workshop on Friday 
+14:51 <sanket1729> For 3), I am still debating the API whether it should accept ranged descriptors
+15:15 <jeremyrubin> Fair enough! Just things I noticed, I'm on sapio-rebased alpha releases of master so that I can knock out most of the work now, feel free to tag me on those PRs for review 
+15:29 <sanket1729> This is appreciated :) . Definitely a pre-release feedback is very valuable. Previously we have released APIs that we did not test/were not public, so it's great that you are testing against master
+15:29 <sanket1729> Any opinions on descriptor for updating a psbt should accept range or not? 
+15:30 <sipa> why wouldn't it?
+15:31 <sanket1729> User can have the correct index and pass a derived descriptor? Or a separate API to match an index with a ranged descriptor for a given address?
+15:32 <sanket1729> More of a rust API question, conceptually it will
+15:32 <sipa> hmm, maybe I'm confused about the API level here; this seems like something up to the caller
+15:33 <sipa> parse a ranged descriptor, then expand it for a particular value/range, and the result of that can be used/converted to update a PSBT
+15:34 <sanket1729> We need some of matching code to check which index is of interest, right?
+15:34 <sipa> that's up to the caller, i'd think
+15:34 <sipa> but i don't know what kind of user your API is targetting i guess
+15:34 <sanket1729> I think it is should same as bitcoin-cli RPC user
+15:36 <sipa> bitcoin-cli doesn't really have anything like that... there is a scantxoutset which takes a (ranged) descriptor and a range, expands for values in that range, and then scans the utxo set with it
+15:36 <sanket1729> There is utxoupdatepsbt
+15:36 <sanket1729> ?
+15:36 <sanket1729> That accepts descriptors
+15:36 <sipa> ah right, perhaps
+15:37 <jeremyrubin> hat is a 'ranged descriptor' exactly?
+15:37 <sanket1729> wildcard
+15:37 <jeremyrubin> ah
+15:37 <sipa> but internally that just works by parsing a descriptor, expanding it for each value, and then updatig with the resulting expansion
+15:37 <sipa> @jeremyrubin Key expressions which end in /* or /*'
+15:38 <sipa> so the caller gets to chose for each value to evaluate
+15:38 <jeremyrubin> i think i'd prefer not to support it in psbt 
+15:39 <sanket1729> Why not? It seems the most useful for wallets
+15:39 <sipa> i don't understand what this has to do with PSBT really
+15:39 <jeremyrubin> seems confusing because we can't actually generate the full * when satisfying 
+15:39 <sanket1729> I am trying to emulate the functionality `uxtoupdatepsbt` without the witness lookup from blockchain
+15:39 <sipa> the caller chooses what to do with the descriptor objects
+15:40 <sanket1729> *without the witness UTXO lookup
+15:40 <sipa> after expanding at a certain index, the resulting information can be used for anything
+15:40 <sipa> including PSBT if that happens to be what you do with it
+15:41 <jeremyrubin> sanket1729 under what circumstances would you fail to find a derived key in a psbt?
+15:42 <sipa> It seems you're thinking about a much higher level API than what Bitcoin Core's miniscript/descriptor code operates at. It doesn't interact with PSBT anywhere; that's up to the caller.
+15:44 <sanket1729> The workflow would be as follows 1) Create psbt 2) Fill in information about prevouts from blockchain 3) Call this API to with a descriptor to feed in information about control blocks/redeem script/witness_script based on descriptor 4) Proceed to signers...
+15:44 <sipa> So I guess it is designed very differently.
+15:44 <sanket1729> Step 3) is what I am trying to do
+15:46 <jeremyrubin> sanket1729: makes sense. i guess the issue i'm wondering about is e.g. gap limits
+15:46 <sipa> that's all up to the caller
+15:46 <sanket1729> Yup, that is an issue. We have to expect the user to provide correct values there
+15:46 <sipa> they have to know what range they care about
+15:46 <sanket1729> yes
+15:46 <jeremyrubin> gotcha, so we don't want to alow * then, we want a...b?
+15:46 <sanket1729> Yup, It will be Range<u32>
+15:46 <sipa> sigh
+15:47 <sipa> please read the descriptors spec
+15:47 <sipa> there is no a...b in descriptors; the points to evaluate it depend on the caller, not the user
+15:47 <sipa> e.g. a wallet will typically manage it for you
+15:48 <jeremyrubin> i cant tell if youre sighing at sanket1729 or at me
+15:48 <sanket1729> sipa: I think we are all on the same page. This API is for wallets, so it will accept another parameter `a..b` along with a descriptor
+15:49 <jeremyrubin> my understanding is that * is for _all_ unhardened children
+15:49 <sipa> @jeremyrubin at you; you're inventing spec on the fly, apparently without having a clue
+15:49 <sipa> for the last time: /* just means "wherever the caller chooses to evaluate"
+15:50 <jeremyrubin> it seems you're in a bit of a sour mood over this. im really not sure why.
+15:50 <sipa> sorry, i'm tired
+15:50 <jeremyrubin> it's ok
+15:51 <jeremyrubin> as a consumer of said APIs "wherever i choose to evaluate" is precisely the problem sanket1729 is trying to solve, where to evaluate the range, and if that happens in PSBT logic or in what descriptors you add to said PSBT.
+15:51 <sanket1729> (I think) I have all the answers that I need. So, thanks for it
+15:51 <jeremyrubin> k 
+15:51 <sipa> @jeremyrubin Sure, the range has to come from somewhere, but they cannot be part of the descriptor (or you'd have a descriptor that changes every time you use the wallet e.g.)
+15:52 <sanket1729> jeremyrubin: Psbt::utxo_update(&self, input_idx: u32, desc: Descriptor<DescriptorPUblicKey>, range: Range<u64>)
+15:52 <jeremyrubin> this is why i dont think psbts can readily support ranged descriptors without a concrete derivation path, because you need to tell it what child you want in particular.
+15:53 <jeremyrubin> sanket1729 yeah that makes sense to me
+15:55 <sipa> @jeremyrubin Yeah, I see. To me these are entirely independent things - you'd have a descriptor object which you .Expand(i) at a particular index, and the output of that can then be used to update a PSBT or something else.
+15:56 <sipa> So it's a bit weird for me to think about the relation between descriptors and PSBTs because they never interact directly in the Bitcoin Core codebase. But things seem different in rustland, which is ok.
+15:57 <jeremyrubin> (also FWIW the term "ranged" does not seem to appear in BIP-380, if that's what * is called might make sense to define ranged for easier searchability)
+15:58 <sipa> That'd be good, indeed.
+15:58 <sipa> So it refers to descriptors that contain at least one key expression that ends in /, /', or /*h
+15:59 <sipa> Apologies for my reaction earlier.
+15:59 <jeremyrubin> no worries i appreciate you
+15:59 <sanket1729> a..b is called `Range` in rust-land :P 
+16:00 <sipa> Right, but it's a separate thing, not part of the descriptor, or something that has a descriptor syntax.
+16:01 <sanket1729> Indeed, it is a separate argument that the caller decides for all APIs 
+16:01 <sanket1729> Not mixed with descriptor syntax
+16:01 <jeremyrubin> so I think it'd make sense to me that you might pass in e.g. a mapping of key -> Range of some kind to give each key a separate arg
+16:01 <afilini> not sure if this is exactly what you are talking about, but in my bdk testing branch this is how i add taproot metadata to a psbt: https://github.com/afilini/bdk/blob/taproot-testing/src/wallet/mod.rs#L1417-L1461
+16:01 <jeremyrubin> maybe Either<Range, BTreeMap<Key, Range>>
+16:02 <afilini> `derived_descriptor` is a `Descriptor<DescriptorPublicKey>` which is guaranteed to not have any wildcards. it's essentially a `Descriptor<PublicKey>` with extra metadata
+16:02 <sipa> @jeremyrubin The index of evaluation is for the whole descriptor; all key derivation paths change in lockstep; it's not per keym
+16:02 <sipa> *per key
+16:07 <jeremyrubin> it's not clear what algorithm is done from the BIP380 fwiw, so maybe another good point of clarification
+16:09 <jeremyrubin> it reads like the /* is evaluated per-key as a e.g. forall children(key_0): forall children(key_1)...
+16:11 <sipa> Ah, descriptors.md does say "Also, to prevent a combinatorial explosion of the search space, if more than one of the multi() key arguments is a BIP32 wildcard path ending in /* or *', the multi() expression only matches multisig scripts with the ith child key from each wildcard path in lockstep, rather than scripts with any combination of child keys from each wildcard path.", but I don't know what made it into the BIPs.
+16:12 <sipa> That text predates multi_a and tr(); it should be updated at least to list those too as ways multiple KEY expressions can be present.
+16:14 <jeremyrubin> yeah descriptors.md is presumably core specific whereas the bip-380 permits perhaps more flexibility for implementers
+16:15 <sipa> it was mostly copied
+21:53 <jeremyrubin> uh oh: https://github.com/rust-bitcoin/rust-miniscript/blob/f621bbf1fa8c1afc05a9a3e525da72dc9f44f676/src/util.rs#L55
+21:53 <jeremyrubin> if i'm reading this right, this should be 34 not 32
+22:27 <sanket1729> jeremyrubin: Indeed, that should be 32. I will be using rust-bitcoin script.is_v1_p2tr() instead
+22:38 <jeremyrubin> actually yeah it's still broken doubly
+22:38 <jeremyrubin> lemme update
+22:38 <jeremyrubin> it also is wrong because Instructions yields a PushByte not a Op
+22:54 <jeremyrubin> sanket1729: cool, now my errors are "up to the point" that it's where i need to review https://github.com/rust-bitcoin/rust-miniscript/pull/301 :D
+22:55 <jeremyrubin> am able to get through finalization otherwise
+22:57 <sanket1729> Nice. I got caught up with something else today. Hopefully, will the PR for more psbt APIs ready for review tomorrow. Then some integration tests, and we are good for release/rc 
+23:02 <jeremyrubin> awesome
+23:02 <jeremyrubin> it might make sense to switch to 0.28 pre release before releasing 0.28 or rust-miniscript
+23:03 <jeremyrubin> make sure that there's no breaking changes you'd want on either end (not sure what plans look like on that)
+23:04 <jeremyrubin> ah
+23:04 <jeremyrubin> i just started reviewing 301... the 2nd commit is that

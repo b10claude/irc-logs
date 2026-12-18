@@ -1,0 +1,599 @@
+00:00:08 <kyuupichan> wumpus: Thanks
+00:04:23 <Luke-Jr> sipa: ActivateBestChainStep, if (!ConnectTip(state, pindexConnect, pindexConnect == pindexMostWork ? pblock : NULL)) {
+00:04:32 <Luke-Jr> sipa: state is assumed to be "clean" here, rigth?
+00:40:09 <CodeShark> backackiz: "Because it can produce a few notes, tho they are very flat; and it is never put with the wrong end in front!"
+01:06:07 <sipa> Luke-Jr: whenever state is not clean, there should be a chain of return falses
+01:07:17 <Luke-Jr> sipa: so, I can safely reinitialise state before ConnectBlock, right?
+01:07:23 <Luke-Jr> ConnectTip*
+01:07:28 <sipa> why would you?
+01:07:31 <sipa> it must be clean
+01:09:00 <Luke-Jr> sipa: "clean" is less well-defined in bugfix_processblock now - ConnectTip sets it to "conclusive", so we need to reinitialise it to inconclusive for the next connect
+01:09:11 <sipa> i really don't like that
+01:09:21 <Luke-Jr> why?
+01:09:41 <sipa> imho we should just do something where you can install a handler to listen for block validation result events
+01:09:49 <sipa> rather than add more state that is passed along everywhere
+01:11:11 <Luke-Jr> seems overengineered for this case IMO
+01:11:49 <Luke-Jr> how would we block on it?
+01:11:53 <Luke-Jr> what if it doesn't get reorg'd to?
+01:11:58 <Luke-Jr> then the block never ends
+01:12:03 <Luke-Jr> blocking*
+01:12:11 <sipa> just wait until ProcessBlock returns
+01:13:28 <sipa> if the block never causes validation because it never becomes the best chain, it's inconclusive
+01:14:18 <Luke-Jr> eck, kindof a roundable hack that suddenly breaks if someone innocently moves the reorg to a new thread and lets ProcessBlock return early
+01:15:27 <sipa> fair enough
+01:15:32 <Luke-Jr> seems much simpler to restore ProcessBlock's expected behaviour
+01:15:59 <sipa> your way will also break if we move things to another thread
+01:16:02 <Luke-Jr> I mean, right now it returns true even if the block is invalid if it ended up using another tip
+01:16:21 <Luke-Jr> this way forces the person moving it to another thread, to consider this case
+01:16:26 <sipa> I think ProcessBlock should not return anything at all, because it can't guarantee anything
+01:16:59 <sipa> and in fact the only thing it returns right now is the potential system error case
+01:17:19 <Luke-Jr> even if the only return is the CValidationState, we need *some* kind of idea what it was
+01:17:39 <Luke-Jr> for example, right now the p2p protocol "reject" message is broken too
+01:17:43 <sipa> no
+01:18:12 <Luke-Jr> for any invalidity detected in ConnectTip, it is
+01:18:12 <sipa> failed block connection triggers a reject message to be sent
+01:18:20 <Luke-Jr> ah
+01:18:24 <sipa> in InvalidBlockFound
+01:18:26 <Luke-Jr> ok, so it uses a different code path
+01:18:36 <sipa> which is where i've been saying that this handler should be put
+01:18:46 <sipa> so we can move the reject stuff also into that handler
+01:18:57 <sipa> and not duplicate that logic
+01:19:10 <sipa> you want me to try writing something quickly?
+01:19:37 <Luke-Jr> I suppose. Having ProcessBlock return with the correct state set still seems simpler and less prone to breakage in the future.
+01:19:52 <sipa> my point is that processblock shouldn't be able to tell you much
+01:20:04 <Luke-Jr> right now, it's expected to in multiple places
+01:20:36 <sipa> it only promises "we accepted the block into the tree, and afterwards reorganized to the resulting best tip"
+01:21:18 <sipa> as a single block processing can trigger validation of any number of blocks (including 0 or 100000), it seems silly to to try to tie the validation of a block to its invokation of ProcessBlock
+01:23:18 <Luke-Jr> sipa: bugfix_processblock does correctly handle all cases, at least
+01:23:36 <sipa> with more technical debt, imho
+01:24:00 <Luke-Jr> positive technical debt? ;)
+01:24:08 <Luke-Jr> the technical debt in this case is what prevents accidental breaking it
+01:24:48 <sipa> it's already ugly that we need handlers for bad validation in several layers of validation
+01:25:06 <Luke-Jr> ?
+01:25:08 <sipa> this makes it worse, by introducing more states to reason about
+01:25:23 <sipa> there's code for sending reject messages in several places afaik
+01:25:40 <Luke-Jr> it's unavoidable to reason about all possible states..?
+01:25:53 <sipa> i want to reduce the number of states
+01:26:06 <sipa> ideally, ProcessBlock _can_ only return some structure that can return system failure
+01:26:30 <sipa> and every per-block action that needs to be takes as the result of the outcome of validation of particular blocks is moved to some signal handling
+01:26:33 <Luke-Jr> the other states (invalid and inconclusive) still exist though
+01:27:01 <Luke-Jr> well, I suppose there is some refactoring that could improve here
+01:27:13 <Luke-Jr> to track the state each block has ever been validated on the CBlockIndex or such
+01:27:21 <sipa> that's already the case
+01:27:45 <sipa> well, the level of validation passed is stored
+01:27:48 <sipa> not the actual message
+01:28:42 <sipa> sorry, i'm mostly responsible for the current mess (and i consider it a mess)
+01:28:58 <sipa> so i would rather make things clean, than add more cases to it
+01:29:18 <Luke-Jr> not in a case generally usable I think: pindex->RaiseValidity(BLOCK_VALID_SCRIPTS); is only called after writing to disk, which is too late for proposals (including the existing miner tests, not necessarily RPC)
+01:29:35 <Luke-Jr> is it safe to move that before if (fJustCheck)?
+01:30:04 <sipa> you shouldn't be modifying anything in justcheck mode
+01:30:07 <sipa> i think?
+01:30:28 <Luke-Jr> JustCheck should modify the CBlockIndex validity flags, since it does the checks
+01:30:54 <Luke-Jr> if we want to use the CBlockIndex validity flags for differentiating between inconclusive, invalid, and valid, it needs to?
+01:31:12 <sipa> ugh
+01:31:32 <sipa> it would be so much simpler if you could just call ConnectTip
+01:32:59 <Luke-Jr> that would be a mess for both proposals and submitblock RPC I think
+01:33:12 <Luke-Jr> since the former shouldn't write to disk, and the latter might reorg
+01:33:54 <sipa> it could do connectblock on a reversible cache of the chainstate
+01:34:04 <sipa> that would be a lot cleaner too than having justcheck flags everywhere
+01:34:16 <sipa> but that will require a lot more refactorings
+01:35:11 <Luke-Jr> and use more CPU time for submitblock as it connects it twice (one to determine validity, then again for the real reorg) - unless I misunderstand what you mean by that
+01:35:50 <sipa> connecttip would actually connect
+01:35:58 <sipa> not for proposals, though
+01:36:42 <Luke-Jr> sipa: so what if the parent to the submitted block is not in the main chain?
+01:37:03 <sipa> well, then it's a stale block anyway, no?
+01:37:15 <Luke-Jr> no, it could be causing a reorg
+01:37:21 <Luke-Jr> current main chain*
+01:37:25 <sipa> ah, agree
+01:38:48 <sipa> but for a proposal you absolutely shouldn't even get to the point of having a CBlockIndex entry - at least not one in the mapBlockIndex
+01:39:21 <sipa> and i don't see how to do that
+01:39:51 <sipa> so i would indeed something like using a copy the cache, rollback to the latest common block, and try to connect
+01:40:24 <Luke-Jr> if we don't use a CBlockIndex for the state, then we need all 4 states on CValidationCheck..
+01:40:50 <sipa> wait, are trying to solve how to do proposals too, or not?
+01:40:55 <Luke-Jr> at least not one in the mapBlockIndex <-- right, it doesn't have to be
+01:41:03 <sipa> i don't see how it can not be
+01:41:13 <Luke-Jr> sipa: we have proposals already, just not exposed to RPC
+01:41:19 <sipa> eh?
+01:41:34 <Luke-Jr> sipa: CreateNewBlock checks everything it produces
+01:41:50 <Luke-Jr> it creates a dummy CBlockIndex to do so
+01:42:03 <sipa> right, but that's easy as we know it's always on the top
+01:42:17 <sipa> with proposals that is not the case, so you need to full reorg logic
+01:42:54 <Luke-Jr> sipa: I'd like to solve this problem in a way that doesn't require rewriting an hour later to implement GBT proposals ;)
+01:43:04 <sipa> yes, i understand
+01:43:35 <sipa> but for proposals i see no other way than creating a copy of the utxo set, and doing a full reorg in it
+01:43:43 <sipa> unless you see simplifications
+01:43:44 <Luke-Jr> I don't think we need full reorg logic though - it'd be nice to have, but it'd be okay to return "inconclusive" rejection for stale blocks
+01:43:50 <sipa> ok
+01:44:11 <sipa> but you still want reorg logic
+01:44:34 <Luke-Jr> we probably *should* return a better response if it would trigger a reorg, I suppose
+01:45:08 <sipa> ok, if you can keep the validation like CreateNewBlock does, fine - using a dummy CBlockIndex
+01:45:27 <sipa> and just say "whenever the parent hash is not the current tip, return some error"
+01:45:55 <Luke-Jr> note CreateNewBlock's check is currently broken
+01:46:08 <sipa> it doesn't do the checks in AcceptBlock
+01:46:12 <Luke-Jr> and because ProcessBlock fails to return the correct state
+01:46:16 <Luke-Jr> err
+01:46:22 <Luke-Jr> nm
+01:46:42 <sipa> CreateNewBlock and proposal don't use ProcessBlock, and shouldn't
+01:46:46 <Luke-Jr> ProcessBlock only affects submitblock & similar right now
+01:46:50 <Luke-Jr> right
+01:47:10 <sipa> we can later think about a solution that is more generic and perhaps involves dealing with reorgs for those
+01:47:36 <sipa> so the real problem now is submitblock, and getting the result out
+01:47:56 <Luke-Jr> yes
+01:48:09 <Luke-Jr> we should also probably deal with the other cases that expect ProcessBlock to return a valid state too\
+01:49:19 <sipa> well ProcessBlock returns whether the block was succesfully processed :)
+01:49:40 <sipa> but i agree it's confusing now
+01:50:49 <Luke-Jr> historically, ProcessBlock has returned failure in all cases where the block was invalid - I think
+01:51:06 <Luke-Jr> if we're going to go the error-only route, we should at least rename it and document the difference
+01:51:20 <sipa> agree
+01:52:27 <Luke-Jr> hm, do we really want to store the rejection reason for invalidity on every invalid CBlockIndex?
+01:56:58 <Luke-Jr> sipa: were you going to throw together these new ideas in code, or should I go ahead and do that?
+02:07:12 <sipa> Luke-Jr: hell no
+02:07:29 <sipa> i don't want to use CblockIndex, I want a signal handler that reports it to whatever cares :)
+02:08:37 <Luke-Jr> sipa: ok, were you going to draft that, or should I ponder how exactly such a thing would work? :p
+02:08:50 <sipa> i'll write it, but give me a few days time
+02:09:21 <Luke-Jr> ok (I'm not sure what wumpus wants in terms of schedule though)
+02:09:29 <sipa> bip62 isn't in yet
+02:10:00 <sipa> (then again, i shouldn't delay working on bip62 for this, if you get a faster correct and easy to review solution)
+02:11:18 <Luke-Jr> I guess I can look into it more.. were you thinking we pass the callback as an argument?
+02:12:02 <sipa> no, something in CWalletInterface (which should really be renamed to CValidationInterface)
+02:15:21 <sipa> #5105 for that
+02:22:00 <Luke-Jr> sipa: so I'll add a callback for invalid block found, a callback for valid block found, and a callback for error processing block?
+02:22:19 <Luke-Jr> (all 3 cases need handling..)
+02:23:39 <sipa> well, at which level? :)
+02:24:06 <sipa> invalid it easy - you can have a handler for any type of invalid result, which just passes the CValidationState
+02:24:16 <Luke-Jr> sipa: submitblock should return a reject reason, not return "inconclusive", or throw an exception, respectively
+02:24:52 <Luke-Jr> hm, I guess I could have a single callback for "validation completed" that just gets CValidationState
+02:25:04 <sipa> what is "validation completed" ?
+02:25:04 <Luke-Jr> ?
+02:25:17 <Luke-Jr> sipa: ConnectBlock returns
+02:25:20 <sipa> ok
+02:25:29 <Luke-Jr> there's nothing more to check in the block itself at that point, correct?
+02:25:35 <sipa> indeed
+02:25:51 <sipa> though it is still not guaranteed to be become part of the tip at that point
+02:26:00 <Luke-Jr> sure, that's not what I care about here
+02:27:42 <phantomcircuit> Luke-Jr, watcha doin
+02:27:45 <Luke-Jr> (and there's already a callback for new tip)
+02:27:50 <Luke-Jr> phantomcircuit: fixing submitblock, you? :P
+02:28:07 <phantomcircuit> nothing much
+02:28:20 <phantomcircuit> figured out why tftp loading the kernel wasn't working on some machines
+02:28:28 <phantomcircuit> (timeouts weren't set high enough)
+02:28:52 <phantomcircuit> Luke-Jr, making submitblock actually return a meaningful reject reason?
+02:29:24 <Luke-Jr> sipa: IMO for the rename, bundle noop virtuals so I don't need to implement every possible one ;p
+02:29:36 <Luke-Jr> phantomcircuit: making it actually return "rejected" for rejected blocks, for starters
+02:30:04 <Luke-Jr> phantomcircuit: it's fine in 0.9.3, but broken in git from some refactoring
+02:30:22 <Luke-Jr> (and only broken in weird cases, like invalid scripts)
+02:36:40 <lechuga_> gmaxwell: re: script VM, is perf really going 2 b too terrible?
+03:09:57 <BlueMatt> re: me signign pull requests....travelling this week: http://0bin.net/paste/52fes0z4deNZoJ92#xureVUwmM8eaczOgyUh5EQnw4h6rFbKUbHUCqkxwGXx
+03:10:01 <BlueMatt> no pgp access
+03:10:07 <BlueMatt> until friday/saturday
+03:12:07 <Luke-Jr> BlueMatt: why not make a temporary key to sign with while away? :P
+03:13:11 <BlueMatt> Luke-Jr: because....effort (and I was very tired when I left this morning and didnt think that far ahead)
+03:13:29 <BlueMatt> I was walking out the door and was like "I should sign something that said I was gone"
+03:13:30 <Luke-Jr> XD
+04:27:01 <Luke-Jr> sipa: how's this? https://github.com/bitcoin/bitcoin/pull/5106/files
+04:27:49 <Luke-Jr> (I'll do a reject-reason improvement when this is merged)
+04:40:00 <Luke-Jr> wow, Gentoo wants to rebuild all my [cross-]compilers to add sanitize support :P
+04:54:43 <ewrwer> Hi Everybody
+05:48:51 <CodeShark> removal of main.h dependency from rpcserver is complete: https://github.com/bitcoin/bitcoin/pull/5107
+06:10:04 <mrebola> thanks for the update CodeShark , nice job
+06:10:14 <CodeShark> thx
+06:11:15 <mrebola> CodeShark,  what is the idea behind moving the rpc server to a separate package ? Further security?
+06:11:52 <sipa> ...?
+06:12:09 <sipa> reusability, i guess
+06:13:16 <CodeShark> just on general architectural principles, it is desirable that any RPC server functionality which is generally useful should reside in a reusable unit. But there are also other issues - such as that we don't want the RPC server module to have to be rebuilt each time we make a change in main.h…and we want to make it easier for developers to improve units independently
+06:14:13 <CodeShark> it will also make it far simpler to extend bitcoind to support more commands in the future
+06:15:11 <mrebola> go it , CodeShark
+06:15:12 <CodeShark> or if not far simpler, at least far cleaner :)
+06:15:12 <mrebola> cool !
+06:15:42 <mrebola> Best coding practices
+06:15:43 <mrebola> :P
+10:18:29 <hearn> good day
+10:23:26 <wumpus> hello
+11:10:42 <CodeShark> hi wumpus
+11:10:54 <CodeShark> hi mike
+11:11:40 <CodeShark> wumpus: I finished doing what we had talked about yesterday
+11:11:47 <CodeShark> pull #5107
+11:12:37 <CodeShark> once reviewed, tested, and merged, I'm ready to start working on the abstract callable interface
+11:13:15 <wumpus> CodeShark: ok great
+11:15:39 <wumpus> CodeShark: do we need any changes to the src/qt/rpcconsole.cpp? 
+11:15:51 <wumpus> (due to the locking move)
+11:16:17 <CodeShark> not sure - I didn't touch that
+11:17:17 <wumpus> I don't actually think so, as it just calls tableRPC.execute
+11:17:50 <wumpus> although: you need to connect the RPC signals always
+11:18:38 <wumpus> the precommand handler is also used when a RPC command  is executed through the GUI
+11:18:42 <CodeShark> as far as I know, the locking move just moves the locks one level down the call stack
+11:18:55 <CodeShark> there are no other calls in between as far as I know
+11:19:09 <wumpus> agreed, there is no concern about the locking
+11:19:37 <CodeShark> does the GUI call execute()?
+11:19:45 <wumpus> yes
+11:19:49 <CodeShark> then it should be fine
+11:19:59 <CodeShark> no?
+11:20:05 <wumpus> well it needs a change to init
+11:20:25 <wumpus> you only call RPCServer::OnPreCommand(&OnRPCPreCommand); if fServer
+11:20:33 <CodeShark> ah, right
+11:20:36 <wumpus> UI doesn't have fServer by default
+11:21:03 <CodeShark> so should we just subscribe the handlers no matter what but only start the RPC threads if fServer?
+11:21:10 <wumpus> yep
+11:21:49 <CodeShark> and it's safe to subscribe them just prior to the if (fServer) ?
+11:22:06 <CodeShark> in other words, the GUI won't call the RPC before that?
+11:22:09 <wumpus> sure - why not? the UI has its own entry point to start a dummy RPC thread, StartDummyRPCThread(), which is executed after AppInit2
+11:22:19 <CodeShark> ok
+11:22:23 <wumpus> it certainly won't execute RPC before finishing AppInit2
+11:26:52 <CodeShark> ok, just rebased
+11:34:59 <CodeShark> hmm, where are the category-specific LogPrints written?
+11:55:24 <wumpus> to debug.log if you provide -debug=<category>
+11:57:10 <CodeShark> so should we add an rpc category?
+11:57:53 <wumpus> if you think that's useful, sure; I'm not sure (for example) logging every prerpccommand signal invocation is useful tho
+11:58:29 <wumpus> eh
+11:58:34 <wumpus> there *IS* a rpc debug category
+11:58:42 <CodeShark> oh, right :)
+11:58:57 <CodeShark> well, it's certainly useful for testing and debugging - and logging every rpc command is absolutely essential for auditing
+11:59:18 <wumpus> that already happens  LogPrint("rpc", "ThreadRPCServer method=%s\n", strMethod);
+11:59:39 <CodeShark> I just added the tracers to make sure the signal mechanism was working
+12:00:00 <wumpus> I'd do the same, I'd just take them out after I was assured of that :)
+12:00:56 <CodeShark> ok, not a problem - just kill the last commit :)
+12:01:13 <CodeShark> err, the penultimate one
+12:01:58 <wumpus> if you do want to keep at least move them to the rpc category,but as said I personally don't think multiple log entries per RPC command are useful
+12:02:34 <wumpus> if you're paranoid about the signal mechanism failing, add a unit test for it :)
+12:03:02 <CodeShark> nah, not paranoid about the signal mechanism itself failing - that only really needs to be tested once. more afraid of issues in handlers
+12:03:36 <CodeShark> in my own code I usually err on the side of having too many tracers rather than too few
+12:03:50 <wumpus> the thing is, debugging and troubleshooting is incredibly personal
+12:03:54 <CodeShark> it helps diagnose things like server crashes
+12:04:02 <CodeShark> when you don't happen to have a debugger running
+12:04:04 <wumpus> one person likes trace calls all over the place, others use gdb and  a breakpoint/tracepoint, etc
+12:04:47 <wumpus> the logging mechanism is not meant or that, though
+12:05:07 <CodeShark> anyhow, it isn't really a big deal - I can take them out
+12:05:32 <wumpus> especially log messages without category should be used extremely sparsely
+12:06:35 <CodeShark> that's fine - I'll remove all of them once we've tested
+12:08:01 <CodeShark> in any case, the OnPreCommand thing will be taken out once we have the abstract callable interface
+12:08:18 <wumpus> I don't have any problems with the signal itself
+12:08:34 <CodeShark> the callable objects will have a pre and post method
+12:08:39 <CodeShark> virtual methods
+12:09:05 <CodeShark> and will implement operator()
+12:09:36 <CodeShark> the constructor can take a functional - or a lambda (are we using C++11 yet?)
+12:09:58 <wumpus> isn't just operator () enough? pre- and post handlers can be implicit
+12:10:13 <wumpus> no, we're not using C++11
+12:10:35 <CodeShark> pre- and post- handlers mean we can inherit them and only overload operator ()
+12:11:17 <wumpus> I don't know - I generally prefer RAII to explicit context setup/teardown, and pre and post handlers force that
+12:11:41 <wumpus> also it means having to handle exceptions specially? (will post() be called in case of exception?)
+12:11:53 <CodeShark> currently no
+12:12:08 <wumpus> so that means any cleanup will not be done in case of an exception
+12:12:09 <CodeShark> post() is only called if the call returns normally
+12:12:46 <CodeShark> I guess it depends on what we want to be able to do
+12:13:10 <CodeShark> I wasn't looking at pre and post as setting up and cleaning up a context
+12:14:15 <CodeShark> if we don't have explicit pre and post methods, does this mean we have to call a base class operator () explicitly?
+12:14:40 <CodeShark> I guess the style I was after was something along the lines of:
+12:15:37 <CodeShark> rpcServer.addCommand(CRPCCommand("getinfo", [&](const params_t& params) { // do something }));
+12:16:03 <wumpus> dunno - the most flexibility you'd get if you could wrap a callable around another callable
+12:16:08 <CodeShark> we could also pass help info and param boundaries into the constructor
+12:16:40 <wumpus> anyhow, let's use what makes sense
+12:17:11 <CodeShark> I guess we could do something like rpcServer.addCommand(SafeModeEnabledRPCCommand(….))
+12:17:21 <CodeShark> or hmm - a callable in another callable
+12:18:27 <wumpus> or a BitcoinRPCCommand(), that is a subclass of RPCCommand() that takes a boolean whether to allow the command in safe mode, that would be the simplest transition from the table
+12:18:46 <CodeShark> right
+12:19:45 <CodeShark> at what level does it make sense to do parameter type-checking and validation?
+12:20:12 <CodeShark> I mean, in general, some validation obviously cannot be done outside the method itself
+12:20:50 <wumpus> I wouldn't change too much there
+12:21:09 <wumpus> let's keep that the responsibility of the called function itself
+12:22:33 <CodeShark> this is something along these lines I put together a while back: https://github.com/ciphrex/CoinVault/blob/master/deps/cli/src/cli.hpp
+12:23:28 <CodeShark> example usage: https://github.com/ciphrex/CoinVault/blob/master/deps/CoinDB/tools/coindb/src/coindb.cpp#L1057
+12:24:40 <CodeShark> it handles help messages with parameter names and checks parameter number (but not type)
+12:26:26 <wumpus> I still think it makes sense to do that in the functions themselves, to have everything in one place
+12:27:10 <CodeShark> yeah, it's the most flexible approach - just requires rewriting the same type of conditionals to check parameters for each function - but I don't really mind
+12:27:49 <CodeShark> the help messages are intended for humans, not for machines
+12:27:57 <CodeShark> it's not really an introspection mechanism
+12:28:09 <wumpus> otherwise you end up with some description language, which is always incomplete anyway, and is  another thing contributors need to learn... I prefer code that is direct, and doesn't put obvious things behind too many layers of abstraction
+12:28:18 <CodeShark> yeah, agreed
+12:28:54 <wumpus> I mean there would be an obvious advantage to describing the parameters in some form: JSON RPC introspection, there is actually a sort of standard for that
+12:29:07 <wumpus> but I think it's quite a detour
+12:29:37 <CodeShark> if we don't need it now and our architecture in principle allows us to add something like that later I'm all for skipping that for now :)
+12:29:44 <wumpus> better to spend our limited energy on things we actually need
+12:29:45 <wumpus> right :)
+12:34:23 <wumpus> does anyone perhaps have code to assure UTXO set integrity? ie, hash the whole UTXO set, as to compare with another node at the same height?
+12:35:22 <Luke-Jr> wumpus: bitcoind does..?
+12:35:31 <Luke-Jr> at least, it will give you a hash to compare..
+12:35:32 <wumpus> Luke-Jr: how?
+12:35:48 <Luke-Jr> I don't recall, but we have a RPC to get a UTXO hash
+12:37:09 <wumpus> ah, gettxoutsetinfo has a hash
+12:37:14 <wumpus> thanks :)
+12:37:42 <Luke-Jr> ☺
+12:40:51 <wumpus> curiously, it computes the statistics on the backing database, but doesn't first Flush pcoinsTip
+12:42:06 <wumpus> (not sure this is actually an issue in practice, but it looks like it could result in problems determining *at which height* we're really computing it)
+12:45:31 <CodeShark> when are we going to be moving to C++11? or C++14?
+12:46:15 <wumpus> (ah, no, the RPC conveniently returns a height, which is actually the height of the backing store, great)
+12:46:59 <wumpus> I'd like to start using at least some C++11 functionality for 0.11, this is in practice restricted by the compilers we're using
+12:48:34 <CodeShark> which compilers? I only see gcc
+12:48:40 <wumpus> gcc and clang
+12:48:52 <wumpus> but it's not so much about which compilers, but the versions
+12:48:56 <CodeShark> they both support C++11, at least gcc 4.8 and above
+12:49:30 <CodeShark> and clang with llvm v3.3
+12:49:40 <wumpus> that's not the point though; does the gitian environment that we use to build releases support it, and can it be done keeping binary compatibility with older linux releases
+12:50:35 <CodeShark> it requires a different runtime library - but you should be able to statically link it. I guess there could be some issues for really old OSes
+12:50:58 <wumpus> statically linking libc++/libc is potentially dangerous, we don't do that
+12:51:07 <t7> wumpus: how so?
+12:51:12 <wumpus> we do have some compatibility framework in place though
+12:51:26 <wumpus> t7: has to do with name resolution/nss, and some other things, I suggest google
+12:52:09 <t7> ah ok
+12:53:44 <CodeShark> we don't even statically link it for windows?
+12:54:10 <wumpus> on windows you can't even fully statically link everything, you always need to use dlls
+12:54:58 <CodeShark> you mean dlls that we distribute? or dlls that we can safely assume to be preinstalled?
+12:54:59 <wumpus> anyhow, windows is a completely different case from linux here
+12:55:07 <wumpus> operating system dlls
+12:55:16 <wumpus> *everthing* is a dll on windows, even the kernel
+12:55:31 <CodeShark> well, of course - I'm specifically talking about the gcc runtime libraries
+12:55:38 <CodeShark> mingw stuff
+12:55:49 <wumpus> mingw can be safely statically linked on windows
+12:57:30 <CodeShark> I haven't been trying to build for ancient linux versions - but the only OS I've really had at least a little bit of a struggle with so far (other than archaic windows xp and the like) is OS X v10.6 or before
+12:57:46 <wumpus> on linux you should regard the interface against libc as an operating system interface, for better or worse, I'm not 100% sure about libstdc++ though, but I know cfields looked into it at some point and decided it would be either dangerous or too much hassle to link that statically
+12:58:11 <CodeShark> libstdc++ and libc++ are mutually incompatible
+12:58:34 <wumpus> I don't know what's the difference between those
+12:58:57 <wumpus> i mean libstdc++.so.6
+12:59:03 <CodeShark> completely different implementations - they use different underlying representations for core datatypes
+12:59:36 <wumpus> ok but what's your point,that we could use another c++ standard lib?
+13:00:10 <CodeShark> no, just saying that mixing these two libraries on a single OS can be dangerous
+13:00:30 <wumpus> right - so that's what makes it dangerous to static link, understood
+13:01:25 <wumpus> at least if you statically link the c++ library you should make sure that you statically link *every* other c++ library as well, to avoid interaction with the system there
+13:01:33 <CodeShark> OS X 10.7 is a little annoying because some lib distributions use one library and some use the other
+13:01:59 <CodeShark> so you have to consistently use only one or the other for the entire project
+13:02:02 <wumpus> (and it rules out any kind of dynamic loading, not that we use that)
+13:02:34 <wumpus> yes that sounds very annoying 
+13:03:19 <wumpus> sounds like the situation on windows, where MSVC is abi-incompatible with MINGW, so a c++ library compiled for one is useless for the other
+13:06:50 <wumpus> no such issue on linux, but on linux the most annoying issue is to ship a GUI that can run on various linux distributions and still uses the system theme/desktop integration
+13:07:12 <CodeShark> I've all but given up on that one :)
+13:07:29 <CodeShark> I figure if you use linux desktop, I'll give you the source code and you can figure that out for yourself :p
+13:07:50 <CodeShark> it's the windows and mac users I'm more concerned about, regarding GUI cleanliness
+13:08:10 <wumpus> well the problem is that people already have an expectation, you cannot just drop something in a new version
+13:08:25 <wumpus> if you're making new software it isn't that much of an issue :)
+13:08:41 <hearn> matching system themes is so 2001 :)
+13:09:04 <hearn> lighthouse takes the same approach web apps do - screw the users theme, let's just make it visually attractive with its own style.
+13:09:27 <wumpus> I don't want 'a style', I just want a functional GUI with as little hassle as possible
+13:09:58 <wumpus> the better if it integrates into the system and stays on the background
+13:12:31 <CodeShark> it's more about consistency in look and feel - for the sake of usability (and not only aesthetics)
+13:13:03 <wumpus> consistency to me means that different applications on an OS look and behave similarly
+13:13:14 <CodeShark> a well-designed GUI should be practically self-explanatory to a user accustomed to the environment
+13:14:46 <wumpus> right, so if people know a certain widget it should ideally behave in a certain way across the OS
+13:15:17 <wumpus> I'm personally not really happy about webapps because of that, all try to invent their own, be as flashy as possible, etc
+13:16:58 <CodeShark> flash is sooo 2003 :p
+13:17:32 <wumpus> alas, it's just as possible to be 'flashy' with html5 :p
+13:17:39 <michagogo> Ooh, headers-first is in?
+13:17:44 <wumpus> michagogo: yes
+13:18:02 * michagogo just pulled on the machine running his master node
+13:18:37 <michagogo> master/tri-stack/dual-network
+13:18:49 <CodeShark> there's nothing wrong with eye candy in a UI…as long as it communicates something important and isn't just there to make you forget how horrible the app really is
+13:19:29 <michagogo> Hm, maybe I should nuke the datadir blocks/ / chainstate/
+13:19:39 <wumpus> michagogo: why?
+13:19:54 <wumpus> it should just work
+13:19:57 <michagogo> See how it actually does
+13:20:03 <wumpus> oh, okay
+13:20:07 <michagogo> wumpus: well, just to test it :)
+13:20:16 <michagogo> Yeah, I know it's not needed :D
+13:20:29 <CodeShark> it's the only way to really benchmark it
+13:20:37 <Luke-Jr> CodeShark: probably more important than the gitian versions, we need to support compiling on stable versions of at least Debian, RedHat, Gentoo, etc… it's usually RedHat that holds us back
+13:21:59 <CodeShark> why do people still use RedHat?
+13:22:13 <wumpus> commercial support
+13:22:38 <CodeShark> in my experience, the commercial support for RedHat has been inferior to just google searches I do on debian, gentoo, or ubuntu :p
+13:22:51 <wumpus> agree on that
+13:23:18 <wumpus> but if you're a big company, I guess you can get things done from them
+13:24:30 <CodeShark> I guess once you get hooked into them you're stuck with all the legacy crap
+13:24:53 <CodeShark> and big companies have too much inertia to retrofit their IT infrastructure
+13:26:25 <michagogo> (also, ccache ftw...)
+13:26:29 <CodeShark> in any case, huge bureaucracies have other sources of grave inefficiencies that probably dwarf their IT department inefficiencies
+13:26:56 <wumpus> right
+13:31:57 <ilovebitcoinfr> hi
+13:32:16 <ilovebitcoinfr> Which PBKDF2 library does Bitcoin-core Qt app use?
+13:32:53 <wumpus> openssl
+13:33:27 <ilovebitcoinfr> ok
+13:36:25 <michagogo> So all the 2014-10-20 13:28:30 GetNextWorkRequired RETARGET lines that I'm seeing, those are as it fills in its header chain?
+13:36:46 <ilovebitcoinfr> wumpus where do I find the code that deals with password storage of the bitcoin reference Qt client?
+13:36:50 <michagogo> And then the 2014-10-20 13:28:51 UpdateTip: new best=00000000ce532079f1135377e7b1b4e7f1ae60f793ff5427e8b2510af911b391  height=1237  log2_work=42.273818  tx=1261 09:13:22 progress=0.000013  cache=1212...
+13:37:04 <michagogo> lines are as it fetches those blocks from peers?
+13:37:19 <ilovebitcoinfr> i'm searching the github repo but it's full of "password" keyword
+13:43:36 <ilovebitcoinfr> i guess it's in src/crypter.cpp/.h
+13:45:12 <michagogo> What does the "UpdateTip: new best" logline mean now with headers-first?
+13:45:35 <blast_> man supressing those boost warnings
+13:46:19 <michagogo> That a block has been processed, validated, and applied to chainstate?
+13:46:48 <michagogo> ;;blocks
+13:46:48 <gribble> 326167
+13:48:48 <michagogo> And what's the cache= item? I first thought it might have been blocks fetched from peers and waiting to be processed, but then I realized that it was climbing too quickly for that to make sense...
+13:49:01 <michagogo> (and then it passed the length of the blockchain)
+13:59:31 <michagogo> Hm, what are your thoughts on putting out an alert for versions prior to getheaders, to notify them that they will actually (finally) be completely unable to connect to 0.10?
+13:59:51 <michagogo> (I'm only half-serious there :P )
+14:00:55 <michagogo> Hm, impressive -- testnet is at progress=0.765438 after just about 10 minutes
+14:14:38 <wumpus> cache= is the number of entries in the utxo (ccoinsview) cache in memory
+14:15:01 <ekafeman42> can someone help me if they have a min to spare? Trying to send a raw txn using testnet; I'm I've concatenated the version, inputs etc and sha(sha256(hex_data)) ... how do I go about signing this with private key. I can share the privkey if req since it's testnet
+14:34:43 <blast_> signrawtransaction
+14:49:17 <JonCharge> HeHellodsd
+14:50:07 <JonCharge> Hello, I would like to have 100 BTC (no value) of testnet coins.  Is there someone who can perhaps sign that message?  I don't expect to return them after product devo.
+14:50:17 <JonCharge> Thank you in advance.
+14:52:34 <JonCharge> I have to check some things, I will return in a bit to follow up.
+17:29:15 <Zarlboro_> Can someone help me to read the leveldb index : blocks/index. I try to get the position of a transaction in blok0000$.dat. I managed to read the value with something like leveldb.get('t' + tx_hash), but I don't know how to deserialize this value to get the block offset and the tx offset..
+17:38:44 <michagogo> Zarlboro_: do you have txindex on?
+17:39:20 <michagogo> (I can't help you, but I figure I may as well get the first thing that many people get wrong out of the way to avoid confusion if someone does try to help)
+17:39:59 <Zarlboro_> @michagogo: yes! I managed to get the value from the index, but don't know how to read it.
+17:40:14 <Zarlboro_> Seems the first byte is the file num
+17:40:19 <michagogo> Zarlboro_: Okay, great. Good luck!
+17:40:34 <Zarlboro_> thank you!
+17:40:38 <michagogo> I assume you already tried source-diving and seeing how Bitcoin Core does it?
+17:41:56 <Zarlboro_> yeah I try to find the information in source, find this https://github.com/bitcoin/bitcoin/blob/84d13eef883769451ba9f77b56d9738d24474d5c/src/main.h#L209
+17:42:40 <Zarlboro_> but I'am not familiar at all with C and don't know how to translate this structure in Python
+17:51:02 <michagogo> C++*
+17:51:57 <michagogo> That's the header file. I don't know exactly what headers are for, but AIUI each header file has a corresponding source file, ending in .cpp rather than .h
+18:00:36 <Zarlboro_> @michagogo: yes I know I also search in main.cpp and just find this: https://github.com/bitcoin/bitcoin/blob/84d13eef883769451ba9f77b56d9738d24474d5c/src/main.cpp#L1637 (but don't help mor :-(
+18:11:10 <sipa> Zarlboro_: why do you need to read the transaction index from another program?
+18:11:18 <sipa> leveldb is not intended to be shared with other application
+18:11:50 <Zarlboro_> because RPC are too much slow..
+18:14:24 <Zarlboro_> @sipa: I need to parse 50000 blocks as fast is possible and with RPC this take several days
+18:15:19 <sipa> use the P2P protocol
+18:15:37 <Zarlboro_> I would to stop bitcoind, parse what I need, then restart bitcoind..
+18:16:05 <sipa> there's also linearize.py, which just reads the blocks from disk directly, without using the index
+18:16:16 <sipa> you can reuse much of that code probably
+18:16:42 <Zarlboro_> @sipa: network operations will take also a lot of time! like RPC
+18:16:53 <sipa> not at all
+18:17:00 <sipa> the p2p code is way way more optimized than rpc
+18:17:25 <sipa> i mean, you can downloads blocks at several MB/s over p2p...
+18:18:24 <Zarlboro_> I need a direct very fast access, I doubt than p2p can be fast like direct file access, even if the code it's optimized
+18:18:44 <sipa> ok
+18:19:03 <sipa> you don't need the index really, if you just need the blocks
+18:19:10 <Zarlboro_> but I don't have an internet connection with several MB/s ;-)
+18:19:26 <sipa> well you can access your local bitcoind over p2p
+18:19:32 <Zarlboro_> I don't need the block, I need the transactions
+18:19:42 <sipa> the transactions are in the blocks
+18:19:53 <sipa> or you need to access individual transactions by txid?
+18:20:10 <Zarlboro_> What I need is to make a lot of getrawtransaction
+18:20:18 <sipa> ok
+18:20:25 <Zarlboro_> yep with the tx hash
+18:20:41 <sipa> have a look at txdb.h/.cpp
+18:21:26 <sipa> the keypairs are 't' + txid -> cdisktxpos entries
+18:23:27 <sipa> a cdisktxpos entry is encoded as 3 varints: the file number, the byte position in that file where the block starts, and the byte posiiton in that block where that transaction starts (after the header)
+18:23:45 <Zarlboro_> yepn I manage to read the value with key 't' + txid
+18:24:12 <sipa> the varints use a special encoding, see GetSizeOfVarint, ReadVarint, WriteVarInt in serialize.h
+18:27:26 <Zarlboro_> ReadVarint that was the code I was searching! :-)) thank you very much sipa!!
+19:59:33 <coryfields_> jtimon: ping
+19:59:48 <jtimon> pong
+20:00:48 <coryfields_> jtimon: reading #5100, I'm a bit confused about your intentions with core/*
+20:01:01 <coryfields_> i was with you up until the core_read/core_write movement into there
+20:01:32 <jtimon> well, the initial intention was to have a minimal core/transaction and core/block
+20:02:01 <coryfields_> yes, that makes sense for sure
+20:02:08 <jtimon> but I thought putting the rest of the core stuff in the folder would be good, I can leave that for another PR
+20:03:09 <sipa> i guess part is how to organize the sourcre tree: by layer, or by "knowledge domain"
+20:03:13 <coryfields_> jtimon: i like the idea of having base strucures in core/, that makes for a very clear distinction. But adding utility stuff there defeats the purpose imo
+20:03:39 <sipa> if you want it by layer, script/script should move to core as well
+20:03:48 <sipa> and core/io doesn't belong there
+20:03:54 <jtimon> I'll leave io.h read.cpp and write.cpp out, no problem
+20:04:19 <coryfields_> sipa: i'd agree with moving script/script there, yea
+20:04:30 <sipa> coryfields_: so you follow the layer approach - yes, i like that more too
+20:04:33 <jtimon> core/script/script ?
+20:04:46 <sipa> just core/script
+20:04:55 <sipa> uint should also move to core then
+20:05:01 <sipa> and serialize
+20:05:13 <jtimon> yeah, I mean, core/script/script.h, core/script/interpreter ...
+20:05:23 <sipa> no, interpreter is not part of core in that model
+20:05:33 <coryfields_> sipa: agree on serialize. uint and friends is where it starts getting hazy to me
+20:05:47 <jtimon> mhmm, I think I prefer script.h with intepreter then
+20:06:11 <sipa> coryfields_: well, i still want to separate uint256 for the math operations on it
+20:06:20 <jtimon> anyway, I'll just move transaction and block to core in that PR
+20:06:22 <sipa> jtimon reasons more per knowledge domain than per layer :)
+20:06:32 <coryfields_> sipa: because then hash starts getting involved as well. if we could split that as we discussed a while back, i'd easily agree
+20:07:18 <coryfields_> sipa: ok good, sounds like we're aligned then. structures in one domain, functionality above it
+20:07:31 <sipa> it's crosscutting
+20:09:31 <coryfields_> jtimon: sounds good
+20:10:26 <coryfields_> jtimon: amount seems to make sense as well, but i haven't looked at that in detail yet
+20:11:51 <jtimon> it's just moving amount constants (COIN, MAX_MONEY, etc) and CFeeRate there
+20:12:07 <jtimon> I didn't like it in core/transaction
+20:12:44 <jtimon> though script/interpreter will still be importing it unnecessarily
+20:13:07 <jtimon> but I thought CFeeRate was small enough to not care
+20:13:38 <sipa> yeah, let's not bother with those for now
+20:23:09 <michagogo> I wish ccache had some concept of "older versions", basically letting you say "if I compile a newer version of this file discard the old"
+20:25:43 <coryfields_> michagogo: agreed, i'd like that as well. X versions, though.
+20:26:09 <michagogo> Yeah, makes sense
+20:26:17 <coryfields_> michagogo: at one point i started on a script to try to tie the current cache dir to my current git branch
+20:26:27 <michagogo> (also, damn, I was kinda hoping for a "Well, actually..." :-P )
+20:26:29 <coryfields_> got distracted though
+20:26:47 <michagogo> coryfields_: hm?
+20:26:52 <michagogo> Ah, just to be more organized?
+20:27:17 <michagogo> I was thinking more in the name of saving disk space without completely losing the benefits of ccache
+20:27:25 <coryfields_> michagogo: git checkout master && make && git checkout topic && make && git checkout master && make
+20:27:47 <coryfields_> that way master would have its own cache, and topic would have its own. after switching, both would remake instantly
+20:27:56 <michagogo> coryfields_: Doesn't that work right now?
+20:28:13 <michagogo> I mean, wouldn't master and topic's build results both be in the cache?
+20:28:17 <coryfields_> yea, but if the cache fills up, it'll discard at random
+20:28:21 <michagogo> ah
+20:28:41 <michagogo> (do you have CCACHE_COMPRESS or whatever it's called set?)
+20:29:20 <coryfields_> pretty sure that's default in recent versions
+20:29:26 <coryfields_> not 100, though
+20:29:30 <michagogo> coryfields_: also, shouldn't that be s|make|./autogen.sh && ./configure && make|g ?
+20:30:03 <michagogo> (maybe not, I honestly don't really have any idea what each of those three things does)
+20:30:04 <coryfields_> sure, as necessary. when i'm working on topics, i try to rebase to a recent common ancestor, to avoid the need for that
+20:31:56 <michagogo> Well, I mean, that's not completely true -- I know autogen, given a certain set of code, gets configure prepared, and I know that configure looks at the system and prepares the makefile
+20:32:36 <michagogo> and that the makefile is sort of like a build script
+20:32:51 <michagogo> But beyond that, it's ~all blackbox magic to me
+20:32:53 <coryfields_> autogen builds configure. configure builds make, and makes substitutions in make as necessary.
+20:33:32 <coryfields_> a makefile is just a series of targets and instructions for building each one. if the dependencies are satisfied for a target, it's not rebuilt
+20:33:37 <coryfields_> that's all there is to it :)
+20:33:48 <michagogo> Well, I mean, what causes things to change?
+20:33:57 <michagogo> What does autogen look at to create configure?
+20:34:09 <michagogo> What does configure look at to create the makefile?
+20:34:10 <coryfields_> if you change a .h, there are .cpp's that depend on it. so those rebuild
+20:34:25 <michagogo> What needs to be regenerated when stuff changes?
+20:34:47 <sipa> well you need to rerun autogen whenever configure.ac changes, i guess?
+20:34:52 <coryfields_> autogen looks at configure.ac, and the m4's in build-aux. the makefiles are built from the .am and the Makefile.foo.include's
+20:34:53 <michagogo> (for varying definitions of stuff)
+20:35:14 <michagogo> Okay, and then my next question would be what are those files
+20:35:24 <michagogo> And so on
+20:35:35 <sipa> configure.ac is the human-readable form of the configure script
+20:35:48 <sipa> like the .cpp files are the human-readable form of the produced binaries
+20:35:49 <coryfields_> michagogo: the m4's are just split off chunks of configure that many projects can share
+20:36:05 <coryfields_> reusable modules
+20:36:06 <michagogo> FSVO human :P
+20:36:21 <sipa> well, coryfields readable form of the configure script
+20:36:38 <coryfields_> michagogo: fyi, the end-result is suppose to be a configure and makefile that require no other tools
+20:36:56 <sipa> which is what is packaged in releases
+20:37:03 <coryfields_> the autogen stuff is for git builders only. that's why "./configure && make" is pretty universal in the linux world
+20:37:14 <michagogo> coryfields_: Right, that's how I guessed that "autogen creates a configure given a certain set of code"
+20:37:31 <michagogo> Because I do know that tarballs come with configure
+20:37:32 <sipa> autogen does not look at the code
+20:37:45 <coryfields_> correct. so end-users never see a changing configure. we rebuild it as it changes in source.
+20:37:56 <sipa> well, unless you consider m4 & configure.ac to be 'code' (which it is for some interpretation)
+20:38:02 <coryfields_> sipa: i think he meant the configure.ac and m4's
+20:38:14 <michagogo> well, I didn't know that
+20:38:25 <michagogo> So wait, why is only autogen in git?
+20:38:56 <coryfields_> michagogo: run "make dist". it gives you a tarball where autogen has already been run.
+20:39:05 <michagogo> coryfields_: that rings a bell
+20:39:16 <coryfields_> that can be used by a user who has no auto* stuff installed
+20:39:40 <michagogo> Right
+20:39:40 <coryfields_> it condenses down to just shell scripts and makefiles
+20:39:56 <michagogo> So why do we not have configure in git?
+20:40:16 <coryfields_> because configure changes. some projects do that, but it's the wrong solution imo
+20:40:18 <sipa> why don't we have bitcoind.exe in git?
+20:40:40 <coryfields_> if we did that, then someone with the same version of auto* would have to regenerate the script every time configure.ac was touched, then push a massive set of unreadable changes
+20:40:49 <michagogo> Ah
+20:40:50 <coryfields_> gcc does that, for example
+20:40:59 <coryfields_> iirc they have a buildbot for nothing but that purpose
+20:41:03 <michagogo> So configure can be considered "compiled"?
+20:41:14 <coryfields_> yep
+20:41:16 <michagogo> and so can the makefile configure makes?
+20:41:24 <coryfields_> yep
+20:41:26 <michagogo> s/makes/creates/ to avoid confusion
+20:41:32 <coryfields_> you can edit both by hand, but it really really sucks
+20:41:33 <michagogo> Ah
+20:42:43 <michagogo> So if you use autogen and configure, the outputs from those can be used with any commit that includes the same
+20:42:56 <michagogo>  configure.ac, and the m4's in build-aux and .am and the Makefile.foo.include's
+20:42:57 <michagogo> ?
+20:43:23 <coryfields_> michagogo: this is how gcc handles, rather than having builders run an autogen: https://github.com/gcc-mirror/gcc/commit/6ac3b11ec643c5f7665788dec95e0d42fc31c7c6
+20:44:33 <michagogo> So that Bin guy regenerates and commits configure whenever the... configure.ac?... is changed?
+20:44:38 <coryfields_> michagogo: yep. they're pretty portable in general, even if not from the same git revision. but obviously if you're using a new feature that didn't exist in the old configure, you can't use it without regenerating
+20:44:47 <coryfields_> yep
+20:44:59 <michagogo> feature=configure flag?
+20:45:24 <coryfields_> right. or fix, or whatever
+20:45:42 <michagogo> So a change to the build input files?
+20:45:45 <michagogo> Interesting
+20:46:38 <michagogo> My process for updating my git master node is: make clean; git clean -dxf; git pull; git log <pasted in commit range from pull output>; ./autogen.sh;
+20:46:51 <coryfields_> michagogo: the thing is, it's easy to tell people the steps to take, and they should always work. if you understand what they do a bit more, you can take shortcuts around some of them.
+20:47:13 <michagogo> history | grep configure #to find the command I used with the flags I picked... I should really improve this part
+20:47:37 <michagogo> ./configure <pasted in flags>; make -j8
+20:47:47 <coryfields_> ./config.status --recheck
+20:47:56 <michagogo> what is that?
+20:47:57 <coryfields_> will reconfigure with the previous flags
+20:48:14 <michagogo> well, not on a clean repo :P
+20:48:26 <coryfields_> should never be a need for the clean -xfd
+20:48:37 <coryfields_> if there is, something's broken
+20:48:41 <michagogo> Ah, okay
+20:49:03 <coryfields_> and the clean should only be needed if you're switching build targets
+20:49:13 <coryfields_> er.. hosts
+20:49:23 <coryfields_> eg. make for linux, reconfigure for windows, make
+20:49:32 <coryfields_> you'd need a clean between those.
+20:49:35 <michagogo> So unless I see that configure.ac or something ending in m4 changes, I don't need to re-autogen?
+20:49:52 <michagogo> or .am?
+20:50:11 <michagogo> or .include?
+20:50:15 <coryfields_> most of the time you should be ok to just skip it. if something wonky happens, autogen and try again
+20:50:44 <coryfields_> it's suppose to handle it for you, but it don't work well realistically
+20:50:50 <coryfields_> for ex: touch configure.ac
+20:50:50 <michagogo> If I re-autogen can config.status --recheck still work?
+20:50:59 <coryfields_> yea
+20:51:57 <coryfields_> bbl
+21:19:41 <jtimon> coryfields_ it would be nice if libbitcoin_common.a was build before libbitcoin_server.a by default, I now build with "make libbitcoin_common.a check -j2" to force it
+21:20:19 <jtimon> I mean, if you're breaking something in core, why do you need to build libbitcoin_server.a before finding out?
+21:20:39 <jtimon> s/build/rebuild
+23:25:00 <CodeShark> anyone seen saivann?
+23:59:38 <coryfields_> jtimon: well there's no need for that now as the dependencies are setup
+23:59:48 <coryfields_> jtimon: also, that 'make -j2' will make it racy

@@ -1,0 +1,147 @@
+04:03:36 <jeremyrubin> from the CTV WG, we're looking at how Eltoo works and curious how pinning works with APOAS
+04:03:58 <jeremyrubin> As far as we understand, with APOAS, anyone can add inputs in all sighash modes
+04:04:04 <jeremyrubin> this is confirmed by http://yakshaver.org/2021/07/26/first.html
+04:04:32 <jeremyrubin> If either sighash APO or APOAS are used, then the signature behaves as if SIGHASH_ANYONECANPAY is used and allows additional inputs to be added to the transaction without invalidating the signature used for the input signed with these new sighashes. This feature is used by the eltoo transactions to add an additional input for transaction fees.
+04:04:55 <jeremyrubin> if this is the case, then how are eltoo channel updates immune to "fat witness" pinning attacks?
+04:25:14 <_aj_> i don't think they are immune to pinning attacks
+05:32:16 <jeremyrubin> 😬
+06:39:01 <realtbast[m]> Yes, eltoo doesn't improve anything AFAIK regarding pinning. It does have a lot of other improvements though ;)
+06:50:40 <jeremyrubin> hmmmm
+06:51:02 <jeremyrubin> it seems that this type of pinning, where you can't even stop someone froma dding an input, is concretely worse than the status quo
+06:53:47 <realtbast[m]> I don't understand what you're referring to. Anyone broadcasting a tx would still sign with SIGHASH_ALL, right?
+06:54:27 <jeremyrubin> what does sighash_all sign?
+06:54:32 <jeremyrubin> https://rubin.io/bitcoin/2021/07/09/bip-118-sighash-chart/
+06:54:56 <jeremyrubin> according to my chart, it does not sign the prevouts
+06:59:13 <jeremyrubin> this means anyone can "stuff" in any number of extra inputs into your txn
+06:59:49 <realtbast[m]> I mean `sighash_all`, not `APO | sighash_all`...? Or am I missing something?
+07:00:04 <realtbast[m]> So no-one can do anything once you broadcast the tx?
+07:00:25 <realtbast[m]> The APO sigs are only for partial signatures IIRC
+07:00:38 <realtbast[m]> Similar to what we do today for HTLCs with anchor outputs
+07:00:57 <realtbast[m]> But I haven't looked at eltoo in a while, so I may be wrong
+07:07:45 <_aj_> jeremyrubin: add a chaperone signature if your concern is random third parties tweaking the tx. i think the pinning problem still exists if it's your counterparty pinning the tx though
+07:10:25 <jeremyrubin> not nesc?
+07:10:50 <jeremyrubin> I mean if you have an APO ratchet update for 2 parties, sighash_all, and 2 cpfp anchor outs
+07:11:05 <jeremyrubin> the only source of pinning seems to be that you can add arbitrary inputs onto that
+07:11:43 <_aj_> if you pin an eltoo state tx, then you can probably prevent your counterparty from claiming a [ph]tlc before it expires
+07:11:55 <jeremyrubin> yes this sounds bad
+07:12:27 <jeremyrubin> so it sounds like APO needs to be tweaked to e.g. commit to a feerate or something?
+07:12:30 <yakshaver> as long as you can add feels at commit time, then your counter party can add a fat input to pin the tx
+07:12:41 <yakshaver> s/feels/fees
+07:13:15 <_aj_> oh, is that true?
+07:13:37 <jeremyrubin> yes
+07:13:40 <jeremyrubin> afaict
+07:14:21 <_aj_> great, then pinning is a relay problem not an eltoo problem
+07:14:33 <yakshaver> in LN-penalty its with fat CPFP to anchor outputs, but for eltoo it's via RBF of the commit tx with bring-your-own-fee inputs
+07:15:18 <yakshaver> it does seem like relay policy will be needed here
+07:15:24 <jeremyrubin> it still sounds like an eltoo issue?
+07:15:31 <yakshaver> how so?
+07:15:33 <jeremyrubin> just make it so that you can't add more inputs to these txns
+07:15:47 * jeremyrubin and then add tx sponsors, he whispered 
+07:16:03 <yakshaver> you sign your commit tx with sighas signal so you can BYOF at commit time (signed with sighash all)
+07:16:15 <yakshaver> sighash single that is
+07:16:47 <yakshaver> you have to add inputs because the full output of the commit tx must be used otherwise there's fee siphoning
+07:20:16 <jeremyrubin> but that creates pinning
+07:20:31 <yakshaver> while we're on the topic of fees, I really like the idea of SIGHASH_GROUP for the settlement tx of eltoo - that would allow you to use the committed to_self output to pay fees
+07:20:32 <jeremyrubin> you could do package relay + anchor outs + 0 fee outs
+07:20:42 <jeremyrubin> *0 value
+07:21:29 <yakshaver> anchor outputs create pinning via CPFP right?
+07:22:13 <jeremyrubin> nope, not under LN carve out
+07:24:44 <yakshaver> does the carve out apply to RBF of an eltoo commit tx with BYOF inputs?
+07:25:24 <jeremyrubin> no idea
+07:25:33 <jeremyrubin> what's BYOF
+07:25:53 <jeremyrubin> oh
+07:26:22 <jeremyrubin> if you have to dynamically resize them due to SIGHASH_ALL, then no i think since it only applies to txns with conf'd parents IIRC
+07:26:54 <yakshaver> I'm using the short hand bring-your-own-fee to mean you add inputs/outputs to pay fees for a sighash_single APO tx
+07:28:50 <jeremyrubin> gotcha.. that is always vulnerable to pinning
+07:30:15 <yakshaver> so if your counter party submits a package with max package size that spends the eltoo state output, you can use the carve out to RBF with a different package with higher total+fee rate that spends the same state output right?
+07:31:23 <_aj_> i think the existing carve out only allows you to add a CPFP child, to get the parent mined without being replaced?
+07:31:26 <yakshaver> the carve out is for CPFP, but for RBF you just need to beat rule #3 total fee and rate, right?
+07:34:24 <yakshaver> for ln penalty you can't rewrite the tx without your counterparty, so you need to use CPFP to add fees
+07:35:02 <yakshaver> for eltoo, if my understand of RBF rules is correct, you can create a new tx that has different BYOF input/outputs and beats the pinned commit tx
+07:38:43 <yakshaver> the 2nd stage of eltoo is similar to ln-penalty because there are settled outputs without a timelock for each party that you can use as built in anchor outputs
+07:56:15 <vincenzopalazzo> realtbast: I added a timeline issue about bol2 https://github.com/lightning/bolts/issues/985 so we can avoid confusion at the next meeting!
+07:56:52 <realtbast[m]> Thanks! I'll have a look at it before the next spec meeting ;)
+07:58:17 <vincenzopalazzo> If any problem ping me when you want!
+12:03:48 <cdecker[m]> realtbast: looking to test my zeroconf implementation (possibly locally) against Eclair next week. Is your zeroconf impl merged into `master` and how do I configure it to get started?
+12:05:36 <realtbast[m]> cdecker: we have a draft PR (https://github.com/ACINQ/eclair/pull/2224) but I don't think it's ready yet...you should probably test against ldk or lnd, I believe they have a more complete implementation than ours!
+12:06:10 <cdecker[m]> Gotcha, just had most experience with eclair so I defaulted to that, will look into LDK then ^^
+12:15:03 <cdecker[m]> I see all other implementations chose to actually implement `option_scid_alias`, while I'm implementing `option_zeroconf` without that (aliases used in `channel_ready` and `invoices` until we have a real scid), so this should be interesting ^^
+12:17:38 <realtbast[m]> Perfect, that's a good way of testing that the two features should be somewhat independent!
+12:18:10 <realtbast[m]> We'll ping you when we're ready to do some cross-compat tests with c-lightning (is your code merged on `master` or shall we use a branch?)
+12:30:56 <jeremyrubin> I don't think the carve out works like that 
+12:31:17 <jeremyrubin> Because it primarily protects you from descendants not from the parent being pinned 
+12:31:25 <jeremyrubin> Pinned directly
+12:37:27 <darosior> yakshaver: "you can create a new tx that has different BYOF input/outputs and beats the pinned commit tx" -> you need to meet the absolute fees, so you are screwed if your counterparty inflates the transaction size. Which they can always do if you allow them to BYOF without a limit on the number of inputs. (And if you allow them to add outputs it's
+12:37:27 <darosior> even worse.)
+12:37:27 <darosior> Anyways jeremyrubin it's true that as defined and by Bitcoin Core's relay policy Eltoo transactions can be pinned. I don't think it should have an influence on doing APO.
+12:41:26 <remyers[m]> darosior: do you mean that for eltoo a malicious counter party can cause you to spend an arbitrarily amount of absolute fees to unpin a commitment tx? 
+12:42:09 <darosior> remyers[m]: yes, and if you do it costs them nothing
+12:42:24 <remyers[m]> and for ln-penalty is the same true?
+12:42:44 <darosior> For ln-penalty the signatures commit to all the inputs
+12:42:51 <darosior> So, no
+12:44:43 <remyers[m]> but to use CPFP via anchor outputs your child must pay enough fees to bump the pinned tx, which can require high fee to pump a large tree on your counter parties anchor output, if I understand this right
+12:54:06 <remyers[m]> I'll take a stab at diagramming this out so we can make sure we're all on the same page
+12:59:47 <darosior> Let's take ln-penalty and commitment transactions. The commitment transaction size can only be inflated up to your max htlcs limit. Nobody can unilaterally inflate it (as it's the case with BYOF). So here to CPFP the child has to pay for the size of the commitment transaction, but it's not insane (if you don't want it to be). Now, there was another
+12:59:48 <darosior> pinning scenario here were your counterparty would pin the child transaction (that they control and therefore *can* inflate) whether with max size or max number of descendants. The carve out hack allows to always have an exception to these rules if you spend directly from the first tx in the chain (here the commit tx) and your tx isn't too large
+12:59:48 <darosior> and doesn't add more dependencies. This is why the anchor outputs spec specifies an output always available to each party for time-sensitive transactions. (But not more! Otherwise one party can unilaterally exhaust the carve-out rule!)
+13:15:18 <realtbast[m]> So the issue is that eltoo doesn't use anchor outputs, but instead lets each participant add inputs/outputs? So Alice cannot even know Bob's commitment txid and couldn't even "blindly" spend an anchor from Bob's commitment tx?
+13:15:53 <realtbast[m]> And even if she was able to blindly CPFP Bob's commitment, since Bob can arbitrarily inflate the size of this tx, Bob is forcing Alice to pay a huge amount of fees
+13:16:35 <realtbast[m]> I can see why that is an issue and is worse than LN-penalty. But can't Eltoo adapt its model to address that?
+13:18:41 <realtbast[m]> It sounds like it's time to dive into the details of eltoo txs and what parts of the design are open to changes that could address this concern
+13:20:00 <remyers[m]> I agree - this idea of adding inputs/outputs is not set in stone. what is important though is that each update tx does not  take fees from the channel balance because there can be multiple intermediate updates before the final one.
+13:22:49 <darosior> Yeah but BYOF is so much cleaner.. If only APO could somehow optionally commit to the number of inputs in advance to prevent that :/ *looks around*
+13:23:44 <realtbast[m]> With something like SIGHASH_GROUP it would be nice, we would still offer some flexibility while restricting enough to prevent pinning
+13:24:06 <instagibbs> darosior, sighash_double :P
+13:24:25 <darosior> :)
+13:24:27 <remyers[m]> with sighash_group there's also the possibility to pay for fees of the 2nd level settlement tx from already settled balances
+13:24:54 <darosior> _aj_: wen sighash_group
+13:24:58 <remyers[m]> with annex anything is possible right?
+13:27:13 <remyers[m]> if each party had a fee paying input is signed with APOAS then perhaps you wouldn't have to pre-allocate fees.. 🤔
+13:37:14 <instagibbs> anchor outputs of size 0 for each update, standardness rules require sweeping, handwave handwave, package relay
+14:38:50 <_aj_> instagibbs: you don't need anchor outputs with sighash_group since you can add your own inputs/outputs already
+14:39:13 <instagibbs> _aj_, I'm not assuming another consensus change 
+14:39:27 <instagibbs> but it's a bad idea :)
+14:39:55 <_aj_> instagibbs: oh, i thought you were replying to "wen sighash_group"
+14:40:17 <jeremyrubin> instagibbs that would help if we had a must spend 0 sat package relay rule 
+14:40:32 <instagibbs> jeremyrubin, yes h/t your email, but ?I think it doesn't work still for this application
+14:40:49 <instagibbs> you'd have two anchors that would both have to be pre-swept(?)
+14:41:07 <jeremyrubin> I think the best path, and sorry that it's my concept this isn't the motive here, is something like sponsors + eltoo 
+14:41:39 <jeremyrubin> Because then you can externally do a tx that  cannot pin the main eltoo tx body
+14:43:04 <_aj_> you're assuming adding sponsors doesn't introduce new pinning vectors, and i expect it would...
+14:44:15 <jeremyrubin> Worth analyzing
+14:44:44 <jeremyrubin> Do you think it's impossible to make a secure version of a sponsor like thing?
+14:47:59 <instagibbs> seems like our non-spherical mempool may include some surprises for any proposal at this point
+14:48:14 <_aj_> i don't think there's anything much fundamentally different between sponsors and sighash_group, except that one has a tx boundary and the other a block boundary
+14:49:22 <jeremyrubin> The issue here is that the tx boundary is kinda important, since it means that the parent txn is fixed in the mempool and bumps are external to that 
+14:49:35 <jeremyrubin> Whereas with group you need to replace the parent 
+14:50:36 <_aj_> txs aren't fixed in the mempool any more than packages are fixed in the mempool
+14:50:38 <jeremyrubin> Which maleates all other descendants, and also makes the logic of bundling rebundling something miners would need code to do 
+14:50:48 <jeremyrubin> Fixed maybe the wrong word. 
+14:51:03 <jeremyrubin> The same literal txn may stay in the mempool
+14:51:15 <jeremyrubin> Whereas with group any time there's a bump it's now a diff txn
+14:51:30 <jeremyrubin> So you trigger replacement rules too
+14:51:32 <_aj_> sure, the same is true of rbf in general
+14:52:04 <_aj_> so anytime you bump a tx that's been sponsored, you unsponsor all the other txs that were sponsored
+14:52:17 <jeremyrubin> What?
+14:53:34 <jeremyrubin> Ah are you assuming multi sponsors
+14:53:48 <jeremyrubin> The proposal I put out for it is limited to single sponsor 
+14:54:23 <jeremyrubin> instagibbs make the mempool spherical plz
+14:54:34 <instagibbs> jeremyrubin, your lips to god's ears
+14:55:13 <_aj_> single sponsor? tx Y can only sponsor a single tx X?
+14:55:15 * jeremyrubin whispers I want a vacation and 2 more wishes 
+14:55:37 <jeremyrubin> _aj_: yep 👍
+14:55:52 <instagibbs> I'd have to re-read yet another proposal, but I suspect we could rewrite BIP!25 to let through sighash_group related bumping shenanigans in some limited way too?
+14:56:16 <_aj_> jeremyrubin: gross
+14:56:34 <jeremyrubin> Not for consensus just policy
+14:56:51 <jeremyrubin> If we figure out how to make the mempool work we can expand it 
+14:56:57 <_aj_> jeremyrubin: okay, i'll downgrade to lame
+14:57:14 <instagibbs> step 1: fix mempool step 2: cash in
+14:57:40 <jeremyrubin> As someone who has spent 3 years trying to get even vulns fixed in the mempool, good luck 😂
+14:59:00 <jeremyrubin> My guess is the best way to do this would be to have >1 mempool, which is a big conceptual leap. 
+14:59:21 <jeremyrubin> And have the different mempool have very different rules, but have those rules be uniformly enforced. 
+14:59:37 <jeremyrubin> And let mining code do conflict resolution and optimization
+15:01:35 <jeremyrubin> The current approach of 1 mempool with various carve outs and exceptions is sorta very bad, it should be one way in, two ways out.
+15:02:04 <jeremyrubin> But maybe a separate discussion
+15:02:58 <jeremyrubin> I'm very non bullish on us figuring out better mempool is all you need to know, we need more tactical SMEs ;)
+15:03:30 <jeremyrubin> I was hoping the chaincode research was going to focus on this, but they went more in the profit angle 
+22:39:38 <ariard> re-eltoo + pinning, i still hope concerns go away if we move to replace-by-ancestor-score :)

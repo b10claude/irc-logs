@@ -1,0 +1,55 @@
+01:44 <sipa> proofofkeags: hmm, where do you see that d:X is z? that seems very wrong
+01:44 <sipa> it starts with a DUP, so it's definitely expecting at least one element on the stack.
+05:49 <sanket1729> I just realized that the current musig2 API might be insufficient we want to PSBT musig support with two separate rounds. One round where we send public nonces and another round where we sign
+05:55 <sanket1729> AFAIU, bitcoin core wallet RPCs cannot maintain sessions. That is they cannot store the secret nonces in memory till the next RPC call for musig signing
+05:57 <sanket1729> Oh, the context here is that serialization/parsing of secret nonces is (deliberately) not supported.
+07:24 <jeremyrubin> sanket1729: it's not an issue IMO because you can store in the PSBT an encyrpted field for yourself
+07:24 <jeremyrubin> you would encrypt and sign of course in a way that is binding to the instance
+12:48 <sipa> jeremyrubin: That's not sufficient. You need a way to invalidate it after signing with it.
+12:49 <sipa> So you need some form of permanent incorruptible storage within control of the signer that remembers which nonces have been produced but haven't been used for signing.
+15:29 <jeremyrubin> You cant bind it to the specific transaction / inputs you're signing on?
+15:29 <sipa> Not without MuSig-DN.
+15:31 <sipa> You either need fresh randomness for every signing attempt, or at least an incorruptible counter (which could be used to construct a non-rewindable RNG... e.g. H(privkey || counter++)).
+15:32 <sipa> And you need to remember which randomness/counter values you've haven't constructed a (partial) signature for already.
+15:38 <sipa> With MuSig-DN you can avoid having signer state entirely, but it comes at an enormous cost (1000x CPU...).
+18:09 <jeremyrubin> it seems OK for a node signer (e.g. core) to generate fresh entropy for signing attempts v.s. requiring a log of all active and past sessions
+18:09 <sipa> you always need the log
+18:10 <sipa> unless you use MuSig-DN
+18:10 <sipa> it doesn't need all previous sessions though; just the current ones
+18:11 <sipa> and it could just be kept in memory - if restarted, you just lose all ongoing sessions then
+18:11 <jeremyrubin> why can't I store the sessions as encrypted blobs in the PSBTs
+18:11 <sipa> because the other parties can replay those
+18:11 <sipa> if you don't have memory
+18:12 <jeremyrubin> so if the sessions are replayed, and i use fresh entropy, i might double sign?
+18:12 <jeremyrubin> and then lead to key leak?
+18:12 <sipa> you generate the entropy during the first round; you use it during the second
+18:12 <sipa> if you perform two second rounds with the same entropy, you leak your private key
+18:12 <jeremyrubin> gotcha
+18:13 <jeremyrubin> i think it might be helpful to talk about it not as entropy but a bound Nonce
+18:13 <jeremyrubin> since just 'entropy' can be stretched uniquely per-round
+18:13 <jeremyrubin> e.g. H(seed || H(all the info at this round))
+18:13 <sipa> that's fair; entropy isn't really the right term here either, as we only need computational unpredictability, not information-theoretical one
+18:14 <sipa> like you can generate it with a CSPRNG, which doesn't increase entropy
+18:14 <jeremyrubin> yeah, so when you say entropy is selected in the first round, you mean that a nonce is comitted to to be used in the 2nd
+18:15 <jeremyrubin> and we can't re-randomize at that point based on all the data we see in the 2nd round
+18:15 <sipa> right
+18:15 <jeremyrubin> so we need some sort of session state.
+18:15 <darosior> Arg i'm confused again. We state on the website 'The fact that non-"d" expressions cannot be dissatisfied in valid witnesses rules out the usage of the non-canonical and_v dissatisfaction'. But and_v *can* be dissatisfied in a valid witness?
+18:16 <jeremyrubin> i guess we're very OT for miniscript :p 
+18:16 <sipa> Maybe "cannot" is too strong. We cannot *rely* on non-d expressions ever being dissatisfied, because such dissatisfaction may not be available to any subset of signers.
+18:17 <sipa> And as a result, no output from the miniscript satisfaction algorithm will ever dissatisfy a non-d expression.
+18:17 <sipa> But that doesn't mean that there exist no circumstances under which it may be possible to construct a dissatisfaction at all.
+18:17 <darosior> Right, it's only for the static analysis. Thanks!
+18:19 <jeremyrubin> sipa: one nice thing we could do would be to have the session state stored as just a hash and keep it in the PSBT still, if we're just worried about e.g. HSMs having to non volatile store some data. but as they stay, if you can non volatily store one bit, you can store them all
+18:19 <jeremyrubin> (clarification: store the blob in the psbt encrypted, just keep a commitment to it in the HSM)
+18:20 <sipa> Yeah, I think we considered approaches like that at some point, but I think in many cases the state that needs to be stored is actually smaller than a hash :)
+18:20 <sipa> (it can just be a counter)
+18:21 <sipa> e.g. if you only ever allow one parallel session, you need (a) a non-decrementable counter and (b) a boolean whether the last current counter value has been signed for already
+18:23 <jeremyrubin> sipa: advantages of a hash tho are that if e.g. your counter gets corrupted you *definitely* end up reusing entropy 
+18:23 <jeremyrubin> whereas w/ a hash you only reuse if someone actually tries to attack by replaying a session
+18:23 <sipa> i'm not sure i like that argument :)
+18:24 <sipa> philosophically
+18:24 <jeremyrubin> so maybe a CSRNG where you feed in all past sessions for uniqueness
+18:24 <sipa> if something is so broken that it is trivially expoitable, i'd rather have it fail is a very obvious way
+18:25 <jeremyrubin> sipa: 'oh no, these bits of my nv memory got fried by cosmic rays and now always start at 0'
+18:25 <jeremyrubin> :)

@@ -1,0 +1,76 @@
+01:01:24 <rusty> bitconner: hmm, can you give me some node ids you control and I'll connect my test node to see if we can get both sides of the sync error?
+01:01:45 <rusty> (BTW, updated the PR with details, since I reproduced yay!0
+01:05:21 <bitconner> rusty: success!! sure i'll dm them to you and take a look at the updated r
+01:05:24 <bitconner> pr
+01:06:10 <rusty> bitconner: interestingly, they seem to have recovered after a few minutes, which is weird.  Checking to see if I lost any channels now..
+01:07:45 <bitconner> also to clarify, you want testnet or mainnet nodeid?
+01:07:59 <rusty> bitconner: this is my mainnet node...
+01:08:08 <bitconner> awesome, coming right up
+01:11:48 <rusty> Confirmed, all channels now live and in state normal, no lossage at all.
+01:12:58 <rusty> bitconner: funded... once it's confirmed I'll force a reconnect see if we can get it upset.
+01:14:10 <bitconner> *it's working*
+01:14:30 <bitconner> gonna crank up my logs
+02:15:28 <bitconner> rusty: one more conf!
+02:25:56 <rusty> bitconner: disconnecting...
+02:27:05 <rusty> bitconner: hmm, no sync error.  OK, restarting node entirely.
+02:27:30 <bitconner> yep all good on this end
+02:31:51 <ghost43> just saw this mail: https://lists.linuxfoundation.org/pipermail/lightning-dev/2019-July/002093.html -- what is the simple heuristic Electrum could support? maybe I am missing something :)
+02:36:48 <bitconner> that one also looks clean
+02:37:14 <rusty> bitconner: hmm, this is weird.  Any idea what lnd version lnbig is running?
+02:37:44 <rusty> bitconner: GOT IT
+02:38:42 <bitconner> yep!
+02:38:57 <rusty> Weird delay though...
+02:39:23 <bitconner> Failing link: unable to synchronize channel states: didn't receive ChannelReestablish before deadline
+02:39:57 <bitconner> so we do send sync error if we don't receive it promptly, hmm
+02:40:34 <rusty> bitconner: weird... sent at 2019-07-31T02:36:57.115Z, then announcement_signatures at 2019-07-31T02:37:01.243Z, 
+02:41:31 <rusty> Like, it's literally the first thing we sent you after INIT.  (Well, there may be gossip msgs in there which we don't log by default)
+02:43:18 <bitconner> so i see us receiving it, but much later
+02:43:27 <bitconner> let me get some timestamps
+02:44:11 <rusty> Hmm, valgrind slows things down, but you're not behind a massive surge of gossip or anything that I know of.
+02:45:31 * rusty checks when we actually log that msg...
+02:45:43 <bitconner> 2019-07-31 02:35:58.066 [DBG] PEER: Sending ChannelReestablish
+02:45:49 <bitconner> 2019-07-31 02:36:28.170 [DBG] PEER: Sending Error
+02:45:55 <bitconner> 2019-07-31 02:36:48.337 [DBG] PEER: Received ChannelReestablish
+02:46:01 <bitconner> 2019-07-31 02:36:50.457 [DBG] PEER: Received AnnounceSignatures
+02:46:05 <bitconner> 2019-07-31 02:36:50.461 [DBG] PEER: Sending ChannelAnnouncement
+02:46:22 <bitconner> so i got your channel reest about 50s after connection
+02:47:19 <bitconner> s/connection/sending
+02:49:15 <rusty> 2019-07-31T02:36:22.526Z Peer has reconnected, state CHANNELD_NORMAL... 2019-07-31T02:36:57.115Z  peer_out WIRE_CHANNEL_REESTABLISH
+02:49:56 <rusty> So yes, we have > 30 seconds between the two events here as well.
+02:51:20 <rusty> fork and exec under valgrind is *slow*, especially as after restart we often end up connecting to all the peers at once.
+02:52:16 <rusty> And one of my two vcpus is nailed to the wall with gossip processing, because we still ask for the last 24 hours of gossip from three peers.
+02:52:50 <bitconner> currently our timer for giving up on a channel is 30s if we don't receive a channel reestablish, so that explains how we can repro
+02:53:22 <rusty> bitconner: Yeah, I bet the user who saw 40 (!) channel closes at once was hitting a similar issue.  Stampeding herd on restart.
+02:53:59 <bitconner> could probably bump that on our end
+02:54:12 <bitconner> don't think it would hurt
+02:54:48 <rusty> bitconner: we need soft errors for this kind of thing, TBH.  At the moment you can really only close connection for these cases, but that's a bit rude.
+02:54:56 <bitconner> we ended up adding a flag for big nodes that will stagger the reconnects across 30s to prevent resource contention on startup
+02:55:22 <rusty> bitconner: was just about to suggest the same kind of thing.
+02:56:05 <bitconner> rusty: yeah we could probably be returning a more descriptive error there as well, e.g. failed to receive reestablish promptly
+02:56:30 <bitconner> we don't close the connection because there could be other channels open at the time that did succeed in getting a reest
+02:56:34 <rusty> bitconner: please leave the string "sync error" in there, as that's literally what we search for in our workaround :)
+02:56:45 <bitconner> rusty: copy that :)
+02:56:48 <rusty> bitconner: yeah, hence the idea of a soft error.
+02:57:08 <bitconner> iirc roasbeef has a proposal in the works for error codes
+02:57:43 <rusty> Yeah, that's more for end-to-end errors, this is kinda simpler.  Select the next unused even code, make it a soft erorr.  Old clients will hangup confused when that happens.
+02:57:54 <bitconner> crossing my fingers that this has been the issue and not some weird disagreement on commitment points...
+02:58:53 <rusty> bitconner: yeah, it made me write protocol tests for all the reconnect & retransmission cases when I first saw this bug!  But that didn't explain why so many nodes returned it at once, and this does.
+02:59:42 * bitconner gets champagne glasses
+03:00:08 <bitconner> looking rn through past prs to see why 30s was chosen
+03:00:13 <rusty> Nice, it's a relief that the network isn't going to bifircate over this...
+03:04:55 <bitconner> indeed, we haz interop!
+03:05:25 <bitconner> couldn't find anyting about why 30s, will make a pr to bump that to be more tolerant of this initial start up case
+03:15:42 <rusty> bitconner: I'm going to randomize our start times, add a second per peer.  But I'm going to run my node without valgrind and just see where it's taking the time first.
+03:19:17 <bitconner> nice!
+03:19:41 <bitconner> fwiw we found it useful to let the first n=10 go through undelayed to ensure that _some_ connectivity is establishied quickly
+03:20:31 <bitconner> 7db232ea7 [increase-reest-timeout] htlcswitch/link: tHiS sHoUlD bE hIgH eNoUgH  
+03:20:45 <rusty> bitconner: yeah, I think that's wise.
+03:21:15 <rusty> bitconner: I promise after the 0.7.2 release, I'll do something sensible with gossip, too.
+03:21:50 <rusty> Then we can change the filter semantics.
+03:23:41 <bitconner> sounds good to me :) it's also a catch-22 since atm there isn't a great way to request node_announcements
+03:24:00 <bitconner> but down the road hopefully it's all inv/request based instead of dumped
+03:26:02 <rusty> bitconner: yeah, my plan is that if we see a channel_update for an unknown channel, we ask for a range of scids around that block.  If we see more we don't know, we start asking for wider and wider ranges.  This should work OK since we cache deleted ids already.
+03:26:36 <rusty> Obv if we're starting up first time we'll simply ask for everything, though.
+03:31:17 <bitconner> rusty: that makes sense to me. at some point we started forcing a full sync using query_channel_range before setting a gossip timestamp with any peer. if you've already synced, it's a noop, but if you haven't you'll get everything. then the filters always set start=now
+03:37:55 <bitconner> rusty: if we had spontaneous payments i would send you some sats for all those DO bills :P
+03:41:42 <roasbeef> ooo, nice work y'all! happy to get to the botton of that  

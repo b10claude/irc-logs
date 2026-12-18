@@ -1,0 +1,685 @@
+00:00:07 <swainsson> Painful to drive, but at least there is no time difference!
+00:00:13 <sipa> yeah
+00:00:21 <swainsson> I'm curious about a comment I read somewhere about moving away from Berkeley database, didn't see any further remarks about it anywhere, wondering if anyone could explain briefly.
+00:00:39 <sipa> sure>
+00:00:49 <sipa> (if you can cite the comment...)
+00:01:54 <swainsson> https://github.com/gavinandresen/bitcointools "These tools are becoming obsolete as we move away from using Berkeley DB in Bitcoin-Qt/bitcoind."
+00:02:20 <sipa> yes, 0.8 will use a new database layout, built on LevelDB
+00:02:24 <sipa> instead of BDB
+00:02:56 <sipa> gmaxwell: what to do with a dirty cache entry that is collided with?
+00:03:41 <sipa> gmaxwell: you can't just write it to the backend database (as that must be done atomically with all changes together), and you can't just move it to a queue of future writes, as that will make re-reads returns the old value
+00:03:57 <sipa> so you need to deal with reading back collided entries anyway
+00:04:39 <swainsson> How soon is that may I ask?  Just to get some dirt under the fingernails I was thinking of messing around with gavin's tools but if the levelDB is around the corner perhaps that' s not worth spending time on ..
+00:05:00 <sipa> a few weeks at least
+00:05:50 <sipa> swainsson: actually, i explained you part of the new database system in the Kex :)
+00:07:39 <cosurgi> ;;bc,stats
+00:07:41 <cosurgi> ;bc,stats
+00:07:41 <gribble> Current Blocks: 215478 | Current Difficulty: 2979636.6169381 | Next Difficulty At Block: 215711 | Next Difficulty In: 233 blocks | Next Difficulty In About: 1 day, 12 hours, 34 minutes, and 5 seconds | Next Difficulty Estimate: 3236645.20832965 | Estimated Percent Change: 8.62550117456
+00:07:53 <swainsson> Will the data schema (if that's the word for it) change materially ? You may have, but I was very new to it then and didn't know much c++ ... !!! It was like an ancient greek text to me, you gave me a synopsis and now I can at least spell some of the words!
+00:08:03 <gmaxwell> sipa: darn, didn't think about dirty entries.
+00:08:27 <sipa> swainsson: yes, very much
+00:08:44 <sipa> it's not comparable to what was stored in the BDB databases
+00:09:22 <swainsson> Ok, so I'll leave Gavin's tools alone ...
+00:11:41 <swainsson> Sipa and others: I'll leave you guys to your discussion for the time being. Thanks Sipa! Over and out!
+00:11:53 <sipa> no need to leave!
+00:11:55 <sipa> dang...
+00:13:58 <sipa> gmaxwell: i've pretty much thought it out, with a map whose values contain pointers to eachother to form 3 doubly-linked lists (one dirty, one nondirty, and one 'deleted')
+00:14:21 <sipa> gmaxwell: but haven't gotten to implementing it yet
+00:51:25 <BlueMatt> ok...so major issue with how the bloom filters are matched...we (well...ok I) hugely underestimated how quickly the bloom filter fp rate would balloon as soon as download starts and you get the first few false positives which add the tx hash to the filter....
+00:51:25 <BlueMatt> it kinda starts reaching 100% fp rate within a few thousand blocks
+00:51:25 <BlueMatt> (of inital blocks, so almost entirely 1 tx/block)
+00:52:56 <sipa> that's bad news
+00:53:24 <sipa> so it means clients are essentially required to track the size of the remote filter, and reset the bloom filter occasionally
+00:54:11 <sipa> maybe clients can ask to receive a special message when a certain expect fp% is reached in the filter?
+00:54:47 <sipa> i hate adding even more p2p messages though
+01:08:55 <BlueMatt> I was thinking of re-sending the filter every N blocks (say, 2000)
+01:08:55 <BlueMatt> its ugly, but its simple
+01:08:55 <BlueMatt> and its not expensive
+01:08:55 <BlueMatt> (other issue, bitcoinj-specific: I believe it wont take txn which are not standard types, so the auto-add stuff doesnt really effect bitcoinj clients, which will resend the exact same filter...)
+01:09:08 <BlueMatt> having the "server" keep track of # elements added to the filter since receiving it seems ok...though I agree adding yet another message is a pain
+01:12:23 <sipa> the client cannot be expected to make a good guess about the speed at which the server-side filter is degrading
+01:12:28 <sipa> while the server knows exactly
+01:12:35 <BlueMatt> the client does too
+01:12:47 <BlueMatt> for each txn it receives, it knows the server added one item
+01:12:49 <BlueMatt> (or is it 2?)
+01:13:00 <sipa> one, iirc
+01:13:09 <sipa> ok; that's true
+01:14:02 <sipa> the server knows slightly better (=the % of bits set in the filter), but assuming no collision attack against the hash functions, the client does indeed have a very good estimate
+01:15:17 <BlueMatt> not quite, the client actually knows better (you can only accurately calculate fp rate if you know the exact # elements)
+01:15:44 <BlueMatt> still...its kinda ugly to just re-send the filter every N blocks....
+01:16:21 <BlueMatt> i was hoping to point it out and have someone point out the obvious solution (tm) to which i would facepalm and go implement
+01:17:48 <gmaxwell> BlueMatt: sending negative bits sometimes perhaps?
+01:20:04 <BlueMatt> gmaxwell: sounds tricky to implement without giving away which txn were fp, though same is true of resending a filter (in the non-bitcoinj case) as resending would probably mean giving away exactly which txn were fp
+01:20:08 <BlueMatt> or at least most of them
+01:20:30 <BlueMatt> (the case where a client actually uses weird tx types and has to keep the auto-added objects)
+01:22:08 <sipa> bitcoinj needs the auto-added objects too, no?
+01:22:26 <sipa> how would you detect spends of wallet outputs otherwise?
+01:23:18 * jgarzik_ reads scrollback
+01:23:29 <jgarzik_> false positives are automatically added?
+01:23:53 <jgarzik> seems odd
+01:23:54 <sipa> the server has no way to know they are false, so ues
+01:23:57 <sipa> *yes
+01:24:32 <BlueMatt> in spend-to-pubkey case it does, true...
+01:24:40 <jgarzik> Seems like the server should just send whatever matches the filter, but not touch the filter without client input?
+01:24:59 <sipa> jgarzik: so the client would need to ask the server to update the filter after every single match?
+01:25:11 <sipa> that would add a ton of latency to syncing
+01:25:12 <BlueMatt> jgarzik: adds outpoints automatically if the output matches so that you dont have to re-send filter in the case of pay-to-pubkey
+01:25:16 <jgarzik> sipa: if it matched, why would the filter need to be update?
+01:25:20 <jgarzik> *updated
+01:25:32 <sipa> jgarzik: so you can detect transactions which spend its outputs
+01:26:06 <sipa> BlueMatt: but isn't that the main cause of the fp blowup... this process happens recursively
+01:26:18 <jgarzik> yep. it's not the huge penalty implied, if the client handles it
+01:26:19 <sipa> if you add the outputs of every matched transaction
+01:26:35 <BlueMatt> sipa: yes
+01:26:37 <jgarzik> and that leaves server logic nice and tidy
+01:26:45 <BlueMatt> sipa: wait...no
+01:27:01 <jgarzik> satoshidice is the only user that will care about added latency
+01:27:02 <BlueMatt> sipa: it adds outpoints of outputs that match, not txn that match or inputs that spend a matched outpoint
+01:27:07 <jgarzik> everyone else is just too small
+01:27:26 <BlueMatt> jgarzik: where were you when this was discussed thoroughly 6 months ago?
+01:27:33 <BlueMatt> :)
+01:28:30 <jgarzik> KISS.  The latency is not a problem.
+01:35:11 <BlueMatt> landing, Ill bbl, maybe tomorrow
+01:35:40 <sipa> jgarzik: if you need to add outpoints yourself, you can't do a "send me blocks 5000-6000" in one request
+01:36:08 <sipa> jgarzik: it means you have to ask for one block, see if it matches anything that causes you to need to add something to the filter, ask for the same block again, ...
+01:39:02 <gmaxwell> jgarzik: its not just a latency issue, you'll miss transactions you wanted and didn't know you wanted.
+01:39:26 <sipa> jgarzik: in case of standard transactions, that isn't really a problem, as you don't need the outpoints to be added in the first place
+01:40:19 <sipa> but in the general case, as soon as you have one single pay-to-pubkey you want to match on, you need to update your filter continuously and re-request blocks all the time
+01:40:33 <sipa> unless the server adds the outpoints automatically to the filter in-loop
+01:42:59 <sipa> i wonder if a trick like: try to match output scripts, and also "_" + output script, and only add the outpoint automatically if the _ version matched
+01:43:30 <sipa> *data element of output script
+01:44:45 <maaku> anyone know of a sql backing store for bitcoinj?
+02:22:19 <MC1984> has anyone tried an IBD without the checkpoints
+02:24:17 <MC1984> with full verification from block 0
+02:24:38 <MC1984> seeing as the checkpoints are sort of just your opinion mans
+02:25:01 <andytoshi> no, but i bet it wouldn't be terrible
+02:25:08 <andytoshi> the huge blocks started fairly recently
+02:25:44 <MC1984> is there any way to try it with satoshi
+02:27:22 <andytoshi> checkpoints.cpp
+02:27:55 <andytoshi> just comment out all of the checkpoints
+02:28:21 <MC1984> .............wat
+02:28:54 <andytoshi> there is a big list in src/checkpoint.cpp that looks like
+02:28:57 <andytoshi>         ( 11111, uint256("0x0000000069e244f73d78e8fd29ba2fd2ed618bd6fa2ee92559f542fdb26e7c1d"))
+02:28:58 <andytoshi>         ( 33333, uint256("0x000000002dd5588a74784eaa7ab0507a18ad16a236e7b1ce69f00d7ddfb5d0a6"))
+02:29:10 <andytoshi> and so forth..you can definitely remove all but the first one
+02:29:17 <andytoshi> i'm not sure how to just give it an empty list
+02:30:22 <MC1984> maybe i could do that but i couldnt build it
+02:31:07 <andytoshi> if you're using linux 64, i could build you one
+02:31:17 <andytoshi> of course, you'd be trusting me
+02:31:28 <MC1984> windows
+02:31:39 <andytoshi> oh, sorry
+02:32:02 <MC1984> sok
+02:34:05 <MC1984> wow spvclient syncs the whole chain within minutes
+02:34:18 <MC1984> well the headers part of it anyway
+02:34:27 <MC1984> i wish real bitcoin was like that :/
+02:40:06 <sipa> MC1984: -nocheckpoints
+02:41:50 <MC1984> cool :)
+02:42:27 <MC1984> is there a list of arguments somewhere?
+02:42:41 <MC1984> inb4 bitcointalk.org
+02:43:41 <gmaxwell> MC1984: the help output ... --help
+02:45:49 <MC1984> theres no checkpoints on testnet anyway right
+02:50:32 <gmaxwell> no so
+02:50:36 <gmaxwell> er not
+03:04:33 <jgarzik> gmaxwell: https://github.com/tlhunter/node-news-daemon  Another Daemon fan.
+03:04:40 <jgarzik> nothing bitcoin related
+03:05:06 <SomeoneWeird> another node fan
+03:07:22 <MC1984> satoshi wont even relay zero fee txn? wtf
+03:09:50 <gmaxwell> MC1984: what the heck are you talking about?
+03:10:01 <gmaxwell> MC1984: it relays things that meet the anti-DOS rules.
+03:10:13 <gmaxwell> Some free transactions do, some do not.
+03:10:25 <gmaxwell> Without this restriction and dipstick with a shellscript could knock out the network.
+03:10:29 <MC1984> oh yeah
+03:10:44 <MC1984> whats the minimum btc to qualify for free txn
+03:11:43 <MC1984> wait im talking shit
+03:11:54 <MC1984> i dont know what the dos rules are
+03:13:19 <SomeoneWeird> lol
+03:14:49 <jgarzik> MC1984: it is more complicated than just minimum BTC.  priority includes details like coin age -- thus punishing people trying to resend the same coin(s) over and over again
+03:16:47 <SomeoneWeird> that's neat
+04:03:43 <BTCOxygen> <@jgarzik> MC1984: it is more complicated than just minimum BTC.  priority includes details like coin age -- thus punishing people trying to resend the same coin(s) over and over again
+04:03:50 <BTCOxygen> ^^^^ Any wiki links?
+04:04:12 <gmaxwell> https://en.bitcoin.it/wiki/Transaction_fees#Rules_for_calculating_minimum_fees
+04:04:58 <BTCOxygen> gmaxwell: Thanks
+04:05:28 <gmaxwell> like all things on that wiki— I can't promise that it's completely accurate or current.
+04:06:57 <BTCOxygen> gmaxwell: seriously?
+04:07:03 <BTCOxygen> LOL
+04:07:52 <gmaxwell> What? this isn't a surprising statement. There is a lot of editing by clueless people there, anyone can edit it and many people do. Clueful people don't need to consult the pages often.
+04:07:59 <nanotube> it's a wiki that "anyone can edit", what do you expect? :)
+04:08:20 <gmaxwell> The stuff I _know_ is wrong I usually fix... but that still leaves a bunch of stuff I haven't looked at (recently)
+04:08:57 <Adifex> sorry, I just joined—which wiki?
+04:09:39 <gmaxwell> bitcoin.it
+04:09:44 <kuzetsa> heh
+04:10:04 <gmaxwell> It's find and helpful, I don't dislike it. I was just pointing out that by providing the URL it doesn't mean I'd checked the page for accuracy.
+04:10:06 <Adifex> lol
+04:10:22 <SomeoneWeird> so is 500kb still the max blocksize?
+04:10:53 <kuzetsa> gmaxwell: well... can you confirm? Is the method for calculating fees based on age of coins correct? (sum the coins in base units multiplied by their respective ages and divide by whatever it was)
+04:11:09 <Graet> ;;seen jine
+04:11:09 <gribble> jine was last seen in #bitcoin-dev 3 days, 21 hours, 48 minutes, and 2 seconds ago: <jine> paybitcoin: Need more testnet coins, just tell me. :)
+04:11:10 <SomeoneWeird> "priority = sum(input_value_in_base_units * input_age)/size_in_bytes"
+04:11:11 <kuzetsa> like... the size of the transaction and some sort of constant
+04:11:17 <kuzetsa> yeah, that.
+04:11:52 <kuzetsa> gmaxwell: it looks about right, but I haven't reviewed the source in a while.
+04:11:54 <gmaxwell> yes, priority = sum(input_value_in_base_units * input_confirms)/tx_size_in_bytes  is correct
+04:12:20 <gmaxwell> SomeoneWeird: blocksizes don't have much to do with minimum fees for relaying.
+04:12:25 <gmaxwell> s/much/any/
+04:12:41 <SomeoneWeird> yeah, but still, is it? :P
+04:12:46 * gmaxwell dreds opening the page to see what confusion it spreads
+04:12:57 <gmaxwell> ugh.
+04:13:05 <gmaxwell> yes, of course, the page inspires confusion.
+04:13:16 <SomeoneWeird> heh
+04:13:20 <BTCOxygen> heh
+04:13:34 <SomeoneWeird> heh
+04:13:36 <BTCOxygen> gmaxwell: Edits Welcome
+04:13:44 <MC1984> Current default rules for the original Bitcoin client (Bitcoin 0.3.23):
+04:13:45 <MC1984> um
+04:13:48 <gmaxwell> SomeoneWeird: the blocksize target is 250k now.
+04:13:57 <SomeoneWeird> right
+04:14:29 <BTCOxygen> gmaxwell: I guess that page needs some editing
+04:15:03 <gmaxwell> but that doesn't really have anything to do with the fees, unlike the page seems to suggest... simply because the mining and relay rules are very different and the mining rules are stateful, so even if the 'current' block is very full the next one probably isn't.
+04:15:45 <SomeoneWeird> right
+04:16:10 <gmaxwell> (and in no case does the state of other transactions/blocks now influence what the client imposes as a minimum on transactions)
+04:25:33 <BTCOxygen> gmaxwell: How much time can i expect a 3678 byte transaction to take ?
+04:25:42 <BTCOxygen> *I
+04:27:14 <gmaxwell> -ENOTENOUGHDATA
+04:29:28 <BTCOxygen> gmaxwell: Does blockchain.info shows the tx priority like (500000000 * 10 + 200000000 * 3) / 500 = 11,800,000 ?
+04:30:15 * gmaxwell looks around for the phantom gmaxwell' that has anything at all to do with blockchain.info
+04:31:19 <gmaxwell> BTCOxygen: dunno why you're asking me that— as far as I know blockchain.info doesn't even let you see what inputs a transaction is spending, much less the resulting priority.
+04:32:58 <BTCOxygen> gmaxwell: It does show you the inputs you spend
+04:34:12 <gmaxwell> http://blockchain.info/tx/95508c9e7d88e244aa6f4dc52d934f729ffe1aa92111c9a5188ee14d88569cdf < where?
+04:34:43 <MC1984> how many testnet nodes are there
+04:34:52 <MC1984> this ones been open over an hour with nothing
+04:35:19 <gmaxwell> MC1984: plenty. have you manually disabled IRC or something?
+04:35:42 <MC1984> no but
+04:35:44 <MC1984> 2013-01-07 04:11:46 IRC connect failed
+04:35:46 <MC1984> wut
+04:36:24 <gmaxwell> welp thats why
+04:36:37 <MC1984> 0 addresses found from DNS seeds
+04:36:38 <MC1984> wut
+04:37:31 <gmaxwell> There is no dnsseed in testnet.
+04:37:44 <gmaxwell> You must have IRC to find your initial peers, or provide one manually.
+04:37:51 <MC1984> lawd
+04:38:07 <MC1984> how do i fix the irc method then
+04:38:31 <gmaxwell> no clue, I have no idea why it's not working— is there some connectivity difference why outbound port 6667 would be blocked?
+04:40:09 <BTCOxygen> gmaxwell: http://blockchain.info/tx/95508c9e7d88e244aa6f4dc52d934f729ffe1aa92111c9a5188ee14d88569cdf?show_adv=true
+04:41:00 <gmaxwell> I still don't see them. Which transaction IDs and vout indexes is that transaction spending?
+04:41:37 <gmaxwell> I should have probably picked one with multiple inputs.
+04:41:49 <MC1984> well time for router reset
+04:42:22 <BTCOxygen> gmaxwell: Yeah, that would have been a better example
+04:42:43 * BTCOxygen goes to find a muti-input tx for gmaxwell
+04:43:20 <MC1984> cool i didnt even dc
+04:43:45 <BTCOxygen> gmaxwell: http://blockchain.info/tx/68ae570017f042c5140b83ec2e165eca358932072a2d4d84262394836a6cfa08
+04:44:13 <BTCOxygen> gmaxwell: http://blockchain.info/tx/68ae570017f042c5140b83ec2e165eca358932072a2d4d84262394836a6cfa08?show_adv=true
+04:44:45 <gmaxwell> BTCOxygen: so, okay, again— what txid/vouts are it spending. I don't see it listing any input txids.
+04:47:12 <BTCOxygen> gmaxwell: It does if you click one of those Output links
+04:47:44 <MC1984> wow this is inexplicable
+04:48:02 <BTCOxygen> gmaxwell: http://blockchain.info/tx-index/41848149/0
+04:48:19 <BTCOxygen> First Output link for transaction http://blockchain.info/tx/68ae570017f042c5140b83ec2e165eca358932072a2d4d84262394836a6cfa08?show_adv=true
+04:48:50 <gmaxwell> BTCOxygen: ah, you have to click on them. Well, there you go, you can now calculate the priority yourself.
+04:48:58 <gmaxwell> might have to do a bunch of clicking! :P
+04:49:46 <BTCOxygen> gmaxwell: Any Examples?
+04:49:52 <BTCOxygen> On how
+04:51:21 <gmaxwell> BTCOxygen: for each input, go get the confirmation count, and its value.  and do the aformentioned math.
+04:51:48 <BTCOxygen> gmaxwell: Ok, got it.
+04:52:06 <BTCOxygen> size_in_bytes == ?????
+04:52:14 <BTCOxygen> gmaxwell: ^^
+04:53:08 <gmaxwell> Size 258 (bytes)
+04:53:13 <gmaxwell> on the transaction itself, at the top
+04:53:56 <BTCOxygen> gmaxwell: Oh
+04:54:02 <BTCOxygen> Found It
+04:54:33 <BTCOxygen> gmaxwell: btw, Thanks for the help
+04:57:27 <stealth222> I'm trying to remove dependencies in the satoshi client source - moving it away from everything depending on main.h and init.h
+04:58:00 <stealth222> I've noticed a few things - like the way that main.h is indirectly included many times via wallet.h
+04:59:09 <stealth222> and db.h
+04:59:28 <stealth222> I've managed to remove db.h's dependencies on main by including sync.h and serialize.h explicitly
+05:00:09 <stealth222> but there are a few tricky things about removing wallet and walletdb's dependencies on main and ui_interface
+05:00:29 <andytoshi> stealth222: if you're doing this to speed compilation, note that compilers are really good at this these days
+05:00:38 <stealth222> no, I'm doing this to make the codebase more modular
+05:00:39 <andytoshi> not even opening files that have already been included
+05:00:46 <stealth222> so it's easier to write new applications that reuse the same codebase
+05:00:52 <andytoshi> oh, then excellent
+05:01:35 <stealth222> I'd like to see bitcoind become optimized as a verification/relay agent
+05:01:47 <stealth222> and to create separate apps for wallets and historical databases
+05:01:59 <stealth222> and alerts
+05:03:02 <andytoshi> cool, but does libbitcoin also have that goal? (i don't know)
+05:03:44 <stealth222> yes, but we do need a reference implementation of verification/relay since this is the core of what's needed to keep the network in operation
+05:04:04 <stealth222> and I'd like to see the satoshi client evolve into a streamlined verification/relay agent
+05:04:19 <andytoshi> me too -- it would be nice if init.cpp were readable
+05:04:25 <andytoshi> instead of this AppInit and AppInit2 thing
+05:04:26 <stealth222> lol
+05:04:37 <andytoshi> good luck! sorry to interrupt your question
+05:06:33 <stealth222> I built dependency graphs http://108.60.150.142/bitcoindoc/files.html
+05:07:14 <stealth222> taking a look at http://108.60.150.142/bitcoindoc/net_8cpp.html for example, we see that net.cpp depends on main.h but main.h is included indirectly via wallet.h and db.h
+05:07:16 <gmaxwell> stealth222: hopefully cleaning up some of that speeds up compiles?
+05:07:38 <gmaxwell> oh, er, you're going the _opposite_ direction. bleh.
+05:07:40 <stealth222> gmaxwell: that would be a desirable effect, too. But the main motivation is a more mmodular codebase
+05:08:14 <stealth222> less entangled codebase
+05:08:56 <stealth222> db.h has forward declarations for CWallet and CWalletTx, for instance, but never uses these types
+05:11:10 <stealth222> furthermore, db.h does depend on sync.h and serialize.h, but not really on main.h
+05:12:37 <stealth222> sync.h and serialize.h are easy to isolate since they only depend on external libraries and version.h
+05:13:24 <stealth222> which means that explicit includes of sync.h and serialize.h, removal of the main.h include, and removal of the unused forward declarations would be a good idea :)
+05:13:47 <andytoshi> at first glance, this looks good, but it could become a huge job
+05:13:58 <andytoshi> looking in main.h, there seems to be a lot of stuff that doesn't belong
+05:14:06 <stealth222> it won't be easy - it is a pretty big job
+05:14:13 <stealth222> but it will save a lot of grief later
+05:14:15 <andytoshi> forward dec'l of RegisterWallet, for example, which should be in wallet.h i would think
+05:15:05 <stealth222> so after fixing db.h, I moved onto wallet.h and walletdb.h
+05:15:18 <stealth222> there's an interesting issue here as walletdb defies the enum DBError
+05:15:24 <stealth222> *defines
+05:15:48 <stealth222> so a mutual include fails
+05:16:02 <andytoshi> bleh
+05:16:09 <andytoshi> that's how things end up in main.h ;)
+05:16:40 <stealth222> we could move the DBError enum to a separate include file which is included in both wallet.h and walletdb.h
+05:16:54 <stealth222> not main.h - lol
+05:17:26 <andytoshi> i dunno, making a new file seems like going in the wrong direction
+05:17:48 <andytoshi> honestly, i'd probably throw it into main.h, because enums are cheap
+05:17:50 <stealth222> the other alternative is to either remove wallet.h's dependence on walletdb.h or vice versa
+05:18:18 <stealth222> circular includes can be a pain in the ass
+05:18:26 <andytoshi> how does walletdb.h depend on wallet.h? it seems like walletdb should be strictly lower-level
+05:18:48 <stealth222> agreed. the dependency could probably be eliminated. it's just the use of the CWalletTx class
+05:19:10 <stealth222> CWalletDB::WriteTx
+05:19:20 <andytoshi> can you forward declare it?
+05:19:27 <andytoshi> i'm not sure what the semantics are for reference parameters
+05:20:03 <andytoshi> oh :P it's actually used
+05:21:33 <stealth222> I certainly don't want to use main.h as the place to define shared types, andytoshi
+05:22:12 <andytoshi> fair enough
+05:22:22 <gladoscc> I recall that more readable addresses (eg emails) was one of the things on todo list
+05:22:24 <stealth222> main.h/main.cpp are the core implementation of the verification/block chain management piece
+05:22:37 <gladoscc> why not make a simple protocol for querying an address over http?
+05:22:48 <andytoshi> the Right Thing to Do would be to translate the DBError into a WalletError in wallet.cpp
+05:22:56 <andytoshi> to eliminate the use of the DBErrors enum
+05:23:02 <andytoshi> in wallet.h
+05:23:06 <gladoscc> eg: satoshidice.com:12345/lessthan512 -> 1diceFc2DeE ...
+05:23:31 <stealth222> yeah, probably, andytoshi
+05:23:57 <andytoshi> gladoscc: because that's an invitation to phishing and wrecks the trust model bitcoin is built on
+05:24:24 <andytoshi> stealth222: but of course, then you're losing the information in DBError, or duplicating it in WalletError
+05:24:33 <andytoshi> bleh, C++ can be awful sometimes
+05:24:39 <gladoscc> andytoshi: how?
+05:25:31 <andytoshi> gladoscc: because you've reduced the security inherent in a bitcoin address (it is a hash of a pubkey) to the security of HTTP
+05:25:54 <gladoscc> yes, but if the attacker compromises the HTTP site
+05:26:00 <gladoscc> then they can change the addresses on the page to theirs
+05:26:05 <gladoscc> it would be a client side lookup
+05:26:11 <andytoshi> ...or the attacker runs literally any router between you and the site
+05:26:11 <gladoscc> you enter a URL in bitcoin-qt, it tells you the address.
+05:26:22 <gladoscc> how else is it gonna worK?
+05:26:22 <andytoshi> that's a good point
+05:27:11 <Luke-Jr> gladoscc: there's a mailing list discussion about a new payment protocol
+05:27:40 <Luke-Jr> read that before piping in, IMO
+05:28:02 <andytoshi> gladoscc: there are secure ways to transfer addresses around, and it's dangerous for people to default to using http
+05:28:24 <andytoshi> generally if you are on a payment site, you've got HTTPS and everything going for you, like with traditional payments
+05:29:08 <stealth222> the only places that actually use that DBErrors return value from LoadWallet are init.cpp and test_bitcoin.cpp
+05:29:49 <andytoshi> stealth222: i think that LoadWallet belongs in walletdb.cpp
+05:29:56 <stealth222> yeah
+05:30:00 <andytoshi> it's a very thin wrapper around the CWalletDB constructor
+05:30:17 <andytoshi> that's what i'd do
+05:30:25 <stealth222> agreed
+05:31:46 <stealth222> CWalletDB already has a LoadWallet method
+05:32:08 <andytoshi> haha
+05:32:32 <andytoshi> yuck, it's totally different
+05:33:42 <andytoshi> ...oh, no, the CWallet one is a wrapper of the CWalletDB one
+05:35:25 <stealth222> yeah, it's pretty tricky to disentangle wallet from walletdb
+05:35:59 <andytoshi> i'd like to say, replace pwalletMain = new CWallet("wallet.dat");
+05:36:31 <andytoshi> with pwalletMain = new CWallet (new CWalletDB(), "wallet.dat"); or something
+05:36:51 <andytoshi> but that's ugly and allocates memory that nobody owns
+05:37:24 <stealth222> yeah, I sorta did something similar in pull request 2124 - I created a global structure that owns wallet instances
+05:37:32 <andytoshi> oh, never mind, add a getter in CWallet for the internal CWalletDB, and replace
+05:37:44 <andytoshi> DBErrors nLoadWalletRet = pwalletMain->LoadWallet(fFirstRun);
+05:37:46 <andytoshi> with
+05:37:51 <andytoshi> DBErrors nLoadWalletRet = pwalletMain->GetWalletDB()->LoadWallet(fFirstRun);
+05:38:10 <andytoshi> no, that's gross because you're using a getter then modifying the state with it
+05:38:26 <andytoshi> i dunno, i'm going to bed
+05:38:28 <andytoshi> have fun :)
+05:38:30 <stealth222> lol
+05:38:36 <stealth222> goodnight
+06:29:07 <stealth222> the usage of pchMessageStart is a bad idea :)
+06:29:39 <stealth222> different components, like the database and protocol handlers, should be initialized with a particular set of magic bytes
+06:29:56 <stealth222> and none of them should rely on a global defined in main.cpp
+06:44:17 <gmaxwell> stealth222: having per network magic is handy, it ensures you don't get data from different networks mixed up.. and also using the same one avoids the trouble of finding multiple good values. (ones that are emulation resistant)
+06:44:55 <stealth222> right, hence the ability to initialize the components with different magic bytes depending on network
+06:45:25 <stealth222> that's what I meant
+06:45:50 <stealth222> point is, the different components should not rely on a global variable externed via main.h
+06:47:18 <stealth222> for instance, the CAddrDB class could have a private member set to this in its constructor
+07:22:23 <stealth222> separating all these pieces out will also make unit testing a whole heck of a lot simpler
+07:30:19 <stealth222> I removed dependencies of db.cpp on main.h: http://108.60.150.142/bitcoindoc/dependencycleanup/html/db_8cpp.html
+07:31:25 <stealth222> here's what the graph used to look like: http://108.60.150.142/bitcoindoc/html/db_8cpp.html
+07:39:25 <gmaxwell> stealth222: you just broke testnet with that patch, congrats. :P
+07:39:38 <stealth222> did I?
+07:39:57 <gmaxwell> It has a different version string.
+07:40:05 <stealth222> I know - it gets initialized
+07:40:32 <stealth222> look in init.cpp line 901
+07:40:37 <gmaxwell> Ah— then why give it a default value? the string shouldn't be repeated in the code.
+07:40:53 <stealth222> I could remove the default value
+07:42:34 <stealth222> now it gets initialized to 0x00000000
+08:05:06 <stealth222> why is the pull-tester giving me this error? util.cpp:955:46: error: 'struct boost::filesystem::basic_path<std::basic_string<char>, boost::filesystem::path_traits>::string_type' has no member named 'string'
+08:05:22 <stealth222> for pull request 2124
+08:05:36 <stealth222> it builds fine on my systems
+08:05:40 <stealth222> differences in boost library?
+08:06:15 <stealth222> I see a string method here: http://www.boost.org/doc/libs/1_52_0/boost/filesystem/path.hpp
+08:19:36 <sipa> stealth222: there is boost filesystem v2 and v3, and they are incompatible
+08:19:55 <stealth222> argh
+08:20:05 <stealth222> so how to fix that?
+08:20:28 <sipa> check how to do what you want in the old codr
+08:20:49 <sipa> and either use something that works in both
+08:21:01 <sipa> or use an #ifdef...
+08:22:46 <sipa> btw, calling rpcconvert from inside an rpc method is wrong: rpcconvert is part of the cli rpc client, while the rpc method runs serverside
+08:23:16 <sipa> you expect rpc clients to send correctly-formatted values
+08:24:05 <stealth222> aren't all rpc requests sent as strings?
+08:24:56 <sipa> no, not at all
+08:25:21 <BTCOxygen> gmaxwell: hi
+08:25:25 <BTCOxygen> gmaxwell: you here?
+08:25:35 <sipa> the rpc client parses arguments, and sends them fully structured to the server
+08:26:00 <BTCOxygen> Say for example
+08:26:09 <BTCOxygen> I have a Wallet on Computer A
+08:26:19 <stealth222> so then we need to add stuff to CommandLineRPC to deal with usewallet?
+08:26:19 <BTCOxygen> and a copy of that on Computer B
+08:26:38 <BTCOxygen> I send bitcoins only from Computer A
+08:26:56 <sipa> rpcconvertarguments needs magic tov deal with usewallet
+08:27:06 <stealth222> I could just move that code from usewallet to CommandLineRPC
+08:27:08 <BTCOxygen> And only watch Transactions from Computer B, Also i have never sent a transaction from Computer B
+08:27:24 <stealth222> or could use RPCConvertValues, yeah
+08:27:25 <BTCOxygen> All my transactions are sent from Computer A
+08:27:40 <sipa> yeah
+08:27:49 <BTCOxygen> Why does the Wallet on Computer B not match the wallet on Computer A after some time?
+08:27:52 <BTCOxygen> Any idea?
+08:28:19 <sipa> BTCOxygen: because both computers generate new addresses
+08:28:35 <sipa> for change
+08:29:01 <sipa> and as those are random, they will not generate the same ones
+08:29:42 <sipa> initially, they will use key pool addresses, which was copied along
+08:30:48 <sipa> but after by default 100 new keys, they won't be looking for the same addresses anymore
+08:31:15 <sipa> to do what you want, you need deterministic addresses
+08:31:51 <petertodd> are deterministic addresses on the roadmap for the satoshi client?
+08:32:11 <sipa> yes
+08:32:21 <sipa> see BIP 3
+08:32:33 <sipa> BIP 32, i mean
+08:33:18 <petertodd> yeah, I've been following that, I mean, are you guys thinking 0.8 possibly, 0.9?
+08:35:13 <sipa> 0.8 is too optimistic, i think
+08:36:04 <petertodd> figures, I haven't seen any related pull requests
+08:36:53 <sipa> it's not even fully implemented yet
+08:37:36 <sipa> i've asked Hal to take a look at it last month, but haven't heard back from him yet
+08:39:04 <petertodd> ah, vetting the crypto. are there any p2sh-related plans for it as well? I noticed the bip doesn't mention any of that
+08:41:54 <sipa> they're unrelated
+08:42:13 <sipa> bip32 just specifies how to generate keys
+08:42:47 <sipa> what you do with those keys is up to the application, i suppose
+08:43:26 <petertodd> ah, I see, so eventual wallet standardization is a next step
+08:43:50 <sipa> how do you mean?
+08:46:16 <petertodd> just the nitty gritty details of stuff like standards for how to combine BIP32-created keys into multisig addresses, for instance standardizing the order of keys in p2sh multisig
+08:48:05 <sipa> iirc alan reiner has been thinking/writing about that on the forum
+08:53:06 <petertodd> thanks, yeah I was thinking of doing up a simple 2-of-3 transaction signer to run on a separate computer for my latest project
+08:54:02 <petertodd> I'm still kinda surprised none of the services out there have bothered doing any of this stuff
+09:51:09 <stealth222> sipa: https://github.com/CodeShark/bitcoin/commit/74228a2228544556dc4822a154eac7f7c0331da4
+17:11:53 <jgarzik> gmaxwell: Daemon author Daniel Suarez mentioned you: https://plus.google.com/111341398160608381865/posts/dPFfy2ds7R5
+17:12:17 <gmaxwell> Very cool.
+17:20:42 <gavinandresen> we should try to get him to speak at the conference
+17:22:28 <kinlo> when is the next conference?
+17:23:30 <gavinandresen> kinlo: see http://www.bitcoin2013.com/     May 17-19
+17:24:00 <kinlo> shouldn't there be some kind of link on the official home page?
+17:24:11 <kinlo> anyway, too far away for me
+17:24:24 <gavinandresen> kinlo: conference is soft-launched right now, to round up speakers/panelists/etc
+17:24:28 <upb> is it organzied by bruce wagner?
+17:24:30 <kinlo> ic
+17:24:42 <gavinandresen> when the program is more set and you can actually sign up and pay there will be a bigger push
+17:25:01 <gavinandresen> upb: no, not organized by bruce.
+17:25:23 <gavinandresen> organized by Lindsay, who has experience with organizing conferences....
+17:25:40 <kinlo> well, CA is a bit too far away for me anyway
+17:26:04 <sipa> i'll try to get there
+17:26:22 <gavinandresen> sipa: awesome!
+17:26:24 <kinlo> yeah, but you're more involved :)
+17:26:38 <kinlo> it's a bit much to pay :)
+17:27:15 <gavinandresen> sipa:  Google World Headquarters is close, you and Mike should figure out an excuse to go visit the mothership
+17:43:55 <gavinandresen> jgarzik: you don't happen to know Daniel Suarez personally, do you?
+17:58:01 <jgarzik> gavinandresen: kinda sorta not really
+17:59:09 <jgarzik> gavinandresen: I promoted his first book Daemon heavily on my blog/twitter/etc. because I was so taken with it.  Since then, I comment semi-frequently on his twitter/G+
+17:59:26 <jgarzik> gavinandresen: so personally, no.  but he did send me a free book once :)
+17:59:45 <gavinandresen> jgarzik: cool.  I cc'ed you on an email to Lindsay RE: asking him to come to the conference
+18:00:09 <jgarzik> gavinandresen: he might be up for it.  he's into disruptive technologies
+18:00:54 <gavinandresen> it'd be fun to meet him, Daemon is the best sci-fi book i've read in a long time
+18:02:01 <helo> sold!
+18:16:37 <TD> yeah i'd hope that the conference can move around the world
+18:17:15 * TD -> out
+20:15:52 <MC1984> hey whats the DNS name of where bitcoin tries to connect for irc peer discovery
+20:17:12 <sroecker> imho, it doesn't anymore except when you configure bitcoind to do it
+20:17:20 <sroecker> but irc.lfnet.org #bitcoin
+20:18:02 <MC1984> what port
+20:18:25 <MC1984> is that the same server that testnet uses?
+20:19:31 <sroecker> normal irc port 6667
+20:23:23 <MC1984> 67.215.65.132
+20:23:52 <MC1984> thats irc.lfnet.org 6667 right
+20:25:12 <jurov> hello, can aomeone help me with bitcoind keypoolrefill ?
+20:25:35 <jurov> it won't show error, but "keypoolsize" remains 101
+20:25:56 <sroecker> MC1984:  should be multiple servers (round robin(
+20:26:05 <gmaxwell> jurov: it's full tada.
+20:26:22 <jurov> so what should i do?
+20:26:51 <gmaxwell> jurov: What are you trying to do?
+20:27:10 <jurov> first. getnewaddress returns "Keypool ran out, please call keypoolrefill first." error
+20:27:37 <jurov> so i am trying to do as it says, but without effect.
+20:27:50 <jurov> version 7.0.1
+20:28:05 <jurov> bitcoind
+20:28:12 <gmaxwell> Do you use wallet encryption?
+20:28:40 <jurov> yes, i have to put walletpassphrase before keypoolrefill
+20:30:32 <jurov> i think it is 101 not 100 cause i have imported 1 additional privkey
+20:32:49 <MC1984> k so i can connect to irc.lfnet.org #bitcoin with this client (room is empty)
+20:33:00 <sipa> #bitcoin isn't used
+20:33:06 <MC1984> but i cannot sync the testnet on any computers on my network
+20:33:09 <sipa> mainnet uses #bitcoin00 - #bitcoin99
+20:33:18 <sipa> testnet uses #bitcoinTEST
+20:33:32 <sipa> well, uses - it's been off by default since 0.6.0
+20:33:36 <sipa> for mainnet
+20:33:47 <jurov> anyone? pls, it's urgent, i need pregenerate the addresses for new user registrations
+20:34:37 <sipa> jurov: just a sec
+20:35:38 <sipa> jurov: so what happens if you run keypoolrefill?
+20:35:44 <jurov> nothing
+20:36:22 <sipa> you can force a larger keypool by starting with the -keypool=N option
+20:37:23 <MC1984> ok #bitcoin00 is empty and bitcointest has what looks like 8 nodes in it
+20:37:36 <jurov> ok, restarting, we'll see...
+20:37:58 <MC1984> yet bitoin cant do irc discovery, i am confounded
+20:38:28 <sipa> there may be a problem with the irc server
+20:38:32 <sipa> gmaxwell: you know more?
+20:39:20 <gmaxwell> sipa: I don't think so now.
+20:39:33 <sipa> MC1984: maybe there are just very very little testnet nodes
+20:39:35 <gmaxwell> MC1984: it's not really empty, they disable who on connect, so you have to who manually.
+20:39:57 <gmaxwell> testnet is another channel. and there are few testnet nodes. but my own logs show it discoverting fine.
+20:41:02 <MC1984> im baffled
+20:42:19 <jurov> now keypoolrefill/getnewaddress works, thanks!
+20:42:37 <sipa> jurov: it should have worked before as well
+20:42:39 <gmaxwell> MC1984: can you join, from that network, #bitcoinTEST3 (note the 3) and then do a /who #bitcoinTEST3 ?
+20:43:03 <sipa> jurov: can you tell me how long it had been running, and what kind of RPCs you sent to it before?
+20:43:28 <jurov> sipa, maybe it's the imported address. try whether it can't be reproduced by importing addy and then exhausting keypool
+20:43:43 <MC1984> the /who command didnt seem to do anything
+20:44:00 <MC1984> wait yes it did
+20:44:04 <MC1984> in the server window
+20:44:34 <MC1984> #bitcoinTEST3 u5gAbVwRGV 115.Red-83-55-122.dynamicIP.rima-tde.net giraffe.heliacal.net u5gAbVwRGVASknX H :1  u5gAbVwRGVASknX
+20:44:35 <MC1984> etc
+20:44:53 <jurov> sipa, in fact my machine crashed today. but I did not call getnewaddress long before that . i used it only to send/receive
+20:45:25 <MC1984> if my irc client can do that why cant bitcoin :|||||||
+20:47:21 <Diapolo> You are seeing 2013-01-07 20:29:55 ThreadIRCSeed started
+20:47:21 <Diapolo> 2013-01-07 20:29:55 ThreadIRCSeed trying to connect... messages in debug.log?
+20:47:57 <Diapolo> Well I have a IRC connect failed message with my testnet3 node ;).
+20:48:20 <MC1984> connection timeout
+20:48:20 <MC1984> 2013-01-07 20:29:16 IRC connect failed
+20:48:20 <MC1984> 2013-01-07 20:29:16 IRC waiting 71 seconds to reconnect
+20:48:28 <Diapolo> indeed, same here
+20:48:31 <sipa> i can't connect to irc.lfnet.org from my client either
+20:48:43 <MC1984> IM NOT GOING MAD
+20:50:23 <grau> BlueMatt: are you here?
+20:52:53 <grau> sipa: Did you use the BlueMatt blocktester ?
+20:53:15 <sipa> grau: it's ran automatically on all pull requests
+20:54:02 <grau> do you know how it actually checks bitcoind? WHat I see from code that it creates a sophisticated blockchain
+20:54:16 <grau> but do not see how it checks if bitcoind processes it correctly
+20:54:34 <sipa> i'm not familiar with the code myself
+20:54:50 <grau> I am asking what it does
+20:54:55 <grau> not how
+20:55:43 <gmaxwell> grau: I think it just queries to make sure bitcoin is on the correct best block.
+20:56:11 <sipa> it connects via P2P to a (patched) bitcoind, sends it blocks, and requests blocks back
+20:56:27 <gmaxwell> sipa: I'm still seeing IRC on my testnet node.
+20:56:39 <grau> ok, so to summarize what I see. It creates a complicated block scenario and at every step or end asks bitcoind what is the trunk head
+20:56:52 <sipa> i suppose, yes
+20:57:07 <grau> This is much less than I proposed to do yesterday and I got yelled down.
+20:57:45 <gmaxwell> ...
+20:57:46 <sipa> grau: i think you misunderstood me then; i'm very much in favor of you building something similar using bitsofproof and that story system
+20:58:11 <sipa> grau: but it's not a replacement for testing with an already existing alternate implementation of such a thing
+20:58:26 <gmaxwell> grau: I think we're failing to communicate. Because the yelling down was only because we thought you were proposing to rewrite it instead of just running it.
+20:58:40 <sipa> every testing tool is welcome
+20:58:50 <grau> thanks. I feel better now
+20:59:00 <grau> I did not ment to do less but more.
+20:59:01 <gmaxwell> If you want to run it _and_ write something more— especially something that can run on multiple implementations— thats great!
+20:59:42 <gmaxwell> (multiple implementations is important not just because I want to benefit from your work, but its important so the results can be compared)
+21:00:11 <grau> I thought there is no point in comparison since you know the winner :)
+21:00:17 <grau> joking
+21:00:28 <sipa> grau: we are building a distributed system, where multiple implementations need to interact; ideally all implementation can also succesfully be used to test every other implementation
+21:01:00 <sipa> grau: what we want to avoid is exactly that every implementation is only used to test itself
+21:04:40 <grau> that is given with mine. I reuse tests that I find and are portable since formulated as data (e.g. json) or tests that are using the p2p interface I also implement, and want to create others in a portable format you might reuse.
+21:05:13 <grau> I have not yet understood how the blocktester works, if it also uses rpc then I might have to create those to that I actually tried to avoid
+21:05:18 <gmaxwell> The ultimate portablity is speaking the network protocol— because then you avoid most cases where the peer behaves different in the test harness vs in-practice.
+21:05:27 <grau> YES
+21:05:37 <gmaxwell> grau: it doesn't use the RPC.
+21:05:43 <grau> great
+21:06:06 <gmaxwell> in theory, it should work against any implementation which has the minor rule modifications in the patch.
+21:06:24 <grau> If thats the case it will work with mine
+21:06:25 <sipa> grau: to me, it seemed yesterday that you consider reimplementing blocktester in your own system to be equivalent and better than running blocktester itself
+21:07:04 <sipa> grau: and while doing that is a great addition to the testing infrastructure available, it is not the same thing
+21:07:56 <grau> Again, I run it. In addition I create a format that allows to write scenarios of network events and specify expected behaviour in a much greather detail than trunk head
+21:08:19 <sipa> (but by all means, if you want to spend time on testing infrastructure, i want to be the last person to discourage you)
+21:08:23 <grau> bitcoind might use that format but you would have to do extra work
+21:09:16 <grau> since I choose a format I have a framework at hand on java
+21:10:30 <grau> and the expected outcomes will be formulated such as they are natural for my API
+21:10:36 <gmaxwell> grau: extra work? but if it speaks the network protocol what work is there to do?
+21:10:53 <grau> but both above should not be logically orthogonal to any other system.
+21:11:03 <gmaxwell> And if it doesn't speak the network protocol how can you have any idea if different implementations behave the same way under test.
+21:11:19 <grau> it will speak network protokol
+21:11:36 <gmaxwell> Great.
+21:11:42 <sipa> from what i understand, you have one bitsofproof running as a server on one side, and a tester bitsofproof running stories on the other side
+21:11:45 <grau> the files contain the messages but they will be sent to the to-be-tested node using the network protocol
+21:11:58 <sipa> ideally, the first side can be replaced by bitcoind or any other full node implementation
+21:11:58 <grau> sipa: yes
+21:12:06 <sipa> and you'd be testing that implementation
+21:12:08 <sipa> BUT
+21:12:22 <grau> sipa: wWAIT
+21:12:22 <sipa> on the other hand, you should be able to swap the other side with something like blocktester
+21:12:32 <ciscoftw> no where to turn... how is it that a single IP has solved as many blocks as fucking deepbit? 82.130.102.160> what infomation does /bitcoin-dev have about this?
+21:13:01 <grau> sipa: the feeder is not a full bitsofproof instance it is just the piece that does p2p communication
+21:13:14 <sipa> that doesn't matter, does it?
+21:13:31 <MC1984> ciscoftw so what
+21:13:40 <sipa> as long as it is powerful enough to distinguish correct or wrong behaviour on the other side
+21:13:48 <sipa> blocktester isn't a full node implementation either
+21:14:00 <grau> sipa: what I test with these tests is not the network communication but higher level logic
+21:14:12 <sipa> sure
+21:14:21 <sipa> but you test it through the P2P interface, and only that?
+21:14:30 <grau> sipa: I assume in these tests that that is ok and it does not matter that both are the same
+21:14:34 <ciscoftw> MC1984, how is that they've relayed so many blocks? and not be a pool (with asic support)
+21:14:52 <sipa> grau: sure, that doesn't matter
+21:15:53 <grau> I use the public p2p interface to feed the scenarios and I use the bitsofproof API to query the internal state of the to be tested node to see ot reacts to the p2p messages as it should
+21:15:59 <sipa> aaah
+21:16:12 <sipa> so it's not just the P2P interface
+21:16:14 <sipa> that changes things
+21:16:26 <MC1984> dunno
+21:16:35 <MC1984> maybe its botnet
+21:16:44 <grau> I need insight to the node to say if it processes correctly what is feeded.
+21:16:46 <ciscoftw> MC: https://bitcointalk.org/index.php?topic=113654.0
+21:17:23 <gmaxwell> ciscoftw: see also, https://bitcointalk.org/index.php?topic=123726.0 geesh
+21:17:35 <ciscoftw> seems like somebody here should know what is happening when a 'random' entinty rapes hash that fast...
+21:17:39 <grau> The point is that the tests only use the P2P to feed in information and the API to check if the information was processed correctly
+21:17:50 <gmaxwell> grau: if the correct processing matters at all it is observable from the p2p side.
+21:18:06 <sipa> grau: it's essentially a whitebox test vs a blackbox test
+21:18:12 <grau> simple state yes, but I want to go beyond
+21:18:26 <sipa> the first can be stronger and detect more subtle errors more quickly
+21:18:27 <ciscoftw> many thanx ...again gmax :)
+21:18:45 <sipa> but the second has the very large advantage that it can be used to test _any_ implementation that implements a full P2P node
+21:18:52 <gmaxwell> as far as the network is concerned— if you behave correctly on the p2p side you are correct. 100% of the correctness that matters to the bitcoin network should be testable from the p2p alone... though some things may be harder to detect in practice.
+21:19:08 <sipa> and you should have both
+21:19:19 <gmaxwell> The blackbox test also avoid some extra assumptions in how the measurements work.
+21:20:03 <grau> This is why I formulate the tests in a plain text, so you can write an adaptor for an other implementation that uses the API of that other implementation to query internal state
+21:20:24 <sipa> grau: but blocktester doesn't require anyone to write any adapter
+21:20:28 <gmaxwell> For example,  say you have a rule that says the coin created in block 0 is unspendable. A whitebox test might ask your RPC what the balance is of that address, but if your implementation is wrong and only says "always return zero for balance" but still accepts blocks spending it, the whitebox test passes but the network still forks.
+21:20:37 <grau> but this goes beyond that, right ?
+21:20:54 <sipa> as a unit test, yes, definitely
+21:20:58 <gmaxwell> grau: and if you assume an adaptor (or some other parsing of your 'plain text') then the adaptor makes the test not equal.
+21:21:03 <sipa> but not as a compliance validation system
+21:21:55 <grau> I just do not get you. I offer validation through P2P and add on top validation with API what is wrong with more?
+21:22:48 <grau> I can certainly observe the P2P responses, but having API in addition gives me even more insight
+21:23:25 <grau> I asked you what does the blocktester.
+21:23:27 <gmaxwell> more is fine, but if more means that it only works with one implementation that isn't good. And if the whitebox tests are a crutch then potentially the p2p tests would not be good enough.
+21:23:51 <sipa> assume a future where there are 20 full node implementations
+21:24:12 <sipa> and there are two test systems, block tester (pure P2P) and yours (P2P + internal state observation)
+21:24:41 <sipa> block tester has been used to validate all of them, since it's as simple as just running it
+21:24:55 <sipa> and it is known to have caught errors, simply by looking at the P2P code
+21:25:28 <sipa> yours has also been used to succesfully validate systems and catch bugs, but only in a few systems, and needed that internal state to find the problems
+21:27:00 <grau> The blocktester if it is pure p2p will run with my implementation, therefore anything my test finds is in addition to that
+21:27:28 <sipa> i'm trying to explain it using an example, but it's just this: correct behaviour is only defined by how you react on P2P, and a system that is known to be able to validate systems and find problems using only P2P is more powerful than one that needs internal inspection to find problems
+21:27:34 <gmaxwell> I look forward to hearing your blocktester results, and also look forward to hearing what issues you find that blocktester missed!
+21:27:49 <sipa> grau: except when there is a problem with the tester - and that's why more testers is good
+21:29:04 <grau> Let me clarify that the internal state I referred to are useful functions for business e.g. query balance of an address.
+21:29:26 <sipa> but a node doesn't need to implement that to be a compliant implementation
+21:29:52 <grau> Yes, then it does not run those test scenarios
+21:29:56 <sipa> (if it does implement that, it certainly needs testing, don't get me wrong, and you offer a great way to do that)
+21:30:33 <grau> Eg. I do not run the wallet tests of bitcoind since I have no wallet
+21:31:28 <grau> With internal state observation I can test e.g nLockTime processing of unconfirmed tx
+21:32:02 <sipa> you can do that using a P2P test too :)
+21:32:36 <grau> How do you know if the node replaced the previous version in its cache ?
+21:32:48 <sipa> by seeing whether it relayed it
+21:32:49 <gmaxwell> Basically an whitebox test should never replace a p2p test when a p2p test is possible. If you can do both great. If something is really not observable from p2p, great.
+21:33:16 <sipa> or relays something that depends on a former replaced transaction being accepted
+21:33:20 <grau> There could be other reasons for not relaying
+21:33:36 <sipa> yes, and mempool behaviour isn't technically part of the network rules
+21:34:06 <grau> e.g. I will not relay tx without fee
+21:34:06 <sipa> (you won't cause a fork by doing it differently)
+21:34:18 <sipa> indeed, policy decisions play a role there
+21:35:11 <gmaxwell> The things we urgently care about testing are the network rules. I'm happy if your software is good outside of the network rules, but that is your (and your user's concern). Conformance with the network rules, however, is everyone's concern.
+21:35:28 <grau> so you see there is a place for tests that use more than P2P. I agree that P2p tests are portable and preferred.
+21:36:19 <gmaxwell> yes, thats also why we have non p2p tests! there are many places for non-p2p tests, especially since only a small part of the system is related to the blockchain and p2p network.
+21:37:00 <grau> I will make my tester so you can run it without API with scenarios that do not require that.
+21:37:09 <sipa> ok, nice!
+21:37:19 <grau> One such scenario will be a capture of what the blocktester does
+21:37:36 <grau> but I will keep running the blocktester if there is a new version of it
+21:38:00 <sipa> great
+21:38:25 <grau> I hope that as you see my scenarios, you consider adding api to bitcoind so they can use them full
+21:38:38 <grau> and at some point you will press a newcomer to pass it
+21:39:23 <gmaxwell> I expect it would often test features that an implementation may not have. The only mandatory features are the p2p ones, as you note— you don't have a wallet. A conformant implementation might be p2p only.
+21:40:12 <grau> I will structure the scenarios such, that they test one or other aspect of the implementation
+21:40:30 <grau> so you can pick those applicable and add API support to if needed
+21:45:29 <Diapolo> Can someone give me a testnet address please :)? I need just one to add it into the addressbook.
+21:47:04 <gavinandresen> Diapolo: mfYEyfXvxhiRWyqmMUnVCTHrdjaCb5dvPn
+21:47:24 <maaku> Trying to run PingService from latest bitcoinj, but exception is thrown: http://pastebin.com/65c1t8HY
+21:47:25 <Diapolo> thanks Gavin
+21:51:10 <grau> I figured what the blocktester really does
+21:51:37 <grau> 1. It creates a complicated block scenario
+21:51:47 <grau> 2. feeds it using P2P to bitcoind
+21:52:00 <grau> 3. downloads the chain from bitcoind using P2P
+21:52:14 <grau> 4. compares if blocks are what expected.
+21:52:54 <grau> So its a pure blackbox, that is easy to replicate
+21:53:22 <gmaxwell> Right. It also tests both postive and negative cases: things which are permitted and things which are forbidden, and it tests situations which span multiple blocks.
+21:54:01 <sipa> grau: i think it is more valuable if you, instead of replicating it, try to test similar cases using different tests
+21:54:22 <sipa> (well, that depends on the definition of replication, i suppose)
+21:54:33 <sipa> i mean: not using the literally same blocks
+21:55:14 <grau> Using the same will be the first step. I will certainly go beyond that
+21:55:52 <gmaxwell> The disadvantage there is that if you do only the same you may taint your preconcieved notions and be less likely to produce novel tests.
+21:56:16 <grau> you expect novelty from me, that is new :)
+21:56:53 <gmaxwell> I hope for novelty from everyone.
+22:05:22 <grau> maaku: that rather looks like network error to access build descriptor files not an exception from a running bitcoinj.
+22:06:48 <maaku> hrm. I found I was able to run the bitcoinj-tools.jar directly, and use that to accomplish what I wanted
+22:07:35 <maaku> but the "java.lang.NoSuchMethodError: com.google.bitcoin.core.PeerGroup.start()Lcom/google/common/util/concurrent/ListenableFuture" is what threw me for a loop
+22:07:57 <maaku> But I'm a C++/Python guy, so Java is new to me
+22:08:24 <grau> Are you behind a firewall? It looks maven can not load build descriptors
+22:11:57 <johzi> man, he hopes for novelty. that's great. i really wish to please him
+22:12:43 <grau> maaku: I have to go. Anyway it looks a network error at build, not specific to bitcoinj but maven.
+22:12:50 <sipa> grau: yesterday i got the impression that you wanted to replace everything, rather than using existing infrastructure for testing; i'm sorry if that caused you to think i don't want you to anything _beyond_ what already existed
+22:12:52 <maaku> grau: thank you for your help
+22:25:27 <MC1984> i formally request asylum from #bitcoin
+22:25:40 <sipa> ?
+22:26:15 <MC1984> i mentioned wikileaks, suddenly shitstorm and jews did 9/11 was an inside job, or something
+22:26:43 <sipa> oh freenode #bitcoin, not lfnet :)
+22:27:35 <Diapolo> Will CBitcoinAddress == CBitcoinAddress work?
+22:28:29 <sipa> yes
+22:28:58 <sipa> it inherits operator== from CBase58Data
+22:29:10 <Diapolo> sipa: good, thanks
+22:34:41 <eb3kk> can anyone point me in the direction of work that has been done on relay fees?
+22:48:32 <MC1984> what is the best way of generating (and verifying) a paper wallet backup from a wallet.dat?
+22:54:17 <maaku> pywallet
+22:54:31 <sipa> don't
+22:54:57 <sipa> (until we have deterministic wallets)
+23:16:57 <MC1984> sipa whats the problem?
+23:17:13 <sipa> random change addresses being added
+23:18:14 <MC1984> is that a problem for a savings wallet?
+23:19:00 <sipa> not really, but you have to be careful
+23:20:52 <MC1984> i thought someone already did that HD wallet thing
+23:21:02 <MC1984> got a nice ring to it too
+23:21:30 <sipa> i have the derivation logic implemented, and so has etotheipi_ for Armory
+23:27:55 <sipa> i don't understand the explanation on their forum thread at all
+23:38:28 <zapsoda> Anyone know what it means if blockchain says "Uncaught exception 'Exception' with message 'Incorrect response id (request id: 1, response id: )'" _somtimes_ when i do $address = $bitcoin->getnewaddress();  As far as i can tell it random when it happens, Any ideas?

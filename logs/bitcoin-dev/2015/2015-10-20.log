@@ -1,0 +1,175 @@
+01:09:25 <morcos> gmaxwell: i'm not so sure there isn't some issue here related to the memory leaks
+01:09:47 <morcos> i'm just now really looking at getblocktemplate for the first time, so i have a limited understanding
+01:10:28 <morcos> but i just set up a little script on a freshly started node which calls getblocktemplate every 30 secs and watches the resident memory usage
+01:10:35 <morcos> its climbing pretty quickly
+01:12:02 <morcos> much faster than the usage of the mempool
+01:12:24 <morcos> anyway i'm going to look into it some more and i'll report back
+01:15:25 <jgarzik> morcos, there's a cache related to getblocktemplate
+01:16:22 <morcos> jgarzik: there is?  in what part of the code?
+01:16:32 <Luke-Jr> just the most recent result, IIRC
+01:17:30 <morcos> yes, the most recent blocktemplate isn't deleted until you're ready to create a new one
+01:17:31 <Luke-Jr> morcos: running in Valgrind?
+01:18:03 <morcos> Luke-Jr: no, maybe that'll be next
+01:18:42 <Luke-Jr>     target remote | vgdb
+01:18:44 <Luke-Jr>     monitor leak_check full any unlimited
+01:18:45 <Luke-Jr> ^ useful trick
+01:18:56 <morcos> Luke-Jr: one thing that surprised me is I took a long running bitcoind with a low min relay fee, that had a 2GB+ mempool already...  It's resident size was already 5GB
+01:19:08 <morcos> I ran getblocktemplate once, and the resident size jumped to 2GB
+01:19:13 <Luke-Jr> (dumps leaks of a running Valgrind process, without exiting it; which means you don't get stuff "leaked" at shutdown)
+01:19:20 <morcos> jumped by 2, to 7
+01:19:35 <Luke-Jr> O.o
+01:20:08 <Luke-Jr> I'd expect it to grow, but only 10 MB or so, not GBs
+01:20:29 <morcos> why would that be the case, i guess the heap in CreateNewBlock maybe isn't unallocated right away or something
+01:21:11 <Luke-Jr> not sure, I've never had a need to look at it
+01:21:35 <Luke-Jr> (memory usage of GBT, that is)
+01:21:38 <morcos> ok, but you confirmed how i thought it should work, the block template should be a small factor the size of a block
+01:22:08 <morcos> i wasn't sure if i was missing something where it kept track of all the txs somewhere, and not just the ones CreateNewBlock put into the block for it
+01:22:12 <Luke-Jr> yeah, off-hand there'd be the entire block, possibly in hex (although I doubt it), plus dependency info
+01:22:14 <gmaxwell> morcos: oh. hm. I was about to say "I don't see that"
+01:22:21 <gmaxwell> morcos: but I do. interesting.
+01:22:47 <gmaxwell> My normal mining node is up at 3.416 resident, it has a quite high relay fee.. and it certantly wasn't like that a few weeks ago.
+01:22:52 <gmaxwell> (3.415 GB)
+01:23:26 <gmaxwell> cpus is pegged on it too.
+01:23:48 * Luke-Jr grumbles at Valgrind for dropping x86_32 support
+01:24:01 <gmaxwell> (cpu pegged seems to be significantly due to mempool checking)
+01:24:06 <gmaxwell> uh wtf.
+01:24:07 <gmaxwell> 2015-10-20 01:23:49 Checking mempool with 1623 transactions and 248745 inputs
+01:24:49 <jgarzik> $certainBigMiner emailed me privately two days ago, noting they cannot mine (GBT) on current master
+01:25:10 <morcos> hmm, i wonder if the recent spammer took to creating some higher fee txs
+01:25:13 * jgarzik is trying to get more info
+01:25:15 <gmaxwell> So that makes me doubt a memory leak and just suspect a new transaction pattern that uses craptons of ram.
+01:25:22 <morcos> but many of his were 100txins -> 1 out
+01:25:46 <Luke-Jr> src/txmempool.h:    bool fSanityCheck; //! Normally false, true if -checkmempool or -regtest
+01:25:58 <jgarzik> so
+01:26:02 <gmaxwell> Luke-Jr: yes, I have checkmpool running on this node.
+01:26:06 <jgarzik> What are known #6722 merge blockers?
+01:26:11 <jgarzik> Upon re-review, I don't see any
+01:26:11 <gmaxwell> That wasn't my wtf, my wtf was the 248745
+01:26:11 <morcos> gmaxwell: yeah i've made that mistake before
+01:26:15 <Luke-Jr> i c
+01:26:15 <morcos> peers kept dropping me
+01:26:25 <Luke-Jr> gmaxwell: it's not the reason for CPU being pegged though?
+01:26:31 <gmaxwell> morcos: this host is fast enough that it won't get disconnected.
+01:26:31 <jgarzik> #6722 has more than enough ACKs.
+01:26:38 <gmaxwell> Luke-Jr: 18:24 < gmaxwell> (cpu pegged seems to be significantly due to mempool checking)
+01:26:54 <Luke-Jr> oh, missed that
+01:27:22 <jgarzik> My test node has been running it for ~6 days without CPU peg
+01:27:26 <gmaxwell> morcos: this hos is fast enough it won't get dropped with mempool checking (at least not with high limits)
+01:27:53 <morcos> s/is and won't/was and wouldn't/
+01:28:39 <gmaxwell> hah. Well it's not getting disconnected right now. :P
+01:28:52 <gmaxwell> in any case with that many txins loaded, that along might explain the memory usage; there is quite a bit of overhead
+01:29:40 <morcos> gmaxwell: but what does getmempoolinfo say?
+01:30:08 <gmaxwell> morcos: 78MB usage, but it's counting the mempool transactions themselves, not the transactions pulled into the view cache to verify them-- I think
+01:30:43 <morcos> gmaxwell: hmm, but that can't be a signficant multiple can it
+01:31:35 <gmaxwell> hm. no even that is big, if I assume 2.5GB is used by this and divide by that txin count, it's 10kb per.
+01:34:09 <gmaxwell> jgarzik: wrt that miner, kind of them to test-- though I hope they're not regularly mining on master. :)
+01:34:39 <gmaxwell> reports on the mailing list are on 0.11 I thought? (in particular, they're users without mempool 'usage' vs size info)
+01:35:15 <gmaxwell> my mining node is on master, but some number of weeks back and carrying some other patches at the moment.
+01:35:33 <gmaxwell> it's 536207f3167daad1fa3d60a1de7d9cb55db28ac9 plus -maxuploadtarget
+01:35:54 <gmaxwell> and running with a very high relay fee. (0.0001 or something)
+01:36:13 <morcos> i have to run for now, will check back later
+02:23:12 <warren> jcorgan: sent you the bitcoin-discuss admin password, please coordinate with the others on how it is to be managed
+02:26:59 <jcorgan> got it, but looks like you encrypted to wrong key id
+02:28:15 <jcorgan> nm, i derped
+04:52:24 <btcdrak> warren: great!
+06:58:26 <jonasschnelli> ping cfields_
+06:59:42 <jonasschnelli> Is this assumption correct: I can pay to a non-standard P2SH script, but spending the non-standard P2SH script could be impossible (or at least hard to find a miner)?
+07:02:26 <Luke-Jr> jonasschnelli: no, default policy accepts even non-standard P2SH
+07:02:50 <Luke-Jr> unless it's crazy sigops
+07:08:37 <jonasschnelli> Luke-Jr: ah, okay. So expect for the sigops limit, i can create crazy non-standard script over P2SH outputs and be able to spend them afterwards?
+07:08:47 <Luke-Jr> yes, you should be able to
+07:11:06 <jonasschnelli> Thanks Luke-Jr.
+07:24:14 <jonasschnelli> I'd like to link against libbtc (https://github.com/jonasschnelli/libbtc) dynamic. Anyone knows the reason why my symbols table of libbtc.dynlib (or .so on linux, checked with nm -gU ) is empty while "nm -gU libbtc.a" prints the correct sym-table?
+07:38:42 <jonasschnelli> nm: found the problem: -fvisibility was = hidden.
+09:33:55 <rodmar> hi
+09:34:04 <rodmar> I am using bitcoind in regtest mode for testing my code. It was working fine but now I get a bunch of error messages: "{u'message': u'64: non-mandatory-script-verify-flag (No error)', u'code': -26}"
+09:35:34 <rodmar> also in my log files I get a lot of "ERROR: CheckProofOfWork(): hash doesn't match nBits"
+10:00:07 <rodmar> anyone?
+10:03:35 <wumpus> rodmar: what is the block number?
+10:04:29 <wumpus> rodmar: if the failure is due to retargeting going wrong on regtest, try https://github.com/bitcoin/bitcoin/pull/6853
+10:08:09 <rodmar> I am not sure. what I am doing in my tests is creating a new block with generate 1 every time I create a transaction
+10:08:26 <wumpus> then it is most likely that issue.
+10:09:36 <rodmar> the fact that I generate a new block after I push a transaction?
+10:09:48 <wumpus> see the link I pasted
+10:10:14 <wumpus> regtest retargets were broken, I've just merged code into master to fix that
+10:10:27 <wumpus> (well, to not do retargets at all)
+10:11:03 <rodmar> I can try the master branch but I don't really understand the problem. What is a retarget?
+11:18:16 <jtimon> wumpus: ping #6235
+12:02:39 <jtimon> wumpus: should I translate initialization errors? https://github.com/bitcoin/bitcoin/pull/6235/files#r42484244
+12:03:03 <wumpus> jtimon:  no, don't translate errors
+12:03:10 <wumpus> (they must be google-able)
+12:04:10 <jtimon> it seems we're currently translating many errors in init.cpp, but thanks, I will change that too
+12:04:15 <wumpus> the only exception would be if  it's something that directly affects the user of the interface and fits in the application area eg 'insufficient funds'
+12:12:29 <wumpus> if it looks too technical for translators and users and is more troubleshooting, leave it untranslated
+12:21:16 <rodmar> wumpus, I am using the latest master and I am still getting {u'message': u'64: non-mandatory-script-verify-flag (No error)', u'code': -26}
+12:21:36 <jtimon> wumpus: well "Unkown chain" doesn't sound too technical for me (specially since now it should be impossible to get that error and in the future it could be "unkown chain AAA" when the user introduces -chain=AAA)
+12:22:03 <jtimon> but I don't have a strong opinion here
+12:22:08 <wumpus> jtimon: it is technical - normal users will never change the chain
+12:22:16 <wumpus> they use mainnet, and have no clue it's even called that way :)
+12:22:26 <jtimon> fair enough, removing translation then
+12:22:32 <wumpus> but yes it may be a bit of a grey area
+12:40:22 <jtimon> never mind, it's something trivial to change if we change our minds
+12:42:10 <wumpus> yes, let's not hold up the pull for that
+12:43:21 <wumpus> rodmar: ok, so that error was probably unrelated to the nBits one
+12:44:46 <rodmar> I am using pybitcointools to sign my transactions. saw some references to this error in their issues so will try to update and try again
+14:58:24 <jtimon> wumpus updated #6235 and travis is still happy: https://travis-ci.org/bitcoin/bitcoin/builds/86388110
+14:58:46 <wumpus> jtimon: thanks
+15:35:45 <cfields_> jonasschnelli: pong
+15:36:47 <jonasschnelli> cfields_: Thanks for the pong. But solved my library building issue. Missed the `extern "C"` thing as well as -fvisibility optoin
+15:37:00 <cfields_> ah ok
+15:37:12 <jonasschnelli> feel free to judge my build system: https://github.com/libbtc/libbtc
+15:37:13 <jonasschnelli> *duck*
+15:38:23 <cfields_> jonasschnelli: hehe. i'm sure it's fine :)
+15:38:47 <jonasschnelli> cfields_: let's say: it works. :)
+15:38:59 <jonasschnelli> (at least on my mac)
+15:39:04 <cfields_> heh
+15:39:18 <cfields_> jonasschnelli: btw, wumpus mentioned that you were poking at security checks for osx
+15:39:33 <cfields_> jonasschnelli: fyi, we have otool available in gitian. we build that as part of the cross toolchain.
+15:39:56 <jonasschnelli> not exactly poking. But ready to help...
+15:40:11 <jonasschnelli> cfields_: nice. otool would allow some basic checks.
+15:40:14 <cfields_> jonasschnelli: ah, ok. sorry for quick subject change. just wanted to mention it before i forgot
+15:40:26 <jonasschnelli> cfields_: np. It's fine.
+15:40:55 <jonasschnelli> cfields_: can have a look at it soon. What about some windows checks?
+15:41:36 <cfields_> jonasschnelli: there are a few mingw tools. There's also a PE dumper that i've used for testing something else beforoe
+15:41:40 <cfields_> i forget the name though :\
+15:42:13 <wumpus> I already added the windows checks
+15:42:18 <jonasschnelli> cfields_: okay. No experience there. I'll focus on updating the security check script with some mac relevant things.
+15:42:27 <jonasschnelli> wumpus: nice
+15:42:28 <wumpus> (though currently they amount to checking DllCharacteristics)
+15:43:06 <cfields_> jonasschnelli: i'm 99% sure there's an osx flag we need to add to one of our plist files. but my google-fu has been failing me for ~20min now
+15:43:50 <jonasschnelli> cfields_: yes. But we probably also wan't to check the executable before shipping... right?
+15:44:26 <wumpus> objdump can dump PE files as well, as least the base stuff like headers
+15:44:34 <cfields_> jonasschnelli: yep. i only mentioned it because we first want to harden, then be sure we're actually shipping that way :)
+15:45:00 <jonasschnelli> cfields_: agree
+15:45:31 <wumpus> cfields_: heh
+16:09:28 <rodmar> I am using the regtest to test my code and I have this problem
+16:09:30 <rodmar> CreateNewBlock(): total size 1730
+16:09:30 <rodmar> 2015-10-20 16:04:09 UpdateTip: new best=2ca95ec54f0d94d3445404eb488592dfe741b9624caaa6d10168c4a1e634745c  height=794  log2_work=10.634811  tx=1387  date=2015-10-20 16:04:09 progress=1.000000  cache=0.5MiB(1323tx)
+16:09:30 <rodmar> 2015-10-20 16:04:09 AddToWallet d5eaa6280f9780965b1766d303854110be1dbac06e6a74196e62373db7058d00  new
+16:09:30 <rodmar> 2015-10-20 16:04:09 AddToWallet f54cf8976fbdb910bcd9922faadf6ac9e962cec8c4fbe15503d783595d6df862  update
+16:09:31 <rodmar> 2015-10-20 16:04:09 keypool return 3
+16:09:33 <rodmar> 2015-10-20 16:04:10 CWalletTx::GetAmounts: Unknown transaction type found, txid f54cf8976fbdb910bcd9922faadf6ac9e962cec8c4fbe15503d783595d6df862
+16:09:52 <rodmar> my problem is with txid f54cf8976fbdb910bcd9922faadf6ac9e962cec8c4fbe15503d783595d6df862
+16:10:05 <jtimon> jonasschnelli gmaxwell morcos dcousens btcdrak cfields_ sipa jgarzik wumpus: #6672 needed rebase and I have closed it. I reopened a subset of it instead, #6625 (which is a rebased and modified version of cfields_'s #6526) please re-review that, which is mostly orthogonal to completing libconsensus (but more libconsensus-friendly than #6526 IMO)
+16:10:41 <rodmar> it was added to the wallet but now if I try to do a bitcoin-cli getrawtransaction f54cf8976fbdb910bcd9922faadf6ac9e962cec8c4fbe15503d783595d6df862 it says no information available about transaction
+16:11:30 <rodmar> any idea?
+16:27:01 <rodmar> Is this behavior normal?
+16:34:22 <wumpus> Raccoon: for the wallet you use 'gettransaction' not 'getrawtransaction'
+16:34:27 <wumpus> rodmar*
+16:35:41 <rodmar> wumpus, still get Invalid or non-wallet transaction id
+16:36:00 <rodmar> my thing is that the test runs fine 2 out of 3
+16:46:19 <rodmar> wumpus, I have the regtest running with reindex=1 and I am settings the op return of the transactions. Don't know if that has something to do
+16:55:36 <morcos> jtimon: it's a bit frustrating to put review time into things like #6672, only to have them not merged.  now i know i'm preaching to the choir here, and its not your fault that it happened.  but from my standpoint, i'd like to wait until there is a little bit more overall agreement on the plan forward, before i start reviewing indiv pulls again.
+17:02:25 <jtimon> morcos: that's why I have reopened #6625 which is very much orthogonal to the libconsensus plan (and it's still 4 of the 7 commits you reviewed)
+18:41:24 <treehug88> Q: How are the test cases in src/test/data/script_valid.json (and script_invalid.json) created?
+18:43:29 <wumpus> by script_tests.cpp itself, if you define UPDATE_JSON_TESTS
+18:45:37 <treehug88> thanks wumpus
+18:59:52 <treehug88> ok, I uncommented out the UPDATE_JSON_TESTS line in script_tests.cpp and rebuilt everything, but script_invalid.json was not updated. I do see these two files newly created though: 	src/script_invalid.json.gen   	src/script_valid.json.gen  .  Do I manually copy the json blocks into   src/test/data/script_valid.json  or is there something more automated?
+19:01:59 <jonasschnelli> cfields_: sry to bother you again. What can i do when libtool always creates a shell-temporary-wrapper-script instead of a proper executable? When i --disable-shared, the library gets still dynamic linked and a error gets thrown when i start it (dyld: Library not loaded: /usr/local/lib/libbtc.1.dylib)
+19:07:59 <wumpus> treehug88: yes, you need to do that manually
+19:08:12 <treehug88> thanks again wumpus
+19:08:46 <jonasschnelli> cfields_: nevermind, missed "-static" LDFLAG
+21:00:25 <CoinSachs> I'm looking for a partner for my site
+21:00:36 <CoinSachs> any full stack devs want to check out a project?
+21:12:54 <Luke-Jr> CoinSachs: #bitcoin-otc for solicitations
+21:13:19 <CoinSachs> Luke-Jr: thx

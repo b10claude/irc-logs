@@ -1,0 +1,102 @@
+00:00 <BlueMatt> independently, why are we getting stuck channels in the fuzzer?
+00:00 <ariard> but the balance should be independent on either counterparty commitment or holder, even if the effective fees are different because of dust ?
+00:01 <ariard> but pending outbound ones stay part of the holder balance, somehow, or at least it doesn't play to evaluate counterparty affordance w.r.t reserve ?
+00:02 <ariard> that i don't know why we get stuck channels :p
+00:02 <ariard> like even applying the fixes locally it still failing
+00:06 <BlueMatt> right, so I figured the reason the stuck channel failures came about was cause we over-paid on fees and then couldn't send any more cause the fees went up too close to the edge
+00:06 <BlueMatt> (these failures were introduced when we added fee updates to that fuzzer)
+00:07 <BlueMatt> <ariard> but the balance should be independent on either counterparty commitment or holder, even if the effective fees are different because of dust ? <-- I'm not sure what you mean here?
+00:09 <ariard> at the same state, a `to_remote`` output should amount to the same total of satoshis on both counterparty and holder txn ?
+00:09 <ariard> and this is the one we care to not go under channel reserve
+00:10 <BlueMatt> I mean we can have *outbound* pending updates too, new htlcs to send.
+00:10 <BlueMatt> of course our counterparty can't predict that
+00:12 <ariard> right, though i'm thinking about the affordance check L2485 at CS reception, if the outbound from other side have not been announced in this sequence we don't care ? 
+00:13 <ariard> ah so it's okay to have a stuck channel case, like we don't have enough balance remaining to move the chan forward because fee too high?
+00:13 <BlueMatt> right, I mean they may have been announced and not committed yet, but I think in general we never do that cause its not practical, we always announce+commit at once.
+00:14 <BlueMatt> <ariard> ah so it's okay to have a stuck channel case, like we don't have enough balance remaining to move the chan forward because fee too high? <-- hmm, I think we can always avoid it, right? like, if fee is too high we shouldn't have sent the feee update?
+00:14 <BlueMatt> the "stuck channel" test here first clears out all pending htlcs
+00:14 <ariard> right, right but this announced-but-not-committed-yet should be sub from the funder balance for affordance check ?
+00:14 <BlueMatt> <ariard> right, though i'm thinking about the affordance check L2485 at CS reception, if the outbound from other side have not been announced in this sequence we don't care ?  <-- so, yea, I think I agree with you - if the commitment tx we created 20 lines up meets the counterparty reserve, the next outbound commitment tx will too
+00:15 <BlueMatt> <ariard> right, right but this announced-but-not-committed-yet should be sub from the funder balance for affordance check ? <-- you mean L2485? yes, that's wrong.
+00:15 <ariard> hmm, I think we can always avoid it, right? like, if fee is too high we shouldn't have sent the feee update?
+00:16 <ariard> > isn't that a case when we hit the bottom of the fee spikes buffer ?
+00:16 <BlueMatt> right, but we have an htlc or two in the fee spike buffer too?
+00:16 <BlueMatt> so once the htlcs clear out we should always still have an htlc free?
+00:16 <BlueMatt> or do you mean we hit fee-spike-buffer and *then* send an htlc further moving the balance?
+00:16 <ariard> doesn't mean they can't be swallowed in practice by a sudden fee spikes ?
+00:16 <BlueMatt> maybe there's a case there
+00:17 <BlueMatt> the fuzzer limits its fee increases to the fee spike buffer increase multiple
+00:17 <BlueMatt> so it never violates it through fee
+00:17 <BlueMatt> like the fees in the fuzzer only shift around by 2x or whatever
+00:17 <ariard> the second case, we hit fee-spike-buffer moving the balance on the other case
+00:17 <ariard> *side
+00:17 <BlueMatt> hmm?
+00:18 <BlueMatt> https://github.com/rust-bitcoin/rust-lightning/blob/main/fuzz/src/chanmon_consistency.rs#L1050-L1054
+00:18 <BlueMatt> so we let the fee increase 2x after the last time we cleared all htlcs
+00:18 <ariard> if we've moved our balance on the other side, we just can't send HTLCs anymore without violating the reserve check (operated by the counterparty) ?
+00:19 <BlueMatt> right, that's what the fee spike buffer is fore
+00:19 <BlueMatt> for
+00:19 <BlueMatt> the test is making sure that the counterparty can always send 1 htlc
+00:20 <ariard> "you mean L2485? yes, that's wrong." i've pushed a fix for that on 1054, there is anoter place in `send_htlc` i think
+00:21 <BlueMatt> wonder if thats the bug the fuzzer is hitting?
+00:22 <BlueMatt> fwiw your pr uses 2* in a few places, should be the FEE_SPIKE_BUFFER_FEE_INCREASE_MULTIPLE constant
+00:22 <ariard> maybe, though i'm still failing the fuzzer locally, though my fix might be wrong
+00:22 <BlueMatt> you mean even after fixing send_htlc?
+00:23 <ariard> ah i think we had this discussion before, here or on the PR, it's a BUFFER_FEE_FOR_CONCURRENT_INBOUND_HTLC, no ?
+00:23 <BlueMatt> your fix isn't complete, it doesn't consider that some HTLCs may be in the RemoteRemoved state
+00:23 <ariard> like it's a +2 not a *2 ?
+00:23 <BlueMatt> which means as soon as we're done processing the commitment_signed we'll remove them
+00:23 <BlueMatt> we need to not count those as well
+00:23 <ariard> and there is one on the fuzz input you gave me :p
+00:24 <ariard> so i need to count them like they were dust ? not included
+00:24 <BlueMatt> <ariard> like it's a +2 not a *2 ? <-- oh lol i cant read
+00:24 <BlueMatt> <ariard> so i need to count them like they were dust ? not included <-- yes, basically. I think its gonna be easier to just extract the amounts from the commitment tx
+00:24 <BlueMatt> they should be stored there.
+00:26 <ariard> right, i was just quickly testing a fix
+00:26 <ariard> but yeah we should have one code extracted from build_commitment
+00:27 <ariard> so FEE_SPIKE_BUFFER_FEE_INCREASE_MULTIPLE keeps twice the current fee as a buffer
+00:27 <ariard> my "+2" extend the fee scope to include two more concurrent inbound HTLCs
+00:27 <BlueMatt> right
+00:27 <ariard> i would say both of them are fee buffer, though not on the same exac reasoning :p
+00:28 <BlueMatt> sure, of course
+00:28 <BlueMatt> yes, sorry, i just cant read
+00:28 <BlueMatt> your damn /* */ comments make it look like there's a multiplication :p
+00:28 <ariard> okay let me see if RemoteRemoved fix the fuzzer
+00:28 <ariard> right, i should and will constify them :p
+15:33 <andytoshi> https://github.com/rust-bitcoin/rust-bitcoin/pull/677 needs another ack from a maintainer
+16:04 <sanket1729_> dr-orlovsky had acked it, but it's dismissed now since I updated the PR
+18:41 <BlueMatt> ariard: if you have 30 seconds, can you re-ack https://github.com/rust-bitcoin/rust-lightning/pull/1131#pullrequestreview-805118181
+19:22 <dr-orlovsky> sanket1729_: re-ACKing in a moment
+19:25 <sanket1729_> Thanks
+19:25 <sanket1729_> I am looking to add the newly added test vectors from bip341. Is there is any convention in rust on where to place test data json files?
+19:42 <dr-orlovsky> hm, I am not aware of it. May be test dir next to src? But it is usually used for integration tests
+19:43 <dr-orlovsky> sanket1729_: can you pls re-ACK my old https://github.com/rust-bitcoin/rust-bitcoin/pull/654 - you already ACKed it a long time ago, but I had to re-base. It already have apoelstra ACK and we can merge it once you re-view such that Taproot PSBT structures can be done on top of this refactoring
+19:43 <sanket1729_> dr-orlovsky: Looking at it
+19:45 <andytoshi> dr-orlovsky: thanks for merging https://github.com/rust-bitcoin/rust-bitcoin/pull/637#event-5611647271 .. but in future can you pls use the bitcoin merge script https://github.com/bitcoin-core/bitcoin-maintainer-tools/blob/master/github-merge.py which signs the merge commits (and does a couple sanity checks)
+19:46 <andytoshi> same to sanket1729_ with https://github.com/rust-bitcoin/rust-miniscript/pull/265#event-5611543733 .. though i feel less strongly about rust-miniscript :)
+19:46 <dr-orlovsky> andytoshi: of course, I didn't know about that! Will use that in the future
+19:48 <andytoshi> thanks!
+19:48 <andytoshi> i have only recently started using it for rust-bitcoin crates
+19:48 <andytoshi> but it is used (by policy) in bitcoin core and secp256k1
+19:51 <sanket1729_> Works like a charm
+19:51 <sanket1729_> https://github.com/rust-bitcoin/rust-bitcoin/commit/abc242dfe14d389addd3ded8f386e6fe40916168
+19:53 <andytoshi> awesome, thanks
+19:54 <andytoshi> you can see it has a richer PR commit message, has a gpg signature, has a sha512 commit of the contents, and also when you use it it will list the ACKs (and checks that they are ACKs on the correct tip commit)
+19:55 <dr-orlovsky> yep, I now understood that all those merge commit messages were not produced by hands (I was always thinking that it's a lot of work! :D
+19:55 <andytoshi> lol :)
+19:55 <AlienTrooper> loool
+19:57 <AlienTrooper> What is this?
+19:57 <AlienTrooper> The rust of bitcoin?
+19:57 <AlienTrooper> WTF
+19:58 <AlienTrooper> Ohh hell, got it
+20:09 <BlueMatt> pending discussion in the ldk meeting tomorrow, it looks like we may move rust-lightning to the lightningdevkit org on github. because we have the lightningdevkit.org website and the language bindings repos over there, it just seems to make more sense to put it all in an org.
+20:09 <BlueMatt> unless someone here feels strongly otherwise we'll probably move forward on monday.
+21:21 <dr-orlovsky> sanket1729_: thank you for the quick review & merge!
+21:22 <sanket1729_> dr-orlovsky, Thanks for your work today! We made good progress. I am working on adding test vectors from bip341. and the psbt PR
+21:23 <sanket1729_> I think we are close, will take a tracker issue and see what needs to be done to get a release
+21:23 <dr-orlovsky> seems like we are really close to have taproot in rust bitcoin soon :)
+21:23 <sanket1729_> Yeah
+21:23 <dr-orlovsky> just updated the tracking issue
+21:33 <andytoshi> BlueMatt: no complaints from me
+23:19 <ariard> BlueMatt: done, sgtm
+23:30 <BlueMatt> ariard: thanks. lmk when you want me to re-review the update_fee limits. my understanding is you were still digging some

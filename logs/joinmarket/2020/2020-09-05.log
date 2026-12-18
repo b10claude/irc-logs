@@ -1,0 +1,64 @@
+08:11 <waxwing> ah interesting. sounds like "fast" sync (no --recoversync) is failing. it's definitely not unconfirmed-ness causing that, since wallet-tool display methods always include unconfirmed.
+08:11 <waxwing> cbeams, ^
+08:25 <cbeams> waxwing: I've tracked it down to a single address that is missing when --recoversync is not enabled
+08:26 <cbeams> and that address has just one transaction against it with hundreds of confirmations
+08:27 <waxwing> that's a different error from what you were reporting at the start (originally you were reporting only that 'history' was showing a mismatch). the question is, what changed around the time that `wallet-tool` default (display) started showing the wrong balance?
+08:28 <waxwing> i'm trying to remember others, but the only scenario i know where fast sync (default) fails is where you are on a new Bitcoin Core instance and it doesn't have the history in the Core wallet (need rescan etc.)
+08:28 <waxwing> if there are others, it's important we know about them.
+08:38 <waxwing> it's interesting, if i read right, you report `listtransactions` returning an empty array .. what i'm wondering now is if this is somehow to do with a wallet setting in Core.
+08:38 <waxwing> like did you at some point set `rpc_wallet_file` in the joinmarket config, or did you start running Core itself with a new wallet.
+08:40 <waxwing> because it seems to me if `listtransactions` returns nothing, there is no possible way that you can get a correct balance report (except with -no-history which checks the utxo set)
+08:41 <cbeams> yes, I'm running bitcoin-rpc-no-history in conjunction with recoversync
+08:41 <cbeams> will be back later to follow up further, thanks.
+08:41 <waxwing> yes the no-history is basically guaranteed to work as belcher says.
+08:41 <waxwing> but why listtransactions is returning nothing is the real issue here.
+09:00 <belcher> listtransactions return nothing if you dont pass any arguments
+09:00 <belcher> you need to pass something like `listtransactions * 0 10 true`
+09:12 <waxwing> oh yes, rather good point :)
+10:06 <cbeams> belcher waxwing: I do see the offending transaction in the results from `listtransactions "*" 20 100 true`. Reports the same as my block explorer running against my node: that there are hundreds of confirmations for that tx.
+10:06 <belcher> whats different about the offending transactions? how do you know that tx is special
+10:07 <belcher> cbeams ^
+10:07 <cbeams> I narrowed it down to that transaction by doing the following:
+10:08 <cbeams> 1. comparing the output of `summary` with no-history and --recoversync to `summary` run without these options, and saw that only mixdepth 1 had a different balance. All other mixdepths (I have 6) had the same balance.
+10:09 <cbeams> 2. From there, I compared mixdepth 1 output from `display` with no-history and --recoversync to `display` run without these options
+10:09 <cbeams> and saw that there were two derivation paths present in the former that were missing in the latter.
+10:09 <cbeams> I'll paste a scrubbed output, one moment.
+10:16 <cbeams> Excerpted from the output of `python scripts/wallet-tool.py wallet.jmdat display` with no special options:
+10:16 <cbeams> m/49'/0'/1'/1/130       3...      0.04200000      change-out
+10:16 <cbeams> m/49'/0'/1'/1/131       3...      0.00420000      change-out
+10:16 <cbeams> m/49'/0'/1'/1/134       3...      0.00042000      change-out
+10:16 <cbeams> m/49'/0'/1'/1/135       3...      0.00004200      change-out
+10:16 <cbeams> note that /132 and /133 are missing here, and that addresses are listed as 'change-out'.
+10:16 <cbeams> Excerpted from the output of `python scripts/wallet-tool.py wallet.jmdat display --recoversync` with the bitcoin-rpc-no-history option enabled in joinmarket.cfg:
+10:16 <cbeams> m/49'/0'/1'/1/130       3...      0.04200000      used
+10:16 <cbeams> m/49'/0'/1'/1/131       3...      0.00420000      used
+10:16 <cbeams> m/49'/0'/1'/1/133       3...      0.01112222      used
+10:16 <cbeams> m/49'/0'/1'/1/134       3...      0.00042000      used
+10:16 <cbeams> m/49'/0'/1'/1/135       3...      0.00004200      used
+10:16 <cbeams> note that while /132 is still missing, /133 is now present. The amount on that address accounts for the total discrepancy in my current balance vs. my historical balance. Also note that all addresses are now listed as 'used'.
+10:20 <cbeams> 3. From there, I just looked at the offending address (/133) in an explorer and saw that it has a single transaction against it, responsible for the whole amount on the address, and that this transaction was confirmed days ago, with 800+ confirmations. I see that same transaction in the output of `listtransactions` as mentioned above. So the question is, why does joinmarket not recognize this tx / utxo next to all the other, similarly 
+10:20 <cbeams> long-ago confirmed transactions?
+10:28 <cbeams_> test
+10:31 <cbeams_> Another clue in all of this is that I noticed that `history` wasn't reporting the complete list of transactions quite a while (months) ago, but I never looked into it more deeply because there were no other anomalies, i.e. my balance was fine. This balance discrepancy problem showed up somewhere between Aug 25th and yesterday (Sept 4th). Aug 25th was the last time I checked in on my yield generator and ran `summary`, etc, and everythi
+10:31 <cbeams_> ng was fine then. I had updated to bitcoin core 0.20.1 a couple days before that, and I had to restart the node several times in the days following. So it seems possible that it was something in that upgrade or those restarts that is responsible here.
+10:31 <cbeams_> belcher: ^
+10:37 <belcher> sounds like that for some reason joinmarket missed that one transaction
+10:43 <waxwing> at this point a complete guess, but i'm wondering if a conflict (double spend or reorg) might be involved.
+10:43 <waxwing> thanks for the detailed report cbeams_ 
+10:44 <waxwing> one detail that could matter: is that one discrepancy transaction a multi-party coinjoin (JM style), or a deposit of some kind?
+10:53 <waxwing> cbeams_, if you have a chance could you try the following : `bitcoin-cli listaddressgroupings` and then grep the result (it's big so put it in a file) for the address at index /132
+10:54 <waxwing> i presume it won't be there but that will at least pinpoint the failure
+10:55 <waxwing> (to be clear, you probably need: `bitcoin-cli -rpcwallet=walletname listaddressgroupings`
+10:58 <waxwing> oh that line of thought gave me an idea about a corner case that could cause this. investigating.
+11:15 <waxwing> ok did some experiments manually and i think i confirmed the hypothesis:
+11:15 <waxwing> if you do a sweep transaction to another address in the wallet, it will override the wallet label with a new label "joinmarket-notify", and that address will no longer be reported as belonging to the wallet (so funds shown missing).
+11:16 <belcher> ooooo, good find
+11:16 <waxwing> anyone inclined to take a look at this, see: https://github.com/JoinMarket-Org/joinmarket-clientserver/blob/master/jmclient/jmclient/wallet_service.py#L216-L224
+11:17 <waxwing> by 'manual experiment', i mean, i was just checking that if you `importaddress/multi` with one label and then do it again with a different label, it does indeed overwrite without complaint.
+11:18 <waxwing> so if that's correct cbeams_ you would find that `getaddressesbylabel` rpc with argument of "joinmarket-notify" will show that /132 address.
+11:18 <waxwing> and if so this is a bug that needs fixing, although it's a little tricky.
+11:19 <waxwing> oh; no it isn't tricky. just check if the address belongs to the wallet before putting the *notify label.
+11:20 <waxwing> huh, maybe i'm wrong, or maybe 'is_address_imported' isn't working right.
+14:33 <waxwing> cbeams_, what was the version you were using before 0.20.0 of bitcoin core and (if you remember) did you have `-deprecatedrpc=accounts` specified?
+14:34 <waxwing> (cutting long story short, the above reasoning is probably correct if you were running an old version that supported the getaccount RPC)
+16:23 <cbeams_> belcher waxwing: just seeing the above now, thanks. Will get back with responses.

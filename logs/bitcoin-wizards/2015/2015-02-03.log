@@ -1,0 +1,101 @@
+00:21 <earlz> Luke-Jr: is your recommendation forward-only blockchain scans?
+00:21 <earlz> I can't remember who recommended that for almost everything
+00:22 <sipa> everyone? :p
+02:41 <kanzure> what's the right term for obfuscated/indistinguishable software in "the interclouds"?
+02:52 <freewil> obfuscated from who/what?
+02:56 <maaku> encrypted computation?
+04:42 <Taek> maaku: homomorphic encryption?
+05:07 <maaku> the word 'homomorphic' scares people it seems
+05:26 <fluffypony> kanzure: SAAS?
+05:53 <jcorgan> maaku: would that be called homophorbia?
+07:07 <gmaxwell> I just came up with a space savings / cpu improvement for the pairing crypto provable hash scheme. Refresh: To have p2sh-like hash outputs where you know they are hashes, in some pairing compatible group you set  PubkeyHash = h(script)*G  and provide proof = h(script)*to_point(H(PubkeyHash)); to verify one checks pairing(proof,g) == pairing(o_point(H(PubkeyHash)),PubKeyHash)
+07:08 <gmaxwell> This works because the verifier is the BLS signature scheme verifier, it's checking that you know the discrete log of PubkeyHash.  Unlikely ECDSA though there is no sidechannel in the signature scheme that could be used to encode or leak additional data.
+07:09 <Luke-Jr> does that require it be a hash *of a key specifically*?
+07:10 <gmaxwell> it's a hash of a redeemscript.
+07:10 <Luke-Jr> hm
+07:11 <gmaxwell> The scheme above requires 64 bytes for each output-- 32 for the pubkeyhash, 32 for the proof. The more costly part is the two pairing operations to verify it.
+07:14 <gmaxwell> But the verification can be batched,  pairing(sum(PubkeyHash_n * random_n), g) = prod(pairing(to_point(H(PubkeyHash_n)),PubKeyHash_n)^random_n) ... which gets it down to ~1 pairing per output plus some point multiply which is cheap compared to the pairing.
+07:16 <gmaxwell> Alternatively, the proofs can be aggregated, so you only need one proof for any number of outputs (e.g. down to 32 bytes, basically no size overhead) but the OWAS style aggregation seems to break the batch verification, and I'm still trying to figure that out.
+07:18 <gmaxwell> In any case, I think it's likely I'm being stupid and can get both the aggregation and batching working and get it down to 32bytes per output for the 'hash', plus 32 bytes for a whole transaction (and eventually whole block). Plus only one pairing operation per output + some overhead).
+07:19 <gmaxwell> though thats still probably only on the order of 1000-2000 outputs per second verifyable on a current generation core. Though I suppose nothing great is lost if the provable hashness of your outputs isn't absolutely verified by everyone.
+09:05 * andy-logbot is logging
+13:00 <op_mul> gmaxwell: the aim is to prevent people stuffing data into P2SH hashes, right?
+13:00 <op_mul> I can see people trying to get around that by making scripts which just encode the data and reveal it when spent, making even more spam load.
+13:03 <op_mul> like. make the output script push 0x6969696969696969 onto the stack, then OP_DROP, then a normal P2PKH, or whatever.
+13:04 <wumpus> op_mul: but that doesn't end up in the UTXO set, and you have to spend the output to reveal the script
+13:05 <op_mul> oh, very good.
+13:05 <op_mul> yep. alright. I like it now.
+14:05 <andytoshi> gmaxwell: as you probably know, you can get a big speed improvement (at cost of adding an extra 32-bit value and two curvepoints :/) by replacing the pairing with a NIZK of simultaneous discrete logs DL_g(PubkeyHash) == DL_{to_point(H(PubkeyHash))}}(proof)
+14:06 <andytoshi> these NIZKs are essentially schnorr signatures ... can you batch-verify those?
+14:07 <andytoshi> s/32-bit/32-byte/
+14:09 <andytoshi> ah, i'm pretty sure you cannot because there is no way to combine the hashes in the schnorr sigs in an algebraically useful way
+15:04 <gmaxwell> andytoshi: I tried other approaches like that before and found they had sidechannels in the proofs.
+15:05 <gmaxwell> op_mul: reveal it in the spend is fine; the point there is that one can forget signatures going forward. the goal is so that the system isn't demanding you store long term any data that isn't a hash.
+15:06 <andytoshi> gmaxwell: oh, oops, you're right, any fiat-shamir style proof will (and idk any non-fs efficient ones)
+15:11 <andytoshi> actually i'm unsure about "any", in my case i need to use the algebraic structure of the NIZK a bit so maybe there is not a general way
+18:38 <ryan-c|web> maaku: Are you around? I was wondering where you're at with your UTXO work and how much funding you need to finish it.
+20:40 <amincd> has there been any discussion on not validating OP_RETURN transactions buried under more than a certain number of blocks? That would negate need of archive nodes to store their payload for ever. Would that break Bitcoin?
+20:41 <sipa> yes
+20:41 <sipa> because the transaction hashes wouldn't match
+20:42 <amincd> sipa: but if it's not validated, the transaction hash doesn't have to match
+20:42 <sipa> if you don't want the data in the transaction forever, it shouldn't be in the transaction in the first place
+20:42 <sipa> send it out of band to the receiver instead, and put a hash of the data in the transaction
+20:43 <sipa> which can be done with 0 additional data, using pay-to-contract or sign-to-contract schemes
+20:43 <sipa> amincd: well if you mean not validate the transaction at all, you're changing bitcoin's fundamental security properties
+20:44 <sipa> it means you need to accept the state of the UTXO set from someone else, without being able to validate it
+20:45 <amincd> sipa: right.. there's no way to prove it was an OP_RETURN transaction without being able to match the hash
+20:45 <sipa> this doesn't just apply to OP_RETURN
+20:46 <sipa> it would be nice to for example be able to *optionally* skip signature download and validation
+20:46 <sipa> but that would mean you must be able to omit that signature data without losing the commitment to it
+20:49 <amincd> sipa: right
+21:23 <amincd> What about having two merkle trees, one for regular Bitcoin transactions, and one for prunable Bitcoin transactions, and their respective roots hash to a 'master merkle root'. The prunable merkle tree is pruned after, say, 100 blocks, with only its root hash stored permanently in the blockchain
+21:24 <amincd> The prunable merkle tree would be useful for short term storage of messages, and for time stamping messages
+21:26 <amincd> Sort of like a built in Factom
+21:33 <amincd> Non-transaction data storage of any kind could then be heavily discouraged in the regular Bitcoin transactions. It would be good if there were a way to prevent permanent storage of non-transaction data, while still allowing non-transaction data to be permanently timestamped.
+21:34 <Luke-Jr> amincd: there is
+21:34 <Luke-Jr> it's called merged mining
+21:37 <amincd> Merged mining requires the cooperation of miners. It's not permissionless in the same sense as encoding information in the Bitcoin blockchain. It's extremely useful for a sidechain architecture, but it's not a panacea.
+21:39 <Taek> amincd: I don't understand what problem you are trying to solve
+21:40 <amincd> Taek: The problem of permanent storage of non-transaction data. The problem is how to prevent it while still allowing permanent storage of a timestamp of non-transaction data
+21:42 <amincd> a 'timestamp' being a hash of the non-transaction data
+21:42 <Taek> Couldn't you just hide a hash of the data in a p2sh address? Or do you want it to be prunable?
+21:47 <amincd> Taek: to me, ideally, everything stored permanently in the blockchain is proven to be a hash before inclusion in the blockchain. So you shouldn't be able to hide a hash in a p2sh address.
+21:47 <amincd> as then you'd be able to hide anything
+21:47 <amincd> i.e. something that's not a hash
+21:48 * nsh blinks
+21:55 <Luke-Jr> amincd: abusing bitcoin transactions also requires permission from miners (and ethically requires permission from every non-miner too)
+21:56 <Taek> Luke-Jr, why is it considered abuse? Data is data, blockchains are for figuring out what order the data is in
+21:57 <andytoshi> Taek: bitcoin is a payment processing system; using others' storage and bandwidth for non payment-processing purposes is abuse. this has been covered ad nauseam
+21:57 <Luke-Jr> Taek: the Bitcoin blockchain is for ordering of Bitcoin transactions
+21:58 <ajweiss> i see no harm in P2CH data storage though, they're just transactions
+21:58 <Luke-Jr> ajweiss: no, they're data storage
+21:59 <Taek> It's definitely data storage
+21:59 <ajweiss> only to people who have stored data in them!
+21:59 <amincd> Luke-Jr: if there were a way for all nodes to prune non-transaction data in a block, and leave only a single hash of it in the block, without breaking Bitcoin, then Bitcoin could be much stricter with the transactions that aren't pruned, to prevent the so-called abuse you refer to. With regard to 'permission', technically you're right, a miner has to permit your transaction into a block they generate for it to get into the bl
+22:00 <helo> for the data to be in the blockchain meaningfully, it has to be more than just a hash of the data
+22:00 <ajweiss> how is it different for someone to send a 0.01 BTC to a fresh address of their own, versus a P2CH address of their own?
+22:00 <amincd> 's much easier to do that then to contact a pool and ask them to start merge-mining your chain, and even then it's not very useful unless the pool has significant hash power
+22:00 <justanotheruser> amincd: what? How do you know whether something is a hash before inclusion?
+22:01 <amincd> justanotheruser: there was a lot of discussion on how to do this when someone encoded links to TOR CP sites in the blockchain
+22:02 <justanotheruser> hmm? is it a heuristic?
+22:02 <amincd> justanotheruser: yes
+22:02 <Taek> Also, amimcd couldn't you rely on out-of-band processes to aggregate data before making a storage transaction?
+22:02 <Taek> Then you achieve the only-one-hash goal
+22:03 <amincd> Taek: yes, you can, but this doesn't give Bitcoin a way to prevent data encoding
+22:08 <Luke-Jr> amincd: there IS a way for them to do that. that's EXACTLY what merged mining does.
+22:15 <amincd> Luke-Jr: merged mining has a larger barrier to participation. It's still useful for things like sidechains, but for just a small startup or an individual wanting to leverage the Bitcoin consensus process, timestamping data by including a hash of it in the blockchain would be very useful. It'd be nice to have both methods
+22:17 <andytoshi> gmaxwell: i took your advice and covered my cracked phone screen in nail polish. the touchscreen inexplicably is much more accurate now, thx! (i know this is OT, but maybe others have the same problem)
+22:18 <amincd> andytoshi: that's some valuable information. I can't count how many I've seen with cracked screens
+22:18 * helo has the same problem, appreciated
+22:22 <justanotheruser> Luke-Jr: how do you propose a user send merged mining data to a miner without either keeping track of the miners IP or the network allowing free spam
+22:43 <instagibbs> I always assumed merge-mined things would be propagated via some other means than bitcoin's p2p network
+22:43 <instagibbs> just like data that is hashed/embedded
+22:47 <gmaxwell> andytoshi: hopefully you researched it first; I was just relaying second hand advice from Kat. :)
+22:49 <andytoshi> gmaxwell: i researched that there were new s3 mini's on amazon..
+22:52 <andytoshi> (i mean, no, i didn't research... but i did take into account that it was second-hand advice when considering how likely it was i'd destroy my phone! and i tested on a small part of the screen first)
+23:42 <rusty> sipa: was about to send to ml, re: BIP66 check.  Prefer a stricter check, < 33 if leading 0, < 32 otherwise.
+23:42 <rusty> sipa: creating patch now.
+23:43 <rusty> (Sorry, OT)
+23:44 <sipa> rusty: i just pointed out that even that is not enough
+23:44 <rusty> sipa: OK, will catch up on my mail then :)
+23:47 <sipa> also, this probably belongs on #bitcoin-dev

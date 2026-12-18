@@ -1,0 +1,67 @@
+01:29 <gmaxwell> roconnor: The decls set the interface. There are multiple implementations that have the same interface.
+01:47 <roconnor> gmaxwell: that's nice and all, but that's not really how C headers work.
+02:00 <gmaxwell> Your comment is mystifying me. If the forward declariation is inconsitent the compiler will complain.
+02:01 <gmaxwell> Your question sounds equlivent to me to asking why the source code has carrage returns in it, they serve no functional purpose as far as the language is concerned.
+03:12 <roconnor> declarations in header files are normally used as interfaces to object files, or "translation units" as I think the standard call it.
+03:12 <roconnor> But there are no object files or translation units here.
+03:13 <roconnor> If you want to call functions in group_impl.h, you should just include group_impl.h
+03:13 <roconnor> if you have several implementation to swich between then have a field_impl.h that has a #ifdef switch to include one of the field*_impl.h's.
+03:15 <roconnor> I mean, that's how I'd write this.  But I expect there is something I'm misunderstanding.
+11:20 <nsh> hm     
+12:51 <roconnor> The fact that ecmult_impl.h calls on secp256k1_ge_set_gej_zinv while that function is never defined in the group.h header files that it uselessly includes just serves to illustrate my point.
+12:52 <roconnor> Everything still compiles only because group_impl.h is always included before ecmult_impl.h in every file that includes ecmult_impl.h
+12:53 <roconnor> these "interface" header files of forward declarations are doing nothing.  You could probably replace group.h with the empty file and everything would still compile.
+12:54 <roconnor> (well I guess you need to keep the typedefs and the macros)
+13:15 <andytoshi> the use of _impl header files rather than translation units means the compiler will be even less useful than usual
+13:16 <andytoshi> so having an interface somewhere that the compiler will insist we adhere to is even more important as a sanity check
+13:25 <roconnor> well you aren't adhereing to it and the compiler isn't insisting on it.
+15:51 <andytoshi> classic C
+15:51 <andytoshi> we should add the missing declaration
+18:08 <roconnor> The most generous interpretation I can give for the existence of these forward declarations is that the provide a place for adding comments that document the behavour of functions where the declarations are statically checked because they are otherwise uselessly added to the compilation.
+18:11 <andytoshi> if you change one the compiler will complain
+18:11 <andytoshi> they are defining a contract for the functions that the compiler does enforce
+18:15 <roconnor> andytoshi: unless you drop the word "static" from one of the two, in which case the compiler might complain, or it will just invoke undefined behaviour.
+18:17 <roconnor> andytoshi: if they are just a contract then you should write a "contract.h" file that includes all these forward declarations and have a speical compilation target that includes "contract.h" with the "*impl.h" and leave them out otherwise.
+18:18 <roconnor> you can break the contract.h into multiple files; that's fine.
+18:20 <andytoshi> how would that be different from the current situation :)
+18:20 <andytoshi> everything that doesn't end in _impl is a contract
+18:20 <roconnor> Anyhow, it doesn't really matter.  It's just a bizzare use of header files.  My best guess is that the _impl files used to be real .c files a long time ago that you turned into .h files because you want to gain the benfist of cross module-inlining and optimization, but you kept the old .h files around and now you are trying to post-hoc justify why they still exist.
+18:21 <roconnor> andytoshi: It would be different because make all can exclude the unused forward declarations, and you can limit their use to make test.
+18:27 <gmaxwell> roconnor: thats just incorrect, you can check the repository history to confirm there has only ever been a single .c file.  They're there because it's sensible to seperate the interface from the multiple implmentations of the interface. It gives us a place to document the interface abstractly, rather than redundantly on each implementation.   The reason they are .h files is indeed to get interprocedura
+18:27 <gmaxwell> l optimizations, otherwise we would prefer they be seperate c files.   Perhaps you don't see an advantage of structuring things in a normal way even though to get interprocedural optimizations, but other people do.
+18:27 <gmaxwell> And your accusations of post hoc justification are outright insulting.
+18:27 <roconnor> okay, I appologize.
+18:28 <gmaxwell> er *even though they're included just to get interprocedural optimization
+18:30 <gmaxwell> I don't follow the dropping static from one of the two creating undefined behavior. I don't see how that would happen. Obviously if there is a way that the forward declarations could turn out to be a foot gun, thats a concern!
+18:31 <roconnor> I recall reading that if one declaration is static and the definition is not, or maybe it was vice versa, the standard says it is undefiend behaviour.
+18:32 <roconnor> But I need to go check on that.
+18:45 <roconnor> Okay so this is the reference I think I read @ http://www.msg.ucsf.edu/local/programs/IBM_Compilers/C:C++/html/language/ref/clrc03extsc.htm
+18:45 <roconnor> ``It is an error to include a declaration for the same function with the storage class specifier static before the declaration with no storage class specifier because of the incompatible declarations. Including the extern storage class specifier on the original declaration is valid and the function has internal linkage.
+18:45 <roconnor> But perhaps my leap to undefined behaviour was all in my head, since that is usually the case for C.
+18:58 <roconnor> Sorry.
+19:01 <gmaxwell> It's always good to have more eyes looking at it!
+19:04 <roconnor> ECMULT_TABLE_GET_GE calls secp256k1_ge_neg which in turn calls secp256k1_fe_normalize_weak.
+19:05 <roconnor> Is it worthwhile to precompute secp256k1_fe_normalize_weak on the y-cooridnates of all the points in the table to avoid repeated calls to secp256k1_fe_normalize_weak?
+19:07 <andytoshi> my feeling is that small optimizations in the precomp aren't worth extra code complexity (like adding a second non-normalizing ge_neg function)
+19:08 <gmaxwell> The may reason signed digits are used there is because it reduces the table size. If you add the Ys for the negative values, you'll double the size of the oblivious reads for y.  I know that doubling the size of the table generally isn't a win (or otherwise we would have set it larger).
+19:08 <andytoshi> because precomp takes many milliseconds, so if you're doing it frequently your code is badly wrong anyway
+19:08 <roconnor> gmaxwell:  I don't mean to change the size of the table.
+19:09 <roconnor> gmaxwell: Just to a pass to weak-normalize all the y values so that ECMULT_TABLE_GET_GE never needs to call secp256k1_fe_normalize_weak.
+19:09 <gmaxwell> roconnor: but then we would have to store all those negated y's, right? (I'm not sure I understand you)
+19:10 <roconnor> gmaxwell: I mean ECMULT_TABLE_GET_GE would call a new function, that isn't secp256k1_ge_neg, whose precondition is that the y coordinate is of magnitude 1.
+19:10 <roconnor> and than make sure the table satifies that precondition.
+19:11 <roconnor> \away
+19:11 <gmaxwell> oh it normalizes the input, obviously.
+19:11 <gmaxwell> I dunno that might well be a reasonable win.
+19:12 <andytoshi> are these functions called from the strauss code?
+19:13 <gmaxwell> andytoshi: this isn't an optimization in the precomp, it's an optimization that moves the normalization into the precomp.
+19:13 <andytoshi> ah!     
+19:13 <gmaxwell> and perhaps it should go all the way to store the points in compact form, like ECMULT_GEN does.
+19:15 <gmaxwell> (use of _storage type was a non-trivial speedup for ECMULT_GEN... because it makes the oblivious reads faster)
+20:31 <roconnor> andytoshi: the table construction call secp256k1_ge_set_gej_zinv t the end on most, if not all, elements, meaning all the y values are acutally already magnitude 1.
+20:31 <roconnor> I can see about throwing a patch together this weekend so we can look at it in github.
+20:34 <andytoshi> cool .. could you also run the bench_ecmult benchmarks before and after?
+20:36 <roconnor> I can do it ... on my laptop.
+20:36 <roconnor> I'll ask for help if I have any trouble with that.
+20:40 <andytoshi> cool. and yeah, even laptop benchmarks are useful because they'll show if there's any difference at all
+20:47 <gmaxwell> I think the only reason we're not using storage types there is because of avoiding the need to normalize. Might also want to benchmark just swaping the entries out for a storage type.

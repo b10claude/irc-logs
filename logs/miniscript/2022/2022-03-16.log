@@ -1,0 +1,54 @@
+09:37 <darosior> A recent discussion on lightning-dev made me think about https://gnusha.org/miniscript/2021-12-09.log again. Currently a miniscript with duplicate pubkeys would be considered IsSane, i think this is very misleading.
+09:38 <sipa> Good point to bring that up.
+09:43 <darosior> We could still check for it in the constructor using TreeEval. Sure we would still mark as sane, say, multi(2, A, B) with B = A/1 (A is an xpub, B a raw pubkey which happens to be a child of A). But once the descriptor is derived at /1 we would not mark the derived descriptor as sane.
+09:45 <darosior> Btw i'm not sleeping on the fuzz PRs :) i recently rebased and addressed comments to the PR (but not yet pushed), and i'm currently playing with the smart fuzzer
+09:45 <sipa> I'm travelling this week and will have little time to look at things until next week.
+09:47 <darosior> Yeah it's blocked on me to review anyways (hence the head-up).
+14:03 <jeremyrubin> darosior I've brought this up previously for rust miniscript, our key translation setup allows for dup's to sneak in 
+17:46 <jeremyrubin> sanket1729: the code for spend_info is panic'ing for me in WASM
+17:46 <jeremyrubin> trying to figure out why
+17:46 <jeremyrubin> looking at it generally, it's very bizzare code
+17:46 <jeremyrubin> so it probably makes sense to refactor
+17:53 <jeremyrubin> one thing that is odd is that it is not exactly "threadgood" -- if multiple readers see it's not initialized, they'll all compute it.
+17:54 <jeremyrubin> would be better if they could e.g. do a condvar sleep/awake
+17:55 <jeremyrubin> or maybe something with call_once, where they all try to initialize it
+17:55 <jeremyrubin> and then it's just a simple mutex.lock().unwrap().expect("If reached initialization completed")
+18:03 <jeremyrubin> tr(72cd6e8422c407fb6d098690f1130b7ded7ec2f7f5e1d30bd9d521f015363793,{t:txtmpl(b139afdec37262bcdb45a398b87ed70295d4ad554f9cbbae9d9309536c8d1d71),t:txtmpl(2a6c189f9b560d4c24a2d1940b51570cb2e24e7a4fff8a4aaa7a8b70e9d0788c)})#eswx9dzd
+18:04 <jeremyrubin> that's the failing descriptor, and it's failing on
+18:04 <jeremyrubin> descriptor.address
+18:04 <jeremyrubin> (the txmtmpl part should be irrelevant here)
+18:25 <jeremyrubin> ok so exact same desc is fine outside of WASM, inside of wasm it fails
+18:42 <sanket1729> No experience with WASM, but can't really figure out why it panics
+18:43 <sanket1729> if multiple readers see it's not initialized, they'll all compute it. Yes, agreed that this is the case, it should not make it panic..
+18:46 <sanket1729> How can I reproduce it? Are you able to do it reproduce it consistently/deterministically?
+18:59 <jeremyrubin> i can repro it consistently yet
+18:59 <jeremyrubin> you should be able to work on sapio master and follow the readme example of
+19:00 <jeremyrubin> https://learn.sapio-lang.org/ch01-01-installation.html
+19:00 <jeremyrubin> the step "Instantiate a contract from the plugin:"
+19:00 <jeremyrubin> (this *is* sapio-miniscript, but it is largely identical)
+19:01 <jeremyrubin> I'm trying to figure out how to get patch.crates-io to work [frustrated] so i can modify it and get more useful output
+19:01 <jeremyrubin> or get panic info out of wasm (which is also kinda tricky)
+19:09 <jeremyrubin> ok i got patching working
+19:09 <jeremyrubin> 1 sec.... will bisect for the rrror
+19:13 <jeremyrubin> the issue is the creation of the secp context
+19:13 <jeremyrubin> Interesting
+19:26 <jeremyrubin> i think rand is getting pulled in and making it panic
+19:27 <jeremyrubin> yep that does the trick
+19:29 <jeremyrubin> sanket1729: resolved-ish (it would be good to have that static context there)
+19:33 <sanket1729> I think we will get static contexts in the rust-secp release. AFAIR there are some upstream libsecp issues to be resolved
+19:33 <sanket1729> So, this is unrelated to the mutex? Secp::new() can panic?
+19:34 <jeremyrubin> yes, Secp::new() panics if whtever getrand thing it's expecting is not available 
+20:31 <jeremyrubin> hmm another stumper 
+20:31 <jeremyrubin> "tr(72cd6e8422c407fb6d098690f1130b7ded7ec2f7f5e1d30bd9d521f015363793,{t:txtmpl(b5ee4f63eb6a436fce1c85c9f47a33cc18a383fca14ddd43920d4ed664ab421f),t:txtmpl(74a2d1a36b1afcbc1bb23bbfb6b7b0bd154b723cae803c620c60a7972aee82ac)})#9drqeu2a"
+20:32 <jeremyrubin> does that descriptor seem malformed to you?
+20:32 <jeremyrubin> it's failing during:     let v = Descriptor::<XOnlyPublicKey>::from_str(s)?;
+20:33 <jeremyrubin> other than using txtmpl, it seems to be failing during the execution of         let top = expression::Tree::from_str(desc_str)?;
+20:35 <jeremyrubin> i don't think that the tr descriptor from_str seems correct because the initial from_str on the Tree uses ( delim only 
+20:36 <jeremyrubin> whereas it should be using {
+20:36 <jeremyrubin> this is problematic b/c the descriptor from_str is what gets used during some serializations
+20:41 <jeremyrubin> certainly not kosher, but injecting the following to Descriptor from_str fixes the bug
+20:41 <jeremyrubin>         if s[..2] == *"tr" {
+20:41 <jeremyrubin>             return Ok(Descriptor::Tr(Tr::<Pk>::from_str(s)?));
+20:41 <jeremyrubin>         }
+20:49 <jeremyrubin> i opened a PR for this... not sure if it would be better to just try parsing as a Tr first, and then if fails backing up to legacy?
+20:49 <jeremyrubin> (i improved it to 'tr(')

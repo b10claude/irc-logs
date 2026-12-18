@@ -1,0 +1,53 @@
+00:37 <sipa> Found the issue. It's annoying.
+00:37 <sipa> The problem is that the ops computation only takes the operation of the non-malleable signing algorithm into account.
+00:38 <sipa> But the malleable signing algorithm sometimes does weird stuff.
+00:38 <sipa> In this case, it's choosing to satisfy a certain branch involving a multi() because it has the keys, and that's actually cheaper than dissatisfying it.
+00:39 <sipa> And this leads to an ops count that's higher.
+00:39 <sipa> sanket1729: I vaguely recall we knew about this, or something like it. Do you recall?
+00:39 <sipa> andytoshi too
+00:41 <andytoshi> sipa: it sounds familiar. i think we encountered something like this. but no, i don't remember any specifics
+00:41 <andytoshi> i think it was in one of our explorations into available/unavailable/maybe keys, or something like that, where i came up with a "simple" algorithm for handling it and then you shot it down, for a reason like this
+00:41 <andytoshi> i don't think we came up with a good solution (or even a good problem definition)
+00:43 <sipa> One solution is just making the ops computation take all possible sats/dsats into account, including known to be non-canonical ones.
+00:44 <sipa> But for non-malleable signing (which I think we care far more about) that may overshoot significantly.
+00:46 <sipa> Maybe there is something slightly smarter, and have the signing algorithm keep track of the ops counts in the satisfactions/dissatisfactions it produces.
+00:47 <sipa> And when those exceed the statically computed ops counts for a particular branch, disregard those.
+00:48 <sipa> or just have the malleable signing algorithm prefer canonical solutions still, if they exist
+01:03 <sipa> that does seem to fix: when satisfying in malleable mode, if there are two "YES"es, and one is non-canonical, pick the canonical one
+01:03 <sipa> i suspect that more complicated cases may exist where this is not sufficient, though
+01:03 <sipa> going to let the fuzzer run overnighy
+01:32 <sipa> actually, i think this is sufficient
+03:09 <sanket1729> I don't think we should only consider the assertion executed_ops < GetOps() only for malleable signing. 
+03:10 <sanket1729> Recall that for non-IsSane things, signing may or may not work
+03:11 <sanket1729> Whenever we construct a malleable solution, we always have to double check that the solution is acceptable (it might have more than 100 elems, might have more weight etc)
+03:13 <sanket1729> With this in consideration we should only have assertions about opchecks, size check, script size check on non-malleable algorithm
+03:13 <sanket1729> Pasting logs
+03:13 <sanket1729> [18:15:56] <sipa> but the (malleable) signing algorithm i think should always be able to construct a valid witness, if one exists
+03:13 <sanket1729> [18:16:24] <sanket1729> For example, it may choose a witness for 100 elements with less weight than one the 80 elements and more weight
+03:13 <sanket1729> [18:16:52] <sanket1729> I don't see how we can easily do this, without storing min possible weight for each possible stack element count
+03:13 <sanket1729> [18:21:22] <sipa> oh, i see
+03:13 <sanket1729> [18:21:25] <sipa> good point
+03:13 <sanket1729> [18:22:41] <sipa> fair point, i agree, that's very hard to do
+03:13 <sanket1729> [18:23:09] <sipa> i guess the answer is just for-non-IsSane(), all bets are off; signing may or may not work
+03:13 <sanket1729> [18:23:23] <sanket1729> Agreed
+03:15 <sanket1729> I see that is unrelated to the above issue, but the point is that we want to avoid making any claims about nonIsSane(which includes malleable) things. 
+03:27 <sipa> I think we actually can guarantee the ability to sign for non-IsSane scripts that typecheck.
+03:27 <sipa> Though not necessarily at minimal cost.
+03:28 <sipa> I don't think this really matters though... this is for situations where you're given a bizarre script you'd probably never have a agreed to in the first place if you had a chance.
+03:29 <sipa> Well, typecheck and opscheck and stackcheck and all those things.
+03:30 <sipa> But specifically malleability shouldn't interfere with our ability to sign.
+05:22 <sipa> No fuzzing failures so far (this is fuzzing to construct arbitrary miniscripts, and then invoking the satisfier and giving the result to the script interpreter)
+07:58 <darosior> sipa: since you let the fuzz target run, if you still don't have any crash when you wake up can you merge and upload your corpus somewhere so i can merge it with mine?
+08:36 <darosior> sanket1729, andytoshi: why do we set `ops_count_sat` for `multi` to the number of keys? Maybe i'm missing something but i think it should only be so if k > 16. Otherwise it should be set to `k`. https://github.com/rust-bitcoin/rust-miniscript/blob/b8d04accb1e5fcf02849113531783a860ef42bbc/src/miniscript/types/extra_props.rs#L225
+08:39 <darosior> Arf, i conflated the sigop count and the op count, sorry for the noise.
+08:40 <darosior> sipa: the same holds for my comment about CalcOps() yesterday: for a k > 16 the sigopcount will be set to 20, but the opcount (which we care about here) set to k.
+13:16 <sipa> @darosior The input isn't compatible anymore, we can't merge the seeds.
+13:16 <sipa> @darosior You're saying the code is correct, right?
+13:16 <darosior> Yes
+13:24 <darosior> sipa: did you have any failure?
+14:04 <sipa> No failures.
+14:10 <sipa> So, I'm currently a bit undecided about what fuzzing approach to use. There is a spectrum of possibilities. One extreme is e.g. having an encoding that uses a single specific byte for every fragment, which rejects any other byte, and basically defines kind of a binary encoding for miniscript. The other extreme is using an encoding where you carefully track which fragments are permitted in a particular context, and pick always one of those.
+14:10 <sipa> My code currently does something in the middle between those.
+14:11 <sipa> The advantage of going all-out on using a fixed encoding is that it's much easier to keep compatible with existing seeds.
+14:25 <darosior> How would you approach composition/arguments in the binary encoding? Smth like a variable length "If this byte is `2`, which corresponds to pk_k, read the next byte as the index of the key in the test data array"?
+14:25 <darosior> Is it substantially better than the current approach? I guess it formalizes it

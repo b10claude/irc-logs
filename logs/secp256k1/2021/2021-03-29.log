@@ -1,0 +1,57 @@
+13:51 <roconnor> I'm starting to think the ecmult_multi_var is slightly too narrow of an interface to be used for batch verification.
+13:52 <roconnor> Currently it does a "Multi-multiply: R = inp_g_sc * G + sum_i ni * Ai."
+13:52 <roconnor> But what I think we want is one that does "Multi-multiply: R = (sum_i gi) * G + sum_i ni * Ai."
+13:53 <roconnor> So that we can stream a series of equations to be batch verfied without needing to add up all the G coefficents in advance.
+13:54 <roconnor> Maybe I should write this comment in PR#760
+14:09 <elichai2> roconnor: Checking if I understand the current impl and what you're proposing
+14:09 <elichai2> currently it's: `Scalar *G + Sum(List of tuples of:(Scalar*Point))`
+14:10 <elichai2> and you're proposing: `Sum(List of scalars)*G + Sum(List of tuples of: (Scalar*Point))`
+14:11 <elichai2> (can you please mark your github comments code as C by adding C after the ```? (e.g.: ```C //blabla ```), it makes it easier to read :) )
+14:13 <roconnor> hey look at that.  That's pretty cool.
+14:15 <roconnor> elichai2: my proposed enhanced ecmult_multi_var would have each gi for the List of scalars returned by the callback.
+14:16 <roconnor> The wierd split between `secp256k1_batch_verify_gi_callback` and `secp256k1_batch_verify_callback` in my API proposal is only there to satify the current ecmult_multi_var's API shape.
+14:17 <nickler> roconnor: why would you need to add up all the G coefficients in advance? Isn't it enough to store the sum of what you've seen so far on the scratch space?
+14:17 <roconnor> nickler: that isn't how ecmult_multi_var works.
+14:19 <roconnor> you currently cannot call ecmult_multi_var until you've computed a single G coefficent.
+14:20 <roconnor> And thus, as it stands, batch verification much add up all the G coefficents prior to calling ecmult_multi_var.
+14:24 <nickler> But that doesn't seem to prevent streaming. If you're storing ni, Ai, (sum_i gi), you can call ecmult_mult_var at any time.
+14:25 <roconnor> my proposed API doesn't store ni Ai, etc.
+14:27 <roconnor> That said, my API proposal is somewhat off-the-cuff, and I may have made some errors.
+14:30 <roconnor> But my plan is for secp256k1_ecmult_multi_callback to in turn call secp256k1_batch_verify_callback and tweek those coefficents according to the chacha data...
+14:30 <roconnor> ah oops the chacha seed must be derived from all the input data, which means two passes through all the data at the very least.
+14:35 <nickler> I still don't understand your original point about gi, but ecmult_multi must be refactored anyway to separate out the scratch space allocations. I should probably close the schnorr PR.
+14:35 <roconnor> refactored anyway?
+14:37 <nickler> regardless of whether there's an issue with ecmult_multi "needing to add up all the G coefficients in advance"
+14:38 <roconnor> Right, but what is the stratch space problem?  I'm not aware of it.
+14:40 <nickler> Ah, my understanding is that we want to copy group elements and scalars to the scratch space when calling secp256k1_batch_add_* already, not when we do batch verification and call ecmult_multi in the end.
+14:45 <roconnor> but ecmult_multi copies um "bunches" of points and scalars into the strach space and operates on bunches at a time.  There isn't enough room to copy *all* the points and scalar into the scratch space.
+14:46 <elichai2> nickler: Isn't the scratch space in ecmult_multi_var needed for pippenger and friends?
+14:47 <elichai2> Also, Do we even need the callback there? can't we precompute the scalars and pass them directly to the ecmult_mult_var? (ie the `add` function will compute the scalars, feed a sha context etc and then when we actually batch verify we pass them as a ready list)
+14:48 <nickler> roconnor: right, this is why you'd do batch verify, remember the result and clear the scratch space any time the scratch space gets full in batch_add_*
+14:53 <roconnor> nickler: It is definitely the case that it is stupid to allocate space to copy all the tweaks and sigs into, and allocate approximately the same amout of space for pippenger etc to again make a copy of these points;  However there are two solutions, you can either eliminate the ecmult_multi copy like you propose, or we can eleiminate the batch_verify copy, which is what I'm proposing.
+15:00 <roconnor> nickler: what would your new ecmult_multi API look like?
+15:00 <roconnor> the one that is scratch-allocation-free.
+15:04 <nickler> Hm, there are many details to consider like deciding whether to use strauss/pippenger etc. but I'd think that ecmult_multi would not accept a callback argument and instead assume that the scratch space is already filled with the initial state
+15:04 <nickler> (at least points and scalars)
+15:05 <nickler> Not sure what the "batch_verify copy" is or how it would be required by the API that elichai suggested
+15:06 <nickler> elichai2: the scratch space is needed for pippenger and friends, but one could assume that it already contains the points because they've been placed into the scratch space by the batch_add_* functions.
+15:08 <nickler> roconnor: to be clear I'm not sure if this works well or is the best approach. I just assumed this was the idea in the github thread.
+15:09 <nickler> elichai2: perhaps you can clarify how you imagine what "// add to batch" would do
+15:10 <elichai2> I thought about a few options, and will probably find problems in some of them while trying to implement. the naive way will be to just store the sig/msg/key in the scratch space until hitting the threshold
+15:10 <elichai2> the more interesting one IMO is to do the precomputation to get the scalars and points, and maybe even seed a sha2 context and then store those
+15:15 <elichai2> but I don't yet know the details of pippenger/strauss well enough to know how it's best to optimize the scratch space, so I can't currently comment on the amount of copies/space required
+15:15 <nickler> elichai2: Ah okay then it seems like we're on the same page. I just skipped the naive way because 2x memory would be quite a downside if we compare it to a simple batch_verify_schnorr_and_tweaks function.
+15:16 <elichai2> yeah
+15:31 <roconnor> elichai2: does your API proposal involve calling (the current) ecmult_mult_var?
+15:33 <elichai2> minor changes(like there's not really a point in the n_batches loop there) but yeah
+15:35 <elichai2> maybe even the callback won't be necessary, not sure
+15:35 <elichai2> but if your proposal can give better cpu/memory perf then sure why not, I don't really understand it though
+15:38 <roconnor> I'm confused by "maybe even the callback won't be necessary,". The current ecmult_multi_var has a callback so if your proposal involves using it then you must provide a callback.
+15:41 <roconnor> Maybe your proposal would call secp256k1_ecmult_pippenger_batch or secp256k1_ecmult_strauss_wnaf directly?
+15:42 <roconnor> that would make more sense than I what I was thinking it was going to do.
+15:43 <elichai2> those also currently use the callback. but yes. basically do something similar to what `ecmult_multi_var` but without using it directly
+15:44 <elichai2> (sorry that it's not fully thought out, I was mostly concentrating on the external API)
+15:46 <roconnor> Right, I mean to say "would call  secp256k1_ecmult_pippenger_wnaf ..."
+15:47 <elichai2> now you're getting to the specific parts of the code I know the least :). so I don't currently know exactly how and what
+15:48 <roconnor> Okay, let me reconsider your proposed API in this light.
+15:51 <roconnor> Somwhat relevent, pr #900 proposes to eliminate the points and scalars allocation from secp256k1_ecmult_strauss_batch, which moves in the opposite direction as elichai2 is discussing.

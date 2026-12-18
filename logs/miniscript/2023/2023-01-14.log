@@ -1,0 +1,72 @@
+00:55 <benma> hi everyone. i am currently doing a deep dive into miniscript. darosior made me aware of this channel, thanks darosior :)
+01:00 <sipa> hi!
+01:00 <benma> i was wondering about a particular thing: when counting the ops to check the ops limit, the multisig keys are treated specially, as they appear in the witness, not in the script. however, why not just always include the keys in the count unconditonally? the way i understand it is that the only case where the max ops count would be reduced is if no satisfaction exists that includes the keys, but why would anyone incl
+01:00 <benma> ude a multisig in a script if it can never be executed?
+01:01 <sipa> you could have an or_b between two multi's for example
+01:01 <sipa> you can never execute both in the same spend, so the maximum of the two ops is what matters
+01:02 <benma> yeah, i get that the maximum of both should be taken, but then why are they accounted for separately?
+01:02 <benma> talking about this: https://github.com/sipa/miniscript/blob/be0655fe76a7842eafbca8cfbbde2210126eb413/bitcoin/script/miniscript.h#L313
+01:03 <benma> sounds to me like `k` could just be include in `count` and skip all the sat/dsat paths
+01:04 <benma> the only case that i can come up with where it matters in in scripts like `and_v(v:0, multi(...))`, where the multisig is never executed
+01:06 <sipa> Hmm, I don't think that's right. Every subexpression can be non-executed, executed and satisfied, or executed and dissatisfied.
+01:06 <sipa> And which of those happen depends on what the expressions around it do.
+01:07 <sipa> E.g. or_c doesn't execute the second branch if the first is satisfied, while or_b always executes both.
+01:09 <sipa> But maybe I don't understand exactly what you mean.
+01:11 <benma> maybe i can rephrase. if in CalcOps() you returned `{1+keys.size(), 0, 0}` for multisig here:
+01:11 <benma> https://github.com/sipa/miniscript/blob/be0655fe76a7842eafbca8cfbbde2210126eb413/bitcoin/script/miniscript.h#L781
+01:12 <benma> then the resulting op limit is still safe to use in the limit check, as the keys are always counted
+01:13 <benma> is there a miniscript that you can think of where this sigop limit is too conservative and the keys should not have been counted?
+01:14 <sipa> let me think about that
+01:22 <benma> perhaps a more general question is: if there is a subexpression in a miniscript that can never be executed under any possible satisfaction, shouldn't the miniscript be marked as invalid? if it was, then the ops count algo could discard this added complexity.
+01:23 <benma> and of course also help the user avoid using scripts that are overly complicated :)
+01:30 <sipa> Hmm, clearly it's possible, with an or_c(1,X), the X is never executed
+01:30 <sipa> But I don't understand what this has to do with your point.
+01:32 <sipa> Let me try to think this through more.
+01:41 <benma> yeah it's obviously possible, i.e. `andor(0,multi(1,k1,k2),pk(k3))` is a valid miniscript where the multi can never be executed, so the keys are not counted towards the limit. this is clear enough. this script is clearly not desirable though, as it is equivalent to `pk(k3)`. more generally, it seems to be any miniscript with such non-executable subexpressions is not desirable. but maybe i am wrong?
+01:47 <sipa> Yeah, I don't see how they can be useful - they're always equivalent to a simpler one.
+01:52 <benma> so patterns like `and(0, ...)` and `or(1, ...)` could all be rejected? 
+01:54 <benma> `thresh(...)` too if there are no `k` of `n` that satisfy  
+01:56 <sipa> Yeah, they could; I'm not convinced that's useful, though.
+01:56 <sipa> You seem to think that disallowing never-executed subexpression would simplify the ops counting logic?
+01:56 <benma> the reason i am thinking about all of this is because i am implementing a parser/analyzer for learning, and was surprised at the complexity of CalcOps(), thinking that no sane script would this. 
+01:57 <benma> of course making an analysis for disallowing never-executed subexpressions just moves the complexity elsewhere, but at least there it seems a little more useful
+01:58 <benma> *no sane script would need this
+01:58 <sipa> well we do have to consider two distinct use-cases i think
+01:59 <sipa> one is miniscript as an analysis tool, part of the workflow of designing scripts and reasoning about their correctness
+01:59 <sipa> and for that, useless constructions are pointless
+02:00 <sipa> but on the other hand, it can also function as a generic signing/spending tool, and if you already have funds locked up accidentally in a partially-useless script, you may still want to be able to get them out
+02:01 <benma> you mean for backwards compatibility for miniscript users who used such scripts? 
+02:01 <sipa> well, or anything
+02:02 <sipa> i mean: all else being equal, miniscript covers as wide a set of scripts as possible, even apparently useless things
+02:05 <benma> from this perspective it makes sense. thanks!
+02:07 <sipa> That said, I'm not sure we made the right call with some of resource limit computations, and being as accurate as they are.
+02:07 <sipa> It's definitely possible that simpler constructions are possible that don't practically disallow anything useful, but would have simplified implementations.
+02:08 <benma> you mean different kinds of fragments, or are you talking strictly about the limit computations?
+02:09 <sipa> i was talking about limit computations, but it certainly applies to other things of the design too
+02:10 <benma> but as you say, they should be accurate when used as a generic signing tool. what alternatives did you have in mind that might have been better in hindsight?
+09:48 <darosior> benma: not sure whether you got the response to your initial question. Maybe you know already but let me explain why we have these separate counts in the first place. The maximum number of opcodes in a script is 201. This check is done by the interpreter before branching on whether to execute the opcode currently read:
+09:48 <darosior> https://github.com/bitcoin/bitcoin/blob/8915e4d9f5b7e360f70d2f67baa99cca451a10da/src/script/interpreter.cpp#L450-L453 (check for max ops), https://github.com/bitcoin/bitcoin/blob/8915e4d9f5b7e360f70d2f67baa99cca451a10da/src/script/interpreter.cpp#L482 (branch on whether to execute the current opcode). But in the specific case of CHECKMULTISIG, the
+09:48 <darosior> number of opcode may be incremented *after* branching of fExec! https://github.com/bitcoin/bitcoin/blob/8915e4d9f5b7e360f70d2f67baa99cca451a10da/src/script/interpreter.cpp#L1118-L1120. This means that the number of opcodes will depend on what spending path is chosen. Counting all multi()s as always executed would be overly restrictive and prevent
+09:48 <darosior> using, albeit large, potentially reasonable scripts.
+10:07 <benma> darosior: i see that logic, but i fail to come up with a reasonable script that contains a multisig which is never executed. if it is never executed, it may as well be removed from the script.
+10:18 <darosior> benma: it's not never executed. It's just that they aren't all executed *at once*
+10:19 <darosior> For OP_IF <X> OP_ELSE <Y> OP_ENDIF either you execute X or Y, but not both at once. It's what we mean by unexecuted here
+13:33 <benma> darosior: i don't think that's true. for the ops count, you need to consider the worst case, as it has to be below the limit under all circumstances (all possible satisfactions). 
+13:35 <darosior> benma: yeah and often the worst case is not the addition of all paths as if they were all executed at once. For instance take `or_i(multi(20,k1,k2,...,k20),multi(20,k'1,k'2,..,k'20))`. The worst case executed ops here is always 25, not 45.
+13:52 <benma> i am aware, but still, both lhe left and right expressions are accounted for by `max(ops(left), ops(right))`, as either left or right can be executed. in this case, the part of the CalcOps algorithm that checks if the multi's are part of any satisfaction (to determine if the key ops should be counted) is not needed.
+14:10 <sipa> Hmm, can you suggest an actual patch that would make the simplification you're thinking of?
+14:11 <sipa> That may be easier to help find a concrete non-useless case where the difference matters.
+14:11 <sipa> Or alternatively, convince us that it's harmless
+14:14 <darosior> benma: but you can't simply do max(ops(left),ops(right)) because some ops are always counted no matter what path is chosen. You necessarily need to account separately for the "static ops count" and the "dynamic ops count". But i agree with sipa, i'd be interested in seeing a patch, maybe i'm missing something.
+14:53 <benma> darosior: i think you are missing my point. as an exercise, try to come up with a miniscript that contains a multisig, in which the max ops count does not include the number of keys in that multisig. you will see that this only happens if the multisig is *never* executed, in which case it could also be just omitted from the miniscript
+14:56 <benma> if you assume every multisig that is present in the miniscript could be executed in one of the satisfactions, the keys in it need can be counted towards the max op unconditionally, which would simplify the CalcOps algorithm a lot
+15:00 <sipa> Hmm, I really don't see how that follows.
+15:01 <sipa> Knowing what exactly you mean to do instead would really help.
+15:04 <benma> gotta go now unfortunately - i'll follow up with a hopefully clearer explanation
+17:31 <benma> darosior: you were not missin my point, i was missing yours! i took more time to properly understand this thing and now i think i get it. sorry for wasting everyone's time :x 
+17:32 <benma> if i find time to write a blog post about all of this, i'll be sure to explain it so the next person looking at this will hopefully have an easier time :)
+17:40 <sipa> @benma No worries, I'm glad someone is actually having a deep look!
+18:22 <benma> thanks. one of the surprises i had is that in if..else..endif, also unexecuted op codes are counted. does that have a good reason, or is it basically simply not worth the effort to code an exception for?
+18:22 <benma> (back then, of course changing it now makes no sense)
+18:24 <sipa> You'll have to ask satoshi.
+18:25 <sipa> Tapscript doesn't have ops limits anymore.

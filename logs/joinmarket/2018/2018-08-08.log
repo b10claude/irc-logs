@@ -1,0 +1,113 @@
+03:32 <grubles> anyone know when wasabi wallet coinjoin rounds happen? every 24 hours, right?
+09:38 <undeath> waxwing: the bug might be in displayall, not in the sync code. that seems more likely
+10:09 <waxwing> ah. good thought. just got back, am going to start testing without qt (on regtest) to isolate that factor.
+10:10 <waxwing> grubles, re wasabi: i asked nopara about that ,he told me he doesn't want to put the time publically, something to do with DOS. or i might have misunderstood.
+10:10 <waxwing> afaik you just have to leave it running and wait. i did the first 2 or 3 rounds, but stopped after that. seemed to be working fine, apart from the point you mention
+10:11 <waxwing> (that you don't know when it's going to happen. i think it's supposed to be 24 hours if not 100, but not sure if that's actually enforced.
+10:22 <undeath> I'm pretty sure when you do displayall more than once things will go wrong. That was a possibility I didn't consider when writing the code. The cli only calls it once and then exits. Everything else can result in weird behaviour
+10:29 <waxwing> yeah it's not that, though
+10:30 <undeath> you see the same thing on cli?
+10:30 <waxwing> i've isolated it to : doing a direct send (although i bet it's the same with sendpayment) *in the Qt* ... so that's good.
+10:30 <waxwing> it's a pretty weird error. it's basically choosing a change address a gap limit away, something like that. still tinkering.
+10:33 <waxwing> when i say "it's not that" i meant it's not about displayall. the fast vs not fast is only important in as much as, the fast sync is kind of more robust, it can still find the coins whereas the not fast doesn't as it only scans up to the gap limit, whereas the "fast" (badly named) is just a different algo and is more insistent on finding all coins (which is why i kind of wanted to shift entirely to that algorithm, whether it's actually faster or 
+10:33 <waxwing> so that's a side issue here.
+10:35 <undeath> I see. this is very weird
+10:36 <waxwing> yep. after another run, same pattern. coins were in mixdepth 4, internal, index 8.
+10:36 <waxwing> after spend, change is created in index 15.
+10:37 <waxwing> this is all me testing on regtest but i saw the same pattern on the (Qt) sendpayment i did on mainnet.
+10:37 <waxwing> ok i'll actually look at the code now since i've got some idea what's actually happening.
+10:38 <waxwing> hmm before that .. i guess, the wallet.index must be set forward 6 (7?) somehow in the syncing before it starts the coin sending. somehow. why would that be Qt? maybe something happens in scripts version, outside the syncing code, in the calling script.
+10:38 <waxwing> and isn't happening here. that could explain it.
+10:39 <undeath> maybe it's generating addresses somehow somewhere?
+10:39 <undeath> does qt do an implicit display[all] before the sendpayment?
+10:41 <waxwing> it calls sync_wallet and then it calls get_wallet_printout to get the addresses.
+10:42 <waxwing> i don't think this is about display tho' . it's not displaying addresses wrongly, it's setting the index wrong before it gets a change address.
+10:42 <undeath> get_wallet_printout calls wallet_display which I think is the culprit
+10:44 <waxwing> so is it like, wallet display is going to set the index forward gaplimit , whatever the index is now?
+10:44 <undeath> yes, I think so
+10:45 <undeath> there is probably a reason its first LOC does wallet.close()
+10:45 <undeath> because it does things it does not reverse and didn't care about what happens to the wallet later on
+10:45 <waxwing> undeath, side point, you asked in your FIXME, why does the xpub if/else exist; the answer is because you're only going to "hand out"/export external address xpubs, not internal ones.
+10:46 <undeath> I'm sure that may depend on your use case, but point taken
+10:46 <waxwing> probably? isn't that wallet.close() line part of your stuff?
+10:46 <undeath> it is
+10:47 <undeath> I was just a little lazy when implementing that because I did not consider the possibility of the method being called more than once and not right before program exit
+10:47 <waxwing> ok, np, i know the feeling of not remembering details of what i wrote :) anyway, yeah ... don't we want display to be stateless? i guess that's what you're trying to achieve with the .close()
+10:48 <undeath> yes, I will fix that
+10:49 <undeath> there are probably some more wallet.close() in wallet_utils that should be removed with that insight
+10:50 <waxwing> can you explain the relevance of .close() to this? i don't get it
+10:50 <waxwing> how does it affect the index?
+10:51 <undeath> the close does not affect the index
+10:51 <undeath> but the stuff happening later on
+10:52 <undeath> as a fix, can you try to add after line 375 (right after the for block)
+10:52 <undeath> wallet.get_next_unused_index(m, forchange, unused_index)
+10:52 <undeath> err     
+10:52 <undeath> wallet.set_next_index(m, forchange, unused_index)
+10:52 <undeath> that, and removing the wallet.close() should do the trick
+10:53 <waxwing> thx will try it
+10:57 <waxwing> yeah that fixed it. moves forward from 15 to 16, as expected.
+10:57 <waxwing> now i will actually read code a bit :)
+11:03 <undeath> ok, that was actually the only place I relied on the wallet.close() hack
+11:08 <waxwing> ok i lied i did more tests. that fix seems to result in correct behaviour. gonna run more sendpayment and tumbler tests with it.
+11:08 <waxwing> is that the fix you think we should go with? something seems a bit off with updating the index in that function, the sync is already supposed to have happened there, no?
+11:11 <undeath> that's the correct fix
+11:11 <undeath> in order to generate the "new" addresses we need to advance the index
+11:13 <waxwing> oh generating new addresses
+11:14 <waxwing> afair the old version of the code had a "raw" get address that didn't automatically increment the index. so you call one version of the function to simply get the address, another to *take* an address (use it up, hence increment index)
+11:14 <waxwing> i mean presumably it's the same here. anyway perhaps academic.
+11:15 <undeath> I'm more a fan of "explicit is better than implicit" here. It's too easy to accidentally use the wrong method
+11:16 <waxwing> sure. it's fine. perhaps more explicit naming helps; imagine "read_address" vs "consume_address"
+11:17 <undeath> the problem is that the wallet has some asumptions about the scripts it knows and the ones it hands out
+11:17 <undeath> and that might end up being in a very weird state if you could query arbitrary addresses
+11:18 <undeath> namely it assumes that if you query address at index i, it already knows all up to (i-1)
+11:19 <undeath> pushed a fix
+11:20 <waxwing> thanks
+13:00 <waxwing> ok i've got a patch for Qt, it's probably about 15 lines all told (trivial now the above is fixed). it seems to be working with that. will apply after merge.
+13:01 <waxwing> will take a bit of a look at electruminterface. anyone else tried anything with the PR?
+13:42 <waxwing> i think electruminterface probably isn't going to work with big wallets. but there is a strong argument not to use them. there's a strong argument to not support it.
+13:42 <waxwing> oh sorry repetition was unintentional :)
+14:00 <waxwing> undeath, 'script' fields are coming out unhexlified, don't know if you noticed
+14:02 <waxwing> also in the report on no available podle commitment you get stuff like: 
+14:02 <waxwing> For reference, here are the utxos in your wallet:
+14:02 <waxwing> defaultdict(<type 'dict'>, {0: {u'**txid:n**': {u'path': ('\xd1\xb6=', 2147483697, 2147483648, 2147483648, 0, 0), u'address': '**address**', u'value': **amt**, u'script': '\xa9\x14\x...script in binary ...x87'}}})
+14:04 <waxwing> i'm now "happy" that electruminterface is kinda only basically working taker side, much as it was before (was never workable for Maker), although i'll do a couple more tests.
+14:05 <waxwing> so i'll just leave this as is for a couple of days, then merge, then add a patch for Qt to make sure that works, then have it in master for a while before there's a release.
+14:05 <waxwing> also you may want to add a bit in the README and docs/ folder instructions documents undeath, especially for wallet conversion
+14:31 <undeath> yes, will write some documentation for the wallet conversion
+14:31 <undeath> anything else that needs documenting?
+14:33 <undeath> user feedback mostly lacks any kind of abstraction layer in jm, that's why you (now) sometimes see data that is not really suitable for humans to read
+14:59 <waxwing> yes. at least print hex not binary. it's in the log printouts for transactions and also that ^ , before it was like at the very end of this page: https://github.com/JoinMarket-Org/joinmarket/wiki/Sourcing-commitments-for-joins
+14:59 <waxwing> yes i know it's crap but no need to make it worse :)
+15:04 <grubles> waxwing, ah ok. thx. re: wasabi.
+15:05 <undeath> ah, the podle debug output even has user output abstraction, it just needs to be adopted
+15:06 <undeath> I'll have a look at that and other instances where the data is logged
+15:09 <waxwing> it's there and when the scripts are printed out as part of the transaction inputs (the deserialized transaction printed in debug). iirc.
+16:53 <arubi> waxwing, I'm curious, are you manually testing these things?  I mean, run makers\takers locally on miniircd and do a bunch of operations from the user-executed scripts?
+17:07 <arubi> reason I'm asking, something like that sounds a lot like core's functional tests.  if you have an established flow that you're going over, maybe it can be automated
+17:09 <undeath> ygrunner automates taker/yg
+17:14 <arubi> oh cool, yea I remembered there was some way to run a local network of takers\makers and even interact with it
+17:23 <undeath> not taker, but multiple ygs
+17:26 <arubi> ah okay, so you'd be running the taker yourself
+17:27 <undeath> exactly
+17:27 <undeath> but it already creates a wallet for the taker
+17:28 <waxwing> it's nowhere near good enough to rely on unit tests, especially with such a broad set of functionality as we have here. i'd be a lot more casual about it with things that don't touch the main body of code (signing, wallets), but here, great care has to be taken. manual testing has already thrown up several issues.
+17:30 <arubi> yea I bet.  I think that's also the point of core's functional tests.  run the stuff as if a user does it
+18:14 <waxwing> maybe i should clarify, when i asked other people to "test" i really just meant run with the PR instead of release/master. i've been doing it since yesterday. i don't think a yieldgen will find any issues (except they need to run the conversion script on the wallet)
+18:18 <arubi> I'm ashamed to say that I'm still not running jm myself..  coins are in hsm, I don't trust my computers\network setup enough to leave coins on a pc :(
+18:20 <arubi> next vacation I'm setting up a full fledged local joinmarket setup.  it's decided :)
+18:31 <waxwing> arubi, well, i wasn't really asking you, don't worry about it :) just anyone who's running at the moment.
+18:40 <arubi> yea I realize, but still I wanna explore jm-cs so I can at least feel comfortable with the interface when I finally have a proper setup :)
+19:46 <undeath> waxwing: pushed a commit to fix the output formating
+19:47 <waxwing> gotcha, cheers
+19:49 <waxwing> i'm ready to add just one commit for Qt, but will wait 1-2 days. oh, and you'll do that extra one for a bit more docs right.
+19:49 <undeath> yep, sure
+19:50 <undeath> anything besides the wallet conversion that needs documenting?
+19:52 <undeath> and do you still prefer to have this included in the release that features the new wallet implementation? https://github.com/JoinMarket-Org/joinmarket-clientserver/issues/62#issuecomment-318890399
+19:52 <waxwing> i don't think so re:doc
+19:52 <undeath> I could work on that next
+19:52 <waxwing> undeath, i think so.
+19:53 <undeath> it would kinda make sense since ppl have to convert their wallet anyway I think
+19:54 <undeath> so they can in the same process also move their files to ~/.joinmarket
+19:55 <waxwing> this seemed to work ok: https://github.com/AdamISZ/CoinSwapCS/blob/master/coinswap/configure.py#L253-L262
+19:55 <waxwing> well, wrong highlighting, the whole function. but then again not sure i tested it off-linux.
+19:56 <undeath> ah, cool

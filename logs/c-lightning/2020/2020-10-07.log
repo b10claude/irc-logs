@@ -1,0 +1,167 @@
+00:41 -!- niftynei changed the topic to: Next meeting here @8PM UTC Monday Oct 19!  Chat about the C-lightning implementation: https://github.com/ElementsProject/lightning https://lists.ozlabs.org/listinfo/c-lightning  Current Version: https://github.com/ElementsProject/lightning/releases/tag/v0.9.1 Logs at http://gnusha.org/c-lightning/ Dev Roadmap: https://github.com/ElementsProject/lightning/wiki
+03:37 <az0re> rusty: So it looks like I should change (from git HEAD) plugins/bcli.c:560 to `params[0] = "49";` (or whatever we end up using) to change the fee estimation for the `normal` rate.   And also I should change plugins/bcli.c:517 to something like `stash->slow * bitcoind->max_fee_multiplier);` to reduce the maximium feerate my node is willing to negotiate.
+03:37 <az0re> Does that sound about right?
+03:39 <rusty> az0re: it does, but beware the second change.  If a peer tries to set more than that, we *close the channel*; I would leave it alone.
+03:39 <rusty> (Rememebr, they're paying the fees, except for HTLC transacitons where we pay some)
+03:39 <rusty> (If they're not paying the fees, they can't update them)
+03:40 <az0re> Hmmm
+03:40 <az0re> Maybe I misunderstand the context of this negotiation
+03:40 <az0re> I thought this was for a mutual close
+03:41 <zmnscpxj__> used for both
+03:41 <zmnscpxj__> though the second change is only for unilateral
+03:41 <zmnscpxj__> what are you trying to do?
+03:42 <az0re> I'm trying to avoid paying excessive fees
+03:42 <az0re> I can control the funding tx feerate just fine
+03:43 <zmnscpxj__> for a channel you opened
+03:43 <zmnscpxj__> ?
+03:43 <az0re> Yes
+03:43 <zmnscpxj__> well, for a mutual close, this is a negotiation
+03:43 <az0re> So I have two goals:
+03:43 <az0re> 1) Avoid agreeing to excessive fees in a mutual close negotiation
+03:43 <az0re> 2) Limit the size of the allowable unilateral close feerate to something bigger but still not so extreme
+03:44 <az0re> I got burned by both already...
+03:44 <zmnscpxj__> ah
+03:44 <zmnscpxj__> these are very hard problems actually
+03:44 <az0re> :-\
+03:44 <zmnscpxj__> first, if the non-opener side has an HTLC it is interested in, that is on the channel you opened
+03:44 <zmnscpxj__> and *you* go offline
+03:45 <zmnscpxj__> it has to have a unilateral close *you* signed that it can make appear onchain quickly, i.e. high fee
+03:45 <rusty> az0re: well, I have a patch I'm working on now whch changes the default close rate to slow (i.e. 100 ECONOMICAL).
+03:45 <zmnscpxj__> rusty: mutual close?
+03:45 <az0re> That's fine with me just so long as their need to get a quick onchain tx doesn't cost *me* so much
+03:46 <zmnscpxj__> az0re: unfortunately with the *current* spec, yes, it does cost *you* much :)
+03:46 <az0re> rusty: Cool beans.  Although I worry 100 ECONOMICAL might be too low.
+03:46 <az0re> So, the spec needs to be changed lol
+03:46 <zmnscpxj__> which is why there are discussions on anchor commitments, also t-bast recent post on lightning-dev as well
+03:46 <az0re> I'm sure this is super hard
+03:46 <zmnscpxj__> yes, onchain fees are always a problem
+03:46 <zmnscpxj__> squared by the fact that there are now two nodes interested in the feerates
+03:47 <az0re> Some sort of fee sharing I think is the way to go, to align incentives
+03:47 <rusty> zmnscpxj__: yes..
+03:47 <rusty> az0re: yes, dual opening does this, in fact.
+03:47 <zmnscpxj__> anchor commitments "should" help with this
+03:47 <zmnscpxj__> (emphasis on "should")
+03:47 <zmnscpxj__> rusty: but only on the funding tx IIUC?
+03:48 <az0re> I didn't realize dual opening was a thing; I tried to open a channel to a node who opened one to me, got an error, and assumed it wasn't possible
+03:48 <zmnscpxj__> dual opening is a new thing, where both of you arrange to open a single channel at the same time
+03:48 <zmnscpxj__> note that other LN implementations support multiple channels per peer, we in C-Lightning deliberately do not support this as policy
+03:48 <az0re> And what, commitment tx fees are split 50/50?
+03:49 <rusty> zmnscpxj__: we'll use it for shutdown and splice, too.
+03:49 <az0re> Aha I see
+03:49 <zmnscpxj__> ah...?
+03:49 <az0re> Or there are just two channels each with its own funding and commitment tx
+03:49 <rusty> az0re: you're always better off making a triangle, TBH
+03:49 <zmnscpxj__> yes
+03:50 <az0re> rusty: Justice Kavanaugh agrees
+03:50 <zmnscpxj__> so I can induce a victim to donate fees in a outgoing-capacity-draining attack I mount?
+03:50 <az0re> No idea how to do that with LN channels, though ;)
+03:50 <rusty> zmnscpxj__: always true, right?
+03:51 <zmnscpxj__> yes, but if dual-funding shares fees even on closing, then the passive waiter on dual funding is induced to donate fees *in addition*
+03:51 <zmnscpxj__> unless we specifically limit dual-funding to requiring a command "I allow allocating n satoshi to node X when it dual-funds to me"?
+03:52 <zmnscpxj__> and default to "no I do not have funds" when somebody wants to dual-fund, even if we have onchain funds.
+03:52 <rusty> zmnscpxj__: actually, I think that the commit tx funding is unchanged, sorry.  But closing will be fair split by weight.
+03:53 <zmnscpxj__> mutual?
+03:53 <az0re> rusty: fair split by weight on commitment tx fees for a dual-open channel--correct?  just to make sure I'm on the same page
+03:54 <rusty> zmnscpxj__: yes, sorry, closing.  Perhaps we should make person who proposes close (or initial opener?) pay for input and core, then split the rest?  Or maybe simply split according to output ratio?
+03:54 <rusty> niftynei is the one implementing it.
+03:55 <zmnscpxj__> for mutual, output ratio seems appropriate at least.  Or change the negotiation to "I am willing to pay n satoshis in fees", which is nearer to the control that users want
+03:55 <rusty> az0re: no, I misspoke.  The current proposal splits the funding tx fees depending on who proposes what inputs and outputs.  But I think we left the commit tx alone.
+03:55 <zmnscpxj__> ah, okay
+03:56 <az0re> OK
+03:56 <az0re> I like the person who proposes close pays for a chunk of it
+03:57 <zmnscpxj__> but anyway, az0re: onchain fees have been a headache for a long time, because it can be used in some attacks. low fee to delay them, high fee to drain them
+03:57 <az0re> Maybe after some weight threshold
+03:57 <az0re> That makes sense
+03:58 <az0re> To automate reasonable behavior in all situations is surely not easy
+03:58 <az0re> Especially with the underlying nondeterminism in block mining
+03:58 <zmnscpxj__> definitely
+03:59 <zmnscpxj__> and since we use pre-signed txes, fees that are reasonable *now* when both of you are online, could be too low or too high later when one of you is offline
+04:00 <zmnscpxj__> which is what squares the problem
+04:00 <zmnscpxj__> anchor commitments allow for lowballing the presigned fees, but now commitments are larger and thus more expensive in blocksize too, sigh
+04:01 <az0re> Now I get it
+04:01 <az0re> And basically whoever wants the funds urgently can CPFP it and *they* pay for it
+04:02 <zmnscpxj__> with anchor commitments, yes
+04:02 <az0re> makes good sense
+04:02 <az0re> I wonder what effect it has on transaction distinguishability
+04:02 <zmnscpxj__> without it, because of the CSV restrictions on the scripts that ensure correct behavior, it is not possible to CPFP
+04:02 <az0re> Does it make LN commitment transactions stand out?
+04:03 <zmnscpxj__> which is why we need anchor commitments
+04:03 <zmnscpxj__> Even today, LN commitment transactions already stand out
+04:03 <az0re> On a mutual close?
+04:03 <az0re> Don't the look just like a CoinJoin tx?
+04:03 <zmnscpxj__> mutual closes do not use commitment txes
+04:03 <az0re> Oh, right
+04:03 <zmnscpxj__> but on a mutual close, that is a 2-of-2 being openly spent
+04:03 <zmnscpxj__> on both a unilateral and a mutual close, you are spending a single 2-of-2
+04:04 <zmnscpxj__> and nearly every use of the 2-of-2 now is Lightning
+04:04 <az0re> Especially with different utxo sizes
+04:04 <az0re> I see
+04:04 <zmnscpxj__> because if you are going to do mutisig on your *own* funds you would do "never go to sea with two chronometers, bring either one or three"
+04:04 <zmnscpxj__> meaning you will either do 1-of-1 P2WPKH, or start with 2-of-3 at minimum
+04:05 <zmnscpxj__> so 2-of-2 has a very high probability of being an LN channel close
+04:05 <az0re> Not necessarily, but probably you're right
+04:05 <az0re> Only in some very niche situations
+04:05 <zmnscpxj__> yes
+04:05 <zmnscpxj__> so if you see a 2-of-2, with high probability it is an LN channel close
+04:05 <az0re> and for those situations plain old shamir's secret splitting makes more sense than a multisig scheme
+04:06 <zmnscpxj__> yes, if you are a single entity who wants to split your key
+04:06 <zmnscpxj__> so it looks like 1-of-1 onchain
+04:06 <az0re> Right, and costs less
+04:07 <zmnscpxj__> anyway, the hope is that unilateral closes are rare, so making commitment txs stand out is considered not a problem, since 99% of the time (we hope) it will not be used
+04:08 <zmnscpxj__> and in current blockchain, even mutual closes stand out as well
+04:12 <az0re> Yep
+04:13 <az0re> And if they stand out anyway, might as well use anchor commitments
+04:13 <zmnscpxj__> yes
+04:13 <az0re> BTW, here's the latest version of my "low-fee routing diversity" node recommender: blob:http://aco6injncogk3siaubyh5sterx7w5pocqdrm7mna7u4wuukscgnqpeid.onion/691dd8a8-d3a9-4ee0-aee7-01198893ad5f
+04:15 <az0re> It's pretty slow, as it runs pairwise maxflow between root_node and all other nodes, for each potential peer node
+04:15 <zmnscpxj__> ok
+04:16 <az0re> But compile with cython and you'll get good results within the first 100 peers tried, and it should finish in a couple hours max
+04:16 <zmnscpxj__> "hours" oh my
+04:16 <zmnscpxj__> getting a 404
+04:17 <zmnscpxj__> tried on both tor browser and torify wget
+04:17 <az0re> err what?
+04:18 <az0re> try http://aco6injncogk3siaubyh5sterx7w5pocqdrm7mna7u4wuukscgnqpeid.onion/#MJbf7-YDryg-auXmSFYBTg
+04:18 <az0re> or maybe blob:http://aco6injncogk3siaubyh5sterx7w5pocqdrm7mna7u4wuukscgnqpeid.onion/8cc9ac60-ae58-431d-b0c6-86ce22a544f5
+04:18 <zmnscpxj__> got
+04:18 <az0re> I don't know why riseup makes it so difficult to use a pastebin service :P
+04:19 <zmnscpxj__> got it
+04:19 <zmnscpxj__> thanks
+04:19 <az0re> cool
+04:19 <zmnscpxj__> will go poke at it in a few weeks, sorry
+04:20 <az0re> no worries
+04:22 <az0re> maybe I'll go through and speed it up by then; it currently duplicates a lot of effort in the interest of better clarity
+04:22 <az0re> Most of the maxflows do not need to be recomputed every time
+05:04 <rusty> az0re: https://github.com/ElementsProject/lightning/pull/4113, I'll be happy to update the value of "normal" too over, depending on what our best guess is from your observations.
+05:16 <az0re> Cool, thanks
+05:16 <az0re> The removal of commit-fee-min/max just removes any constraints that we have on channel opening requests from peers, right?
+05:17 <az0re> rusty^
+05:17 <zmnscpxj__> `update_fee` as well I think?
+05:17 <rusty> az0re: no, they were unused since a while ago.  We actually use hardcoded values.
+05:18 <zmnscpxj__> !!
+05:18 <rusty> zmnscpxj__: well, hardcoded factors :)
+05:18 <zmnscpxj__> ah, yes
+05:18 <zmnscpxj__> but we have an option to ignore them
+05:18 <zmnscpxj__> so I thought it was that
+05:18 <az0re> But what's this removed in lightningd/options.c:711?
+05:19 <az0re> Oh just sanity checking for the config values, I see
+05:19 <rusty> az0re: you could set them, but yeah, they were only used for that sanity check.
+09:32 <ark> zmnscpxj__: Why don't you support the opening of multiple channels per peer?
+11:08 <ark> zmnscpxj__: Why don't you support the opening of multiple channels per peer?
+11:10 <jasan> ark: Did you see Rusty's Getting Started webminar? https://www.youtube.com/watch?v=fab4P3BIZxk
+11:11 <jasan> ark: time 46:50
+11:12 <jasan> the idea is that upgrading a channel is better than having multiple distinct channels between nodes
+11:12 <ark> no, are there any answer to my question?
+11:12 <jasan> And upgrading a channel is not yet implemented IIRC.
+11:13 <jasan> ark: I thought there is exactly the answer to your question.
+11:14 <jasan> Of course a general answer. If you are really interested in personal answer of zmnscpxj as to why they do not support opening multiple channels, I can not answer for them.
+11:17 <ark> I already know that it is better to update the channel or have an opening with dual financing, but as currently none of that is implemented. Well, it is a bit frustrating to obtain mutual liquidity if you cannot open more than one channel per node.
+11:23 <jasan> ark, I can provide you mutal liquidity with keysend.
+11:24 <jasan> You open a channel, I send you half of it by keysend.
+11:24 <jasan> (or by paying your invoice, but keysend is easier and does not require you to do any invoice)
+11:25 <jasan> Ah, actually, err
+11:25 <jasan> If you open the channel, then you would have to keysend to the other side.
+11:25 <jasan> But I can send you funds on-chain.
+11:27 <jasan> Or I can open the channel to you.
+11:28 <jasan> And keysend a half to you. That's what I do.
+11:33 <ark> Now, but the ideal would be not to have to trust that the other person is going to pay you back
+11:46 <jasan> Sure. That's why I am opening a channel and such incoming channel should already help as it is, without me throwing satoshis with keysend :)

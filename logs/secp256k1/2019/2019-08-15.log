@@ -1,0 +1,67 @@
+20:32 <elichai2> Will a hash to curve function in secp256k1-zkp be conceptually ACKed? (still deciding between "Try and Increment"(loop with incrementing the hash until quad residue), "Try and rehash"(the same but hashing the result every try) or something like Icart's function or just if it's on the curve without relation to quad residue)
+20:34 <elichai2> One question would be should the data to this function be considered secret, and if so then acheiving constant timeness is a bit harder(but possible). I personally don't think it should be considered secret because the main use case I see is for a "verifiable unsolved point" such that you show that your point has no known DL
+20:35 <sipa> for what purpose?
+20:35 <sipa> i know cases where a hash-to-curve operation operates on secret data and one where it operates on public data
+20:36 <sipa> generally something like this will be part of a particular protocol, so you should implement whatever that protocol requires
+20:36 <elichai2> I see right now only use cases for public data. I.e proving that this point has no known DL (for example an internal key in taproot)
+20:37 <nickler> there is already hash to curve in secp-zkp using shallue_van_de_woestijne https://github.com/ElementsProject/secp256k1-zkp/blob/secp256k1-zkp/include/secp256k1_generator.h#L63
+20:37 <sipa> yeah, that's a fairly complicated constant-time one
+20:37 <sipa> but it's part of our generator system there, so it can't be changed
+20:38 <sipa> without breaking deployed systems
+20:38 <nickler> elichai2: for internal taproot keys hash to curve isn't really needed https://github.com/sipa/bips/pull/43/files
+20:39 <elichai2> ha. and there `seed32` is a secret number
+20:39 <elichai2> *?
+20:40 <nickler> exactly
+20:41 <elichai2> could you explain the reason why it's secret? (i'm curious)
+20:41 <sipa> elichai2: it's not secret, but it needs to be compatible with places where it's used with a secret input :)
+20:41 <sipa> (iirc)
+20:42 <sipa> it's for confidential assets
+20:42 <elichai2> btw, why hash of der serialization and not just hash of "This is an alternative generator" that feels more obviously not maliciously chosen
+20:42 <sipa> DER?
+20:42 <sipa> there is no DER involved
+20:42 <elichai2> sipa: what do you mean when it's used with it? don't you just create a generator and only then just multiply it by your secret?
+20:42 <elichai2> sipa: talking about: https://github.com/sipa/bips/pull/43/files
+20:43 <sipa> heh, that's nonsense
+20:43 <sipa> it's the serialization of G
+20:43 <sipa> but DER is only ever used for ECDSA signatures, not elliptic curve points
+20:44 <elichai2> yeah lol, that's why it seemed even weirder
+20:44 <sipa> and the reason G is used in the input is because that guarantees there is no known ratio between G and the outcome of that function
+20:45 <sipa> if G wasn't used in the hash, it's possible that G secretly was chosen in function of the output of that function
+20:45 <sipa> (without public knowledge)
+20:45 <elichai2> oh rightt in CA you need to make sure there's no way to find some x such that x*G == commitment(a*G + b*H)
+20:45 <sipa> i think you're confusing with just pedersen commitments; those don't need hash2curve
+20:46 <elichai2> aren't they the reason for a second generator there?
+20:46 <sipa> elichai2: the reason is just that maybe CA operations need to run on an HSM at some point, when signing for secret asset types
+20:46 <sipa> elichai2: yes, you need a second generator for Pedersen commitments, but no hash2curve
+20:46 <sipa> just single fixed static second generator
+20:47 <elichai2> right
+20:47 <sipa> but CA needs one generator per asset type
+20:47 <sipa> and the assets are dynamic, so new generators need to be generated on the fly
+20:47 <sipa> and in some scenarios, which aren't implemented, those generators may need to be computed from secret data
+20:48 <elichai2> ohh
+20:48 <sipa> so we chose a hash2curve function that actually can be implemented in a constant-time fashion, even if we don't care about the constant-timeness now
+20:50 <sipa> elichai2: in any case, for random-looking taproot internal keys with no known DL, you don't need hash2curve
+20:51 <elichai2> so how would you choose a random point that all participants in the taproot will agree it has no known DL?
+20:51 <sipa> One example of such a point is ''H = point(0x0250929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0)''
+20:51 <elichai2> (in the simple test I wrote I did the simplest possible thing, but that's for testing and temporary: https://github.com/elichai/bitcoin/commit/0fe34f3f09eb03b901f4f59e0bd5b4c804a161e3#diff-607598e1a39100b1883191275b789557R372)
+20:52 <sipa> by taking the hash of G as X coordinate, if the hash is modeled as a random oracle, the resulting point has provably no DL w.r.t. G
+20:52 <elichai2> sipa: (I assume that's the Generator compressed) this is a kind of hash2curve, (does this produce a valid x coordinate)
+20:52 <sipa> elichai2: sure, but it can be computed just once in sage or whatever
+20:53 <sipa> no need to have the entire function in secp256k1
+20:53 <sipa> i agree that conceptually you're always somehow computing some hash2curve operation in order to construct additional generators
+20:53 <sipa> but very few protocols need to actually do this at runtime
+20:53 <elichai2> fair, altough you would want to use a good secp library that you know that it's working correctly. didn't say it's needed at run time
+20:54 <elichai2> but yeah
+21:01 <sipa> F=GF(2^256 - 2^32 - 977)
+21:01 <sipa> E=EllipticCurve(F,[0,7])
+21:01 <sipa> G=E(0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798, 0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8)
+21:02 <sipa> H=E.lift_x(Integer(hashlib.sha256(("04%064x%064x" % (G[0], G[1])).decode("hex")).hexdigest(), 16))
+21:02 <sipa> "02%064x" % H[0]
+21:02 <sipa> > '0250929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0'
+21:10 <elichai2> So i've basically done:
+21:10 <elichai2> data=b'Bitcoin Test Framework'
+21:10 <elichai2> data_hash = int.from_bytes(hashlib.sha256(data).digest(), 'big')
+21:10 <elichai2> while data_hash >= SECP256K1_ORDER or not SECP256K1.is_x_coord(data_hash):
+21:10 <elichai2>     data_hash = int.from_bytes(hashlib.sha256(data_hash.to_bytes('big')).digest(), 'big')
+21:10 <elichai2> p = SECP256K1.lift_x(data_hash)
+21:10 <elichai2> But yeah I might replace that with this hardecoded H and comment that it's a hash of G

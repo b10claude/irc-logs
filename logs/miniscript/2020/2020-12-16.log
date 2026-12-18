@@ -1,0 +1,155 @@
+12:08 <sanket1729> andytoshi: raised 213
+12:28 <darosior> Looking at #213 .. If we are into refactor imho having both derive() and to_pk_ctx for descriptors is quite redundant. We should probably get rid of either one
+12:44 <sanket1729> The way I look at it is derive() takes wildcards to derived descriptors merely replacing * with child numbers. And to_pk_ctx based methods are required for going to actual script. 
+12:45 <sanket1729> I have to used those keys downstream. Do you have a better workdflow?
+12:53 <darosior> sanket1729 (13:40 ): to_pk_ctx methods are required but to_pk_ctx is, in this case, completely superfluous
+12:55 <darosior> "Do you have a better workdflow?" => No lol i just now basically have a get_dummy_ctx method to my global state struct to pass to derivation functions. This allows me to be sure i don't mess up and only derive using the derive() method and never mix with pk_ctx derivation
+13:00 <sanket1729> What is your exact suggestion? I don't completely follow what you are suggesting. How can we get rid of to_pk_ctx ?
+13:01 <sanket1729> darosior " in this case, completely superfluous". What is this case?
+13:02 <sanket1729> I can get behind removing the derive method  because it's specific to DescriptorPublicKey. But the to_pk_ctx thing is for generic Pk
+13:08 <darosior> "What is this case?" => A derived descriptor
+13:08 <darosior> I mean, if you derive your descriptor you can input whatever childNumber to the DescriptorPublickeyCtx
+13:09 <darosior> Since the latter has no effect if wildcard != true
+13:09 <sanket1729> ah. So you have to remember if you have already derived a descriptor or not
+13:09 <darosior> Not really, but we have two ways to achieve the same behaviour (you could not derive your descriptor but use DescriptorPublickeyCtx's chilNumber instead)
+13:11 <sanket1729> ok, i get the redundancy 
+13:11 <darosior> I mean it's not a footgun as such but (maybe i missed something and it already is or) could become one and imo it's a poor API: so my initial suggestion was "since we gonna break the API, let's break it more" :)
+13:11 <darosior> And remove one of the two ways
+13:12 <sanket1729> probably should also get input from the bdk guys on this
+13:13 <darosior> And shesek, ping: shesek :)
+13:13 <sanket1729> Some relevant discussion here
+13:13 <sanket1729> https://github.com/rust-bitcoin/rust-miniscript/issues/181
+13:13 <darosior> But hey i don't have any concrete proposition too..
+13:13 <sanket1729> yeah, even I am not sure
+13:14 <sanket1729> But I agree since we are breaking things. It is worth investigating these
+14:14 <shesek> the DescriptorPublickeyCtx childNumber did seem redundant to me when I noticed it was added, I even asked about this here and was told that one reason for having it is that its more efficient for cases where you only need the child spk and not the child descriptor. this makes sense to me, I think that having separate ways to derive spks and descriptors is reasonable and potentially useful. I ended up switching to using the ctx child code in bwt 
+14:14 <shesek> in places where I don't need the child descriptor
+14:16 <shesek> one thing that I do find strange is that you can derive() (or use the ctx child code) on non-wildcard descriptors. it would be useful if the type system differentiated wildcard and non-wildcard and prevented that
+14:16 <darosior> Right, efficiency is a good point
+14:16 <darosior> +1
+14:29 <andytoshi> i think we didn't differentiate so that we could get something usable out without designing a super complicated type API in a vacuum
+14:29 <andytoshi> we can definitely try it now
+14:41 <andytoshi> sanket1729: i wonder if we should just implement our own signmessage which prefixes "miniscript signed message:", outputs a compact bip340 sig in hex, and just claim that as a defacto signmessage protocol
+14:42 <andytoshi> or i guess, we should prefix it with a bip340 tag
+14:42 <andytoshi> "miniscript/signmessage" or something
+14:42 <sanket1729> andytoshi: do you need another protocol.
+14:42 <andytoshi> what do you mean
+14:42 <sanket1729> There must be something in bitcoin core for sign message
+14:42 <andytoshi> there is no protocol
+14:42 <andytoshi> lol there is not
+14:43 <andytoshi> i envy you for being unaware of this drama
+14:43 <sanket1729> lol
+14:43 <andytoshi> sanket1729: there is "signmessage"/"verifymessage" which works with p2pkh keys
+14:43 <andytoshi> there was no equivalent for p2sh, or segwit v0, or taproot
+14:44 <andytoshi> for p2sh there were various ad-hoc multisig-only proposals people made but never anything that stuck because when they proposed to "standardize" it it'd get bikeshed to death about not being general enough
+14:44 <andytoshi> so eventually this turned into bip322, which kalle proposed and is very simpilar to how signet signs blocks
+14:45 <andytoshi> where you have a pair of pseudo-transactions which cannot be valid on the real network (as they spend the 000..000:ffff output)
+14:46 <andytoshi> but this then cannot be verified without a script interpreter, and it has this bizarre two-tier validity model based on Bitcoin Core's current standardness rules, which change frequently and aren't exposed in any library
+14:46 <andytoshi> and also it has been bikeshed to death by the likes of luke arguing philosophical things about what signmessage really "means" wrt having control of keys
+14:47 <andytoshi> and it has been rewritten multiple times, and i have tried and failed to implement a couple of them because they are underspecified and have no test vectors
+14:48 <sanket1729> Another thing, we don't have any signing in miniscript currently. We only have satisfy methods which assume that we have signatures
+14:48 <andytoshi> right, we'd basically use the satisfy logic
+14:48 <andytoshi> require a bip340 sig of H_"miniscript/signmessage"(decsriptor.scriptpubkey() || message)"
+14:49 <andytoshi> then output a (scriptsig, witness stack) pair
+14:49 <andytoshi> ok we have to make a decision about timelocks (also something that bip322 did a bunch of iteration on and the current incarnation is super confusing)
+14:50 <sanket1729> Yeah, we have supply nsequence and nlocktime externally. 
+14:50 <andytoshi> i think the "what to do about timelocks" is that you just provide them to the witness-constructor and to the verifier. same as you do with txes
+14:50 <andytoshi> right, that's super easy
+14:51 <sanket1729> But that should be somehow covered in hash. So that the verifier does not need to understand how to parse miniscript
+14:51 <andytoshi> how could the verifier possibly not understand miniscript?
+14:51 <sanket1729> Or maybe it verifier needs to understand miniscript
+14:51 <andytoshi> yeah
+14:51 <sanket1729> I was thinking it looks at hex of it in blockchain
+14:51 <sanket1729> hex of spk
+14:51 <andytoshi> in what blockchain?
+14:52 <sanket1729> The use case signing i control this utxo
+14:52 <sanket1729> at bitcoin blockchain at a particular height and a particular tx index, output index
+14:53 <andytoshi> so like, you'd actually sign a tx spending that utxo?
+14:53 <sanket1729> Nevermind. The verifier needs to understand miniscript. I was wrong :)
+14:53 <andytoshi> that introduces general script verification, questions about standardness, requires implementation of multiple insane sighash formats, and is easy to get wrong and accidentally spend the coins
+14:54 <andytoshi> ok :)
+14:54 <andytoshi> so anyway. i think we should just tack a new method "signmessage" onto the existing satisfier trait
+14:55 <andytoshi> and i guess it should output a (scriptpubkey, scriptsig, witness) tuple
+14:55 <andytoshi> then we'd add a convenience method which can verify that tuple, and one which takes a descriptor and checks that the spk matches 
+14:55 <andytoshi> and then just quietly release that in rust-miniscript
+14:57 <sanket1729> I don't think it fits in satisfier. Rather I think it should a struct on which we implement satisfier
+14:57 <sanket1729> struct signmessage{ msg, locktime, sequence, miniscript}
+14:58 <andytoshi> or rather, it'd have a method which takes &self and also a satisfier
+14:58 <andytoshi> yeah you're right
+14:59 <sanket1729> We will verify that signatures are indeed correct w.r.t to new bip340 style sighash, in lookup_sig methods
+14:59 <andytoshi> in a real signmessage protocol we'd want e.g. a sane story for how to do multisignatures (e.g. we should use a dummy tx and PSBT)
+14:59 <andytoshi> though maybe with psbt v2 https://lists.linuxfoundation.org/pipermail/bitcoin-dev/2020-December/018300.html we don't need a dummy tx?
+15:00 <andytoshi> sanket1729: we'd do signature checks in the interpreter
+15:00 <andytoshi> same as we do for transactions
+15:00 <andytoshi> though i guess, in this case we can also do it in the satisfier
+15:00 <andytoshi> that sounds like it might be hard to do with our current architecture
+15:01 <sanket1729> what might be hard to do?
+15:01 <andytoshi> inserting signature checks into satisfaction generation
+15:01 <sanket1729> Yeah, we would need secp context too
+15:02 <andytoshi> yes and also a sighash, and we would need to change the satisfier to somehow take this data
+15:02 <sanket1729> sighash comes from the struct right
+15:02 <sanket1729> We don't change satisfier at all
+15:03 <sanket1729> we implement lookup_sig to additional check whether the given pk, sig pair verifies to the given sighash in the struct over which we are implementing satisfier
+15:04 <andytoshi> wdym "we implement lookup_sig"
+15:04 <andytoshi> on what?
+15:06 <sanket1729> We need to have something on which we can implement satisfier, right? So we need sighash_msg ,Map<pk, sig>, Map<preimages, hash>, nsequence, nlocktime.
+15:06 <andytoshi> there are already a ton of things that implement Satisfier
+15:06 <andytoshi> why can't we just use those
+15:07 <sanket1729> I was trying to also do the signature check in the satisfier. 
+15:07 <sanket1729> But it's not necessary
+15:07 <andytoshi> this seems like a ton of work to achieve that
+15:07 <sanket1729> we can do the 2 step thing with the interpreter API
+15:08 <andytoshi> wdym 2-step thing?
+15:08 <andytoshi> you mean signing and verification?
+15:08 <sanket1729> Step 1) There is a get_satisfaction API for descriptor which returns (witness, scriptsig), compute spk from descriptor. 2) Feed into interpreter API with sighash message to check we are signing the correct thing
+15:09 <aj> andytoshi: hmm, seems like treating bip322's "standardness" as "expressable as miniscript" would work fine
+15:09 <andytoshi> aj: so i tried this a couple weeks ago and can't make heads or tails of bip322 as written
+15:09 <andytoshi> and i tried pinging kalle on #bitcoin-core-dev and got no response
+15:09 <andytoshi> and i assume he's tired of rewriting bip322 over and over
+15:10 <sanket1729> Satisfier could be signing anything. We need to check that is the correct sighash which we can only do via the interpreter API
+15:10 <andytoshi> sanket1729: ???
+15:10 <aj> andytoshi: he was offline for a while recently, dunno
+15:10 <andytoshi> if somebody provides an invalid siganture you get an invalid satisfaction
+15:10 <andytoshi> same as transacitons
+15:10 <andytoshi> i don't understand why we want extra checking logic here
+15:10 <sanket1729> I mean, it could be sign for a different message
+15:10 <andytoshi> so
+15:10 <andytoshi> then let's just throw that in the witness, it won't validate, that's fine
+15:11 <andytoshi> if people want to check the sigs they're providing, they can do that, same as they do for transactions
+15:12 <sanket1729> sanket1729: I guess I just meant as a double check for our API. Here is an example something that can go wrong
+15:12 <sanket1729> I give satisfier sigs with sighash messages "Yes".  
+15:13 <sanket1729> And while calling the API I feed it the message "No". Now note that satisfier does not check the sighash. It will output something like BEGIN SIG: "No" <sig> which is invalid
+15:13 <sanket1729> But our API currently as it is won't fail
+15:14 <andytoshi> yes...the same is true for transaction satisfaction
+15:14 <sanket1729> we do check in psbt
+15:14 <andytoshi> yes, but this is not psbt
+15:14 <andytoshi> we can do an interpreter check, like we do in psbt
+15:15 <sanket1729> but we can do the check here. which is what I mean by 2 step.
+15:15 <andytoshi> (i don't really think think this is necessary in PSBT either btw, but i accept that it gives more useful error messages than producing a bad tx)
+15:15 <sanket1729> because we have all the information.
+15:15 <sanket1729> I don't have a strong opinion. My only reasoning was "we can do some checks, we should do those"
+15:15 <andytoshi> we can't do the checks though without changing our existing API :)
+15:16 <andytoshi> i do think we ought to add an interpreter check, just like in PSBT
+15:16 <sanket1729> We can. What I am suggesting won't change any APIs
+15:16 <sanket1729> I think
+15:16 <sanket1729> 1) Satisfy API 2) Interpreter API
+15:17 <sanket1729> Satisfy would give ssig, wit and spk 2) Interpreter would use those along with sighash 
+15:17 <andytoshi> ah, ok, if that's what you're suggesting then i'm happy
+15:19 <sanket1729> This is interesting for taproot if you want to prove script path
+15:20 <sanket1729> Actually, it is possible to prove script execution in zero knowledge
+15:20 <sanket1729> Prove that you can spend the redeem script without revealing the redeem script. 
+15:21 <andytoshi> hehe, if we implemented some pretty big hashes in zkp :)
+15:21 <andytoshi> russell wrote a simplicity -> arithmetic circuit mapping a couple years ago
+15:22 <andytoshi> we could combine that with a zkp of the minicsript->simplicity translation, and the miniscript->spk translation
+16:52 <sanket1729> andytoshi: I figure you are the best person to ask this since you do this for elements and bitcoin codebases. I have elements-miniscript that is updated to miniscript 4.0.0. There are about 20 commits that I want to cherry-pick into new repository.(not  a fork)
+16:52 <sanket1729> What is the best way to do this? Do you have scripts that I can alter for this
+19:46 <andytoshi> do you really want to cherry-pick?
+19:47 <andytoshi> oh i see, your 20 commits are on the fork
+19:47 <andytoshi> you can use git-rebase for this
+19:47 <andytoshi> but bear in mind you will have to force-push master on your fork
+19:48 <andytoshi> which is fine at the current state of element-miniscript
+20:10 <sanket1729> I did the rebase
+20:17 <sanket1729> andytoshi: can you look at https://github.com/ElementsProject/rust-elements/pull/68 and publish a release?
+21:54 <andytoshi> sanket1729: sure
+21:55 <andytoshi> sanket1729:  there is an unused function warning, can you make that go away
+21:55 <andytoshi> remove the split_anyonecanpay_flag fn i guess

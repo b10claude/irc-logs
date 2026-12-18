@@ -1,0 +1,641 @@
+02:13:17 <luke-jr> Does this look like a malicious peer? https://drive.google.com/file/d/0ByBPjWWp3nRqTHd2T2JqeVlGLUk/view
+03:58:10 <bitcoin-git> [bitcoin] NicolasDorier closed pull request #10184: [Wallet] Worst case performance improvement on KeyPool filtering (master...hdinternalperf) https://github.com/bitcoin/bitcoin/pull/10184
+04:48:52 <gmaxwell> morcos: that writeup is pretty much just what I hoped. I thougth there was also an element of using the current mempool queue too?
+06:06:05 <wumpus> luke-jr: I don't think we usually backport help texts, butit's fine w/ fe
+06:06:56 <wumpus> indeed, I've enabled the auto-cancel feature in travis where superceded jobs are automatically cancelled
+06:07:26 <wumpus> if this doesn't work properly I could disable it again, but in general speeding up tests by avoiding unncessary work is a good thing
+06:09:21 <wumpus> however travis admits it's still in beta stage
+06:19:17 <bitcoin-git> [bitcoin] laanwj pushed 1 new commit to 0.14: https://github.com/bitcoin/bitcoin/commit/51c787dfb4963d2a59dc8944f45e065be0a06613
+06:19:17 <bitcoin-git> bitcoin/0.14 51c787d Warren Togami: Clarify importprivkey help text with example of blank label without rescan...
+06:26:55 <jonasschnelli> [08:26:20]  <luke-jr>	[21:56:40] Travis jobs are randomly cancelling?
+06:27:13 <jonasschnelli> I sometime manually cancel (if I force push a couple of times)
+06:27:26 <jonasschnelli> no need to build obsolete branches
+06:46:08 <NicolasDorier> sipa: Have you considered https://github.com/bitcoin/bitcoin/pull/10148#issuecomment-295599772 ? I think it would make the whole thing a lot easier, with less risk.
+06:56:46 <NicolasDorier> edited it
+07:30:40 <sipa> NicolasDorier: we already have a maximum size on the cache
+07:30:49 <sipa> it's what -dbcache controls
+07:30:56 <NicolasDorier> I know
+07:31:09 <sipa> then i don't understand your suggestion
+07:32:38 <NicolasDorier> sipa: basically following the same thing as done here
+07:32:39 <NicolasDorier> https://github.com/bitcoin/bitcoin/blob/2584925077f9658b3953ad931b74779006e59807/src/validation.cpp#L1982
+07:32:59 <NicolasDorier> with a fCacheCriticalBatchSize
+07:33:11 <NicolasDorier> the problem that I found out by trying that
+07:33:23 <NicolasDorier> is that I was not expecting a flush to wipeout the cache clean
+07:33:48 <NicolasDorier> I thought only dirty entries in the cache would be commited into a batch
+07:33:48 <sipa> i think you misunderstand what this does
+07:34:14 <sipa> it's not about limiting the number of dirty entries
+07:34:22 <NicolasDorier> This flush the CoinViewCache when certain condition arise
+07:34:25 <NicolasDorier> right ?
+07:34:33 <sipa> it's splitting them up over different batches
+07:34:52 <sipa> we want to limit the size of the batches, as they cause a memory blowup
+07:34:59 <NicolasDorier> I know
+07:35:20 <NicolasDorier> My point is that we can prevent a batch to be too big at the CoinViewCache level
+07:35:27 <sipa> no     
+07:36:12 <NicolasDorier> I was assuming CoinViewCache was not deleting all cached coin during a flush
+07:36:22 <NicolasDorier> I was wrong on that
+07:36:24 <sipa> yeah, that's weird
+07:36:43 <sipa> but we've tried mny things to change that, and they all make things slower
+07:36:50 <NicolasDorier> if it was not deleting all cached coin during a flush, then we could flush when the CoinViewCache know that a batch size would be too big
+07:37:00 <NicolasDorier> ha I see
+07:37:06 <sipa> that's an eventual goal here
+07:37:35 <sipa> but this is doing something much more basic: not requiring that flushes are consistent with blocks
+07:38:11 <sipa> let me take a step back
+07:38:56 <NicolasDorier> I understood your PR and the goal of it
+07:39:22 <NicolasDorier> I thought there was a simpler way of doing, but I relied on the assumption that a flush did not throw away all the cachedCoins
+07:39:52 <NicolasDorier> if my assumption was right, fixing the problem you attempt to solve would have been way more easy.
+07:40:08 <sipa> the reason why we have the cache, and go through all this effort (as opposed to just using leveldb's caching), is that we can do an awesome optimization: if a utxo is created in the cache, and spent before it is ever flushed, we can just delete it from the cache, preventing it from ever being serialized or written to disk
+07:40:23 <NicolasDorier> yes I am aware of it
+07:40:39 <sipa> that means that we must maximize the time a utxo is in the cache before being flushed
+07:41:10 <sipa> what you're suggesting is limiting the amount of dirty entries in the cache
+07:41:24 <NicolasDorier> right
+07:41:27 <sipa> that would radically reduce our ability to use that optimization above
+07:41:36 <NicolasDorier> yes because at every flush
+07:41:41 <NicolasDorier> you throw away all the cachedCoins
+07:41:45 <sipa> no     
+07:41:57 <sipa> that has nothing to do with it
+07:42:02 <sipa> it's more fundamental
+07:42:37 <NicolasDorier> ah yes let me think
+07:42:39 <sipa> you're suggesting more frequent flushes (which don't wipe the cache, just mark the written entries as non-dirty, roght?)
+07:42:45 <NicolasDorier> yes     
+07:43:13 <sipa> more frequent flushes would reduce the time between a utxo is created and the time they hit disk
+07:43:21 <NicolasDorier> aaaaah
+07:43:23 <NicolasDorier> got it
+07:43:31 <sipa> at that point, it's too late
+07:43:46 <NicolasDorier> yes, I understand now
+07:43:52 <NicolasDorier> I remove my comment
+07:44:06 <NicolasDorier> removed
+07:44:10 <sipa> so my eventual goal is to have continuous flushing that indeed only writes small amounts of entries
+07:44:26 <sipa> but not by limiting the amount of dirty entries
+07:44:49 <NicolasDorier> mmh so how ?
+07:45:00 <sipa> just have sort of a rolling window... once an entry has been in the cache without being written, flush it
+07:45:25 <sipa> however, that requires that the disk cache is allowed to be in an inconsistent state
+07:45:40 <sipa> and needs replay to correct at startup
+07:46:00 <sipa> which this PR is the first step towards (and a great memory usage improvement on its own)
+07:46:06 <NicolasDorier> I see
+07:47:06 <sipa> it's a very usual cache structure, which only works because we mostly create and delete recently created entries
+07:47:20 <sipa> and only write them once, read them once, delete them once
+07:47:32 <sipa> most caches are optimized for many reads
+07:48:36 <NicolasDorier> ok this is clear thanks. So I am fine with 10148, would just like to see a simple python test though
+07:49:40 <sipa> agree, if you have ideas for what it should do, let me know
+07:51:11 <NicolasDorier> sipa: A dbbatchsize of 1 bytes, dbcrashratio of 10. Check if the node can eventually sync 200 blocks and have the same utxoset hash than the other node.
+07:51:25 <NicolasDorier> does not test the forking logic though
+07:51:32 <sipa> ah, yes
+07:52:13 <sipa> well we could construct forks as well, i guess
+07:52:41 <NicolasDorier> yes, I don't think this is very difficult to test. Just the dbbatchsize being in MB make it inconvenient
+07:52:56 <NicolasDorier> maybe have a magic number just for the tests be enough
+07:52:58 <sipa> agree
+07:53:09 <sipa> it can be in bytes
+07:53:22 <sipa> it's a test-only option really
+07:53:30 <NicolasDorier> yes indeed
+08:06:53 <xinxi> gmaxwell: Please check my PM.
+09:03:47 <wumpus> indeed, no specific reason that abortrescan should not allowed in safe mode, though should anything that triggers rescan be allowed?
+09:04:00 <wumpus> safe mode = the block chain is in uncertain state
+09:05:01 <wumpus> I guess it cannot really hurt
+09:28:58 <bitcoin-git> [bitcoin] laanwj closed pull request #10232: [0.14] release-notes: Accurately explain getblocktemplate improvements (0.14...0.14_relnotes_mining) https://github.com/bitcoin/bitcoin/pull/10232
+09:41:54 <gmaxwell> sipa: I think for testing that atomic flushing what we really need is a few bugs to insert in the code, and see that the tests catch them... at least that would give some feel for how adequate the tests are. 
+09:46:59 <jonasschnelli> gmaxwell: You once mentioned that there are better filters for "block filters" then bloom. I think what mostly matters is the compactness. What filter type would you recommend?
+09:47:47 <bitcoin-git> [bitcoin] laanwj pushed 9 new commits to master: https://github.com/bitcoin/bitcoin/compare/c91ca0ace9bd...a987def4f629
+09:47:47 <bitcoin-git> bitcoin/master 23e6e64 John Newbery: Allow disconnectnode() to be called with node id...
+09:47:48 <bitcoin-git> bitcoin/master d6564a2 John Newbery: [tests] fix nodehandling.py flake8 warnings
+09:47:48 <bitcoin-git> bitcoin/master e367ad5 John Newbery: [tests] rename nodehandling to disconnectban
+09:48:06 <bitcoin-git> [bitcoin] laanwj closed pull request #10143: [net] Allow disconnectnode RPC to be called with node id (master...disconnect_node_by_id) https://github.com/bitcoin/bitcoin/pull/10143
+09:48:26 <sipa> jonasschnelli: the optimal datastructure is something like a bloom filter, but with only 1 hash function, and then instead of storing the bits directly, store the distances between the 1s
+09:48:53 <jonasschnelli> sipa: okay.. I try to parse your answer.. give me some days. :)
+09:50:07 <sipa> it's 44% smaller than bloom filters, afaik
+09:50:19 <sipa> but much much slower to look things up
+09:50:36 <sipa> as you need to decompress the data
+09:52:07 <jonasschnelli> So just use a single MurmurHash? I need to understand what you mean with "store the distances between the 1s". Let me think a bit about it.
+09:53:16 <sipa> if you only have 1 hash function, there will be a few 1s and many 0s in your filter
+09:54:08 <sipa> which can be compressed using run length encoding
+09:54:55 <jonasschnelli> Okay. Got that part.
+09:54:58 <gmaxwell> jonasschnelli: I think this stuff is a waste of time. even with commited filters the users privacy is significantly harmed. Saving 14kb/s hardly seems worth it.
+09:55:28 <jonasschnelli> gmaxwell: You propose to just scan all blocks?
+09:55:40 <gmaxwell> sipa: as far as slower, I doubt it, even a pretty huge filter the decompression time would be insignificant compared to transfer time. 
+09:55:54 <gmaxwell> jonasschnelli: scan blocks since the creation of the keys. 
+09:56:15 <sipa> gmaxwell: i mean cpu time
+09:56:31 <jonasschnelli> gmaxwell: Yes. But catching up two weeks on a cellphone would result in 144*14MB = 2GB of data...
+09:56:44 <jonasschnelli> Resulting in users stick to the current BF SPV model
+09:57:33 <gmaxwell> users don't use that in any large number now.
+09:57:42 <gmaxwell> jonasschnelli: already almost no one uses multibit/android wallet due to poor performance, even though it completely destroys the user's privacy. You cannot compete with server based lookup which is what almost everyone uses.
+09:58:29 <gmaxwell> also, why would the cellphone be two weeks out of date? should be catching up in the background...
+09:58:34 <jonasschnelli> Hmm... well, .. SPV BF is pretty fast and I think it's used by a large usergroup... though, I don't have reliable numbers.
+09:59:01 <sipa> what is BF?
+09:59:02 <jonasschnelli> gmaxwell: Catching up data in the background puts your app in a different app-group
+09:59:06 <jonasschnelli> BF = bloom filter
+09:59:28 <jonasschnelli> gmaxwell: the group that has the significant warning about battery consumption. :)
+09:59:51 <sipa> what is an app group?
+10:00:08 <gmaxwell> jonasschnelli: http://luke.dashjr.org/programs/bitcoin/files/charts/software.html  BF using wallets are relatively rare I seldom see more than one connected.
+10:00:52 <jonasschnelli> sipa: It may be different on Android. But on apples iOS, if you use backgroup activity, you'll end up in a different app-group resulting to different reviews,... I think you need to add warnings to your app description, etc.
+10:01:05 <gmaxwell> sipa: I fail to see how cpu time alone is interesting for what is being discussed. :)
+10:01:12 <sipa> gmaxwell: that chart is just reachable nodes
+10:01:15 <sipa> no?     
+10:01:16 <gmaxwell> sipa: no.
+10:01:25 <gmaxwell> sipa: the opposite of that, in fact.
+10:01:35 <sipa> gmaxwell: i was discussing the data structure, not the use case
+10:02:00 <gmaxwell> ah well, you wouldn't use it for any of the things you normally use a bloomfilter for.
+10:02:50 <gmaxwell> Though FWIW, the cuckoo-like filter also is close to capacity achieving (at least if you high enough N to allow a high fill rate) and works incrementally. 
+11:08:03 <jonasschnelli> Hmm... is it entirely stupid to only extend and check the kepool-keyrange (HD restore) if the wallet's bestblock lacks some blocks behind the chaintip? I think a check during init could give an indication if the wallet is in restore mode or not.
+11:08:28 <jonasschnelli> Alternatively we could add an option hdalwayscheckkeypool=1
+11:11:48 <wumpus> what would be the rationale behind doing that, then only?
+11:21:38 <jonasschnelli> wumpus: a) performance for unencrypted wallets, b) [more important] encrypted wallets would require a unlock during the time of the scan
+11:22:32 <wumpus> "encrypted wallets would require a unlock during the time of the scan" but only if the scan notices that new keys are needed, right?
+11:22:34 <jonasschnelli> for bitcoind, there is the problem how to want the user if the gap limit is reached, because, at this point, he would need to unlock the wallet in order to continue scanning
+11:22:44 <jonasschnelli> wumpus: Right.
+11:23:09 <wumpus> yes I understand there's a notificatino problem there. The GUI could just pop up a dialog, not so much for bitcoind
+11:23:16 <jonasschnelli> And... to do a precaution scan, you probably should use a gap limit of 100 (configurable).
+11:24:01 <jonasschnelli> Yes. The GUI way is much simpler.. but even there. Do we always want to extend up to a default gap limit (even in normal operations)?
+11:24:05 <wumpus> so yes it may make sense to have a seprate 'wallet is reconstructing' mode
+11:24:29 <jonasschnelli> Because someone may have handed out 100+ addresses and want to make sure he catches all of them in a HD rescan
+11:24:44 <jonasschnelli> Though, most people probably dont want to auto-extend their keypool over 100+
+11:24:44 <wumpus> this flag could also be stored in the wallet (like the reindex flag in the utxo db) instead of determining this based on the wallet's bestblock
+11:25:32 <jonasschnelli> but if you load an initial HD wallet backup, you probably can only identify the possible backup by comparing the bestblock against the chaintip
+11:25:46 <wumpus> one argument against treating reconstruction specially would be simultaneous use of the wallet on different machines. I know, we don't support this, but then it could be detected.
+11:26:02 <wumpus> jonasschnelli: that's true
+11:26:03 <jonasschnelli> Yes. That.
+11:26:25 <jonasschnelli> Asking the user make sense... (GUI).
+11:26:36 <wumpus> yes     
+11:26:54 <jonasschnelli> "Wallets is out of sync, do you want to restore a backup?"
+11:27:04 <jonasschnelli> Then extend the keypool +1000 or ask about the previous usage
+11:27:31 <wumpus> #10231 gives me a compile error : bitcoin/src/qt/clientmodel.h:85:30: error: implicit instantiation of undefined template
+11:27:31 <wumpus>  'std::atomic<int>'
+11:27:33 <gribble> https://github.com/bitcoin/bitcoin/issues/10231 | [Qt] Reduce a significant cs_main lock freeze by jonasschnelli · Pull Request #10231 · bitcoin/bitcoin · GitHub
+11:27:45 <wumpus> needs a header probably
+11:27:55 <jonasschnelli> Oh... missed <atomic> include...
+11:28:09 <jonasschnelli> Thanks. Let me fix this
+11:29:51 <jonasschnelli> Added a commit. But why did travis not complain?!
+11:32:41 <wumpus> my report is on ubuntu 16.04 at least, maybe it's different for 14.04
+11:33:04 <wumpus> most likely cause: different boost versions
+11:33:22 <wumpus> or qt
+11:38:39 <wumpus> anyhow with your change it all compiles
+11:41:42 <bitcoin-git> [bitcoin] laanwj pushed 6 new commits to master: https://github.com/bitcoin/bitcoin/compare/a987def4f629...987a6c09562e
+11:41:43 <bitcoin-git> bitcoin/master 7148f5e Jonas Schnelli: Reduce cs_main locks during modal overlay by adding an atomic cache
+11:41:44 <bitcoin-git> bitcoin/master cf92bce Jonas Schnelli: Update the remaining blocks left in modaloverlay at init.
+11:41:44 <bitcoin-git> bitcoin/master 610a917 Jonas Schnelli: Declare headers height/time cache mutable, re-set the methods const
+11:42:08 <bitcoin-git> [bitcoin] laanwj closed pull request #10231: [Qt] Reduce a significant cs_main lock freeze (master...2017/04/qt_freeze) https://github.com/bitcoin/bitcoin/pull/10231
+13:36:25 <morcos> gmaxwell: fee estimation currently does not use mempool queue (nor in the improvements for 0.15)  it's an idea that i've been contemplating since the beginning, but i never settled on a design that i thought met all the criteria
+13:36:55 <morcos> balancing performance, usefulness, and security is hard.  
+13:41:25 <bitcoin-git> [bitcoin] jonasschnelli opened pull request #10238: Change setKeyPool to hold flexible entries (master...2017/04/keypool_fix_a) https://github.com/bitcoin/bitcoin/pull/10238
+13:47:10 <bitcoin-git> [bitcoin] sipa opened pull request #10239: Make Boost use std::atomic internally (master...boost_std_atomic) https://github.com/bitcoin/bitcoin/pull/10239
+13:48:49 <BlueMatt> sipa: hmm...why does boost prefer its own impls? just for compat?
+13:49:17 <sipa> BlueMatt: only bug report i found about it was "gcc's atomics were not so good in the past... it's probably better now... discussion dies"
+13:49:46 <BlueMatt> lol, yay boost
+13:49:58 <sipa> these macros were only added in 1.54 though... i don't know what versions of boost we're using everywhere
+13:51:07 <sipa> http://boost.2283326.n4.nabble.com/compiling-boost-using-C-11-atomics-td4687878.html
+13:51:51 <BlueMatt> well i suppose thats good...if you have a new boost you'll probably have a new gcc which has good atomics as well :)
+13:52:54 <sipa> well we already rely on std::atomics anywhere
+13:53:53 <BlueMatt> indeed
+15:19:01 <luke-jr> wumpus: FYI I get a different result of update-translations than rc2 has: specifically, bitcoin_af is not created
+15:20:14 <bitcoin-git> [bitcoin] jnewbery reopened pull request #10198: [tests] Remove is_network_split from functional test framework (master...remove_is_network_split) https://github.com/bitcoin/bitcoin/pull/10198
+15:30:53 <bitcoin-git> [bitcoin] jonasschnelli opened pull request #10240: [WIP] Add basic HD wallet restore functionality (master...2017/04/hd_rescan) https://github.com/bitcoin/bitcoin/pull/10240
+17:25:43 <wumpus> luke-jr: did I add bitcoin_af for rc2?
+17:26:12 <wumpus> adding languages is something I do manually, when I think there's enough in a .ts file to warrant it
+17:26:35 <luke-jr> wumpus: I don't know about added, but it's not created by the translation scripts anymore
+17:26:40 <wumpus> but I think _af was a while ago
+17:26:49 <wumpus> interesting, maybe it was deleted on transifex
+17:26:57 <luke-jr> when updating translations, I delete *.ts (except en) first
+17:27:00 <wumpus> I don't track lanugage deletions, only adding
+17:27:32 <wumpus> unless someone notified me that it was removed for a good reason (e.g. the fake austrian(?) translation that was there at some point)
+17:28:04 <wumpus> but I'll check that for next language update, thanks
+17:29:29 <luke-jr> np     
+18:45:46 <jonasschnelli> Why do test fail when they are successful:  :/ https://travis-ci.org/bitcoin/bitcoin/jobs/224004681#L5249
+18:46:13 <jonasschnelli> A stderr warning leads always to a test failure
+18:48:24 <wumpus> stderr output in itself results in test failure?
+18:48:32 <wumpus> I don't think so, it's based o nthe return code
+18:48:34 <jonasschnelli> wumpus: Yes. It looks like.
+18:48:41 <jonasschnelli> They pass locally...
+18:48:56 <jonasschnelli> and they pass on travis... but test runner markes them as failed
+18:49:02 <jonasschnelli> wumpus: https://travis-ci.org/bitcoin/bitcoin/jobs/224004681#L5249
+18:49:47 <jonasschnelli> IMO at least we should flag them as passed if stderr contains only warnings...
+18:49:53 <jonasschnelli> otherwise we can't test warnings
+18:50:16 <wumpus> test fail/pass shouldn't be based on stderr output at all
+18:50:31 <wumpus> if it is, that's kind of weird
+18:50:32 <luke-jr> jonasschnelli: if an early step fails, travis keeps running the rest and still marks it as failed
+18:51:18 <jonasschnelli> luke-jr: I think its not that: check the signmessage test: https://travis-ci.org/bitcoin/bitcoin/jobs/224004681#L5243
+18:51:29 <wumpus> where does it check stderr output?
+18:51:41 <luke-jr> looks like a test_runner.py thing
+18:51:41 <jonasschnelli> (INFO): Tests successful... but signmessages.py failed, Duration: 3 s
+18:52:54 <jonasschnelli> if proc.returncode == TEST_EXIT_PASSED and stderr == "":
+18:53:03 <jonasschnelli> the later if statement
+18:53:30 <jonasschnelli> or at least split by newline and pass if all lines start with /Warning/
+18:53:42 <jonasschnelli> (or a clever regex)
+18:54:06 <wumpus> stderr == "" should go
+18:54:20 <wumpus> return code should be what determines whether a test passed
+18:54:31 <wumpus> anything else is insane
+18:54:43 <jonasschnelli> I think so. Tests may by successful is there is something in stderr
+18:55:06 <jonasschnelli> Okay. I'll PR
+18:58:07 <bitcoin-git> [bitcoin] jonasschnelli opened pull request #10241: Allow tests to pass even when stderr got populated (master...2017/04/test_stderr) https://github.com/bitcoin/bitcoin/pull/10241
+18:59:07 <gmaxwell> I think the sanitizer stuff is only useful in our current test harnesses because we fail on stderr output.
+18:59:20 <luke-jr> ah     
+19:00:03 <wumpus> sanitizer stuff?
+19:00:23 <gmaxwell> TSAN/ASAN/UBSAN.
+19:00:59 <wumpus> do we use that in travis?
+19:01:41 <jonasschnelli> Well, we could add a test_runner argument (fail_on_stderr) if someone wants to use that with sanitizer
+19:02:04 <sdaftuar> meeting time?
+19:02:06 <wumpus> but ok, at least I understand why the stderr check is there now, it's for private test runs with sanitizer?
+19:02:07 <jonasschnelli> however.. meeting
+19:02:12 <wumpus> #startmeeting
+19:02:12 <lightningbot> Meeting started Thu Apr 20 19:02:12 2017 UTC.  The chair is wumpus. Information about MeetBot at http://wiki.debian.org/MeetBot.
+19:02:12 <lightningbot> Useful Commands: #action #agreed #help #info #idea #link #topic.
+19:02:14 <luke-jr> IIRC one of the sanitisers used to require a special env var to cause an exit
+19:02:20 <gmaxwell> Not yet, only with some not yet merged PRs are we finally TSAN clean, but many of us run it locally and it has found real bugs.   I'm not protesting, but just bringing up the one thing I remember that interacts with that assumption.
+19:02:23 <luke-jr> but I can't find that now (some do need an extra build option tho)
+19:02:34 <gmaxwell> #bitcoin-core-dev Meeting: wumpus sipa gmaxwell jonasschnelli morcos luke-jr btcdrak sdaftuar jtimon cfields petertodd kanzure bluematt instagibbs phantomcircuit codeshark michagogo marcofalke paveljanik NicolasDorier
+19:02:40 <instagibbs> present
+19:02:44 <wumpus> gmaxwell: yes I think it's a good point, not trying to disparage it, but we should document things like this
+19:02:45 <kanzure> hi.     
+19:02:50 <cfields> hi     
+19:02:56 <jtimon> hola
+19:03:06 <wumpus> topics?
+19:03:08 <gmaxwell> wumpus: my thinking on seeing the comments above was "oh oh ... that interacts with something ... what was it? what was it?"
+19:03:20 <gmaxwell> wumpus: 0.14.x release?
+19:03:29 <wumpus> #topic 0.14.1 release
+19:03:34 <wumpus> let's push the button?
+19:03:37 <luke-jr> k     
+19:04:10 <jonasschnelli> Okay for me... to bad #10231 missed 0.14.1
+19:04:12 <gribble> https://github.com/bitcoin/bitcoin/issues/10231 | [Qt] Reduce a significant cs_main lock freeze by jonasschnelli · Pull Request #10231 · bitcoin/bitcoin · GitHub
+19:04:23 <gmaxwell> https://www.youtube.com/watch?v=rLMCjuge6oE "Turn your key SIR"
+19:04:32 <cfields> hooray!
+19:04:34 <luke-jr> jonasschnelli: I can put it in Knots 0.14.1
+19:04:53 <jonasschnelli> luke-jr: Yes. Do that.
+19:04:53 <wumpus> jonasschnelli: is that even tagged for backport? anyhow, tag it for 0.14.2 I'd say
+19:05:13 <jonasschnelli> wumpus: Yeah. I tagged (not the project though).. 0.14.2 is good IMO.
+19:05:42 <wumpus> jonasschnelli: ok!
+19:06:14 <wumpus> next topic?
+19:06:57 * jonasschnelli damns cs_main
+19:07:23 <wumpus> jonasschnelli: if it's any consolation, many projects had a similar issue with a central lock
+19:07:35 * luke-jr coughs at Python
+19:07:52 <wumpus> I was thinkinkg about the Big Kernel Lock, but yes, python is guilty too
+19:07:55 <jonasschnelli> wumpus: Yes. I guess there is much room for optimisation.
+19:08:36 <gmaxwell> There has been some interesting discussion in github related to the wallets handling of address reuse and dust and what not. anyone interested in that subject might want to check out the discussion on #10233  and PRs linked from there.
+19:08:38 <gribble> https://github.com/bitcoin/bitcoin/issues/10233 | Wallet: Support not reusing addresses by jet0 · Pull Request #10233 · bitcoin/bitcoin · GitHub
+19:08:49 <wumpus> #topic blocker PRs for review
+19:09:20 <gmaxwell> jonasschnelli: on locking we need some better lock profiling. If we have some instrumention that yelled anytime lock contention caused >100ms delays, we'd probably find a number of things to fix.
+19:09:35 <jonasschnelli> gmaxwell: Yes. That!
+19:09:47 <gmaxwell> I don't think cs_main is itself really the issue there... just not carefully avoiding it via things like caches.
+19:09:56 <jonasschnelli> gmaxwell: I was printf profiling yesterday
+19:09:59 <luke-jr> I looked into disabling address reuse and it looks harder than I'd like :/
+19:10:09 <morcos> i would like to briefly discuss fee estimation (maybe as separate topic)
+19:10:29 <gmaxwell> on the blocker PRs-- I'm kinda lost where we are with non-atomic writes.
+19:10:30 <jonasschnelli> blocker PR: https://github.com/bitcoin/bitcoin/projects/8
+19:10:35 * BlueMatt #10179
+19:10:37 <gribble> https://github.com/bitcoin/bitcoin/issues/10179 | Give CValidationInterface Support for calling notifications on the CScheduler Thread by TheBlueMatt · Pull Request #10179 · bitcoin/bitcoin · GitHub
+19:10:50 <BlueMatt> gm2053: i think its ready for review now?
+19:10:53 <morcos> gmaxwell: #10148 in its current form without multi head just needs more review i think
+19:10:56 <gribble> https://github.com/bitcoin/bitcoin/issues/10148 | [WIP] Use non-atomic flushing with block replay by sipa · Pull Request #10148 · bitcoin/bitcoin · GitHub
+19:11:26 <morcos> and maybe more tests?
+19:11:35 <jonasschnelli> sipa still has the chacha20 rnd as blocker #9792 ... 
+19:11:37 * BlueMatt utacked this morning
+19:11:37 <gribble> https://github.com/bitcoin/bitcoin/issues/9792 | FastRandomContext improvements and switch to ChaCha20 by sipa · Pull Request #9792 · bitcoin/bitcoin · GitHub
+19:11:56 <wumpus> #10179 is already on the list BlueMatt
+19:11:57 <gribble> https://github.com/bitcoin/bitcoin/issues/10179 | Give CValidationInterface Support for calling notifications on the CScheduler Thread by TheBlueMatt · Pull Request #10179 · bitcoin/bitcoin · GitHub
+19:12:30 <BlueMatt> wumpus: oh, wasnt sure if it got switched after the last merge, sorry
+19:12:32 <wumpus> adding 10148
+19:12:33 <gmaxwell> 9792 isn't hard to review, FWIW, in my expirence.
+19:12:52 <sdaftuar> gmaxwell: i've become more comfortable conceptually with the non-atomic writes (it did take me a while to come around to it being worth the effort).  i'd like to review and test more.
+19:13:01 <morcos> ditto
+19:13:25 <wumpus> 9792 is also already on the list
+19:13:43 <BlueMatt> #9942 can get merged, I think...
+19:13:45 <gribble> https://github.com/bitcoin/bitcoin/issues/9942 | Refactor CBlockPolicyEstimator by morcos · Pull Request #9942 · bitcoin/bitcoin · GitHub
+19:13:55 <jtimon> #8855 isn't hard to review either...
+19:13:57 <gribble> https://github.com/bitcoin/bitcoin/issues/8855 | Use a proper factory for creating chainparams by jtimon · Pull Request #8855 · bitcoin/bitcoin · GitHub
+19:14:04 <wumpus> if there's something that an be merged you should tell me, preferably outside the meeting :)
+19:14:14 <morcos> yeah wumpus i think that is now just wasting review cycles, it has more than enouch ACK's (we have told you a couple times.. :) )
+19:14:15 <luke-jr> multiwallet is rebased and nits fixed btw
+19:14:25 <gmaxwell> sdaftuar: will let us effectively double the dbcache size being a first benefit... plus it should allow some really nince improvements later post per-txo. Sorry if it wasn't communicated well, the value was more obvious to pieter and I perhaps because we've been hammering on caching policy changes based on per-txo for a while.
+19:14:33 <luke-jr> CWalletDB still needs some serious refactoring, but IMO that's something to do outside multiwallet's PR
+19:15:06 <jonasschnelli> luke-jr: agree
+19:15:18 <wumpus> morcos: I don't remember
+19:15:49 <morcos> wumpus: no problem, i just wasnt telling you because i didn't want to tell you too many times..  in any case i think its ready (9942 that is)
+19:16:03 <bitcoin-git> [bitcoin] luke-jr closed pull request #7289: [WIP] Make arguments reconfigurable at runtime via RPC (master...rpc_setarg) https://github.com/bitcoin/bitcoin/pull/7289
+19:16:30 <sdaftuar> gmaxwell: yeah, makes sense to me now -- there are a lot of steps of "why don't we do X simpler thing instead" that i know you guys have tried/thought through already, that i needed to think through myself
+19:17:49 <morcos> fee estimation?
+19:17:51 <jonasschnelli> ack     
+19:18:04 <bitcoin-git> [bitcoin] laanwj pushed 8 new commits to master: https://github.com/bitcoin/bitcoin/compare/987a6c09562e...14c948987f0b
+19:18:04 <bitcoin-git> bitcoin/master ae7327b Alex Morcos: Make feeEstimator its own global instance of CBlockPolicyEstimator
+19:18:05 <bitcoin-git> bitcoin/master f6187d6 Alex Morcos: Make processBlockTx private.
+19:18:05 <bitcoin-git> bitcoin/master dbb9e36 Alex Morcos: Give CBlockPolicyEstimator it's own lock
+19:18:15 <morcos> Thanks!
+19:18:23 <bitcoin-git> [bitcoin] laanwj closed pull request #9942: Refactor CBlockPolicyEstimator (master...moveTxConfirmStats) https://github.com/bitcoin/bitcoin/pull/9942
+19:18:40 <BlueMatt> morcos: yes, fee estimation
+19:18:46 <morcos> I wrote this to describe the existing algorithm https://gist.github.com/morcos/d3637f015bc4e607e1fd10d8351e9f41 , which I'm happy to discuss if anyone has any questions on it.
+19:18:55 <gmaxwell> morcos: thanks for that fee estimation writeup, I guess I understood it better than I thought I did, I think I thought more of the discussed things were actually implemented.
+19:18:58 <bitcoin-git> [bitcoin] ryanofsky opened pull request #10242: [qt] Don't call method on null WalletModel object (master...pr/rbfnull) https://github.com/bitcoin/bitcoin/pull/10242
+19:19:33 <gmaxwell> morcos: I think that writeup is good and should go into the codebase.
+19:19:36 <morcos> And then I wrote #10199 with a bunch of improvements.  I suppose it makes sense to add another section the gist that provides a high level overview of the improvements?
+19:19:38 <gribble> https://github.com/bitcoin/bitcoin/issues/10199 | Better fee estimates by morcos · Pull Request #10199 · bitcoin/bitcoin · GitHub
+19:19:46 <gmaxwell> morcos: that would be good.
+19:20:32 <gmaxwell> I think the estimatior is a complex enough machine that we should maintain a seperate description of it, if not an actual spec.   Just like we do for many major protocol features.
+19:20:49 <morcos> But what I would like to do is err on the side of merging 10199 early and then if there are small bugs or fixes, we can fix them in master
+19:20:51 * jtimon remembers that he also wants to decouple the estimator from the mempool
+19:20:53 <sipa> oops, forgot about meeting
+19:21:01 <gmaxwell> morcos: the writeup could use some more details about the reliablity estimates and how it merges bins.
+19:21:04 <morcos> it takes 2 weeks of continuous up time to even explore all the code paths
+19:21:11 <gmaxwell> sipa: the meeting did not forget about you.
+19:21:33 <morcos> jtimon: yes, i have a plan to do that that builds off BlueMatt's CValidationInterface.  The groundwork is laid in 9942 that was just merged
+19:21:51 <gmaxwell> morcos: are we not saving enough data between restarts that we really do need two weeks continious uptime to hit it all?
+19:21:57 <morcos> reliability estimates?  reliability OF estimates?
+19:22:14 <gmaxwell> morcos: I know that if there aren't many samples in a bin it doesn't use the bin.
+19:22:37 <morcos> gmaxwell: well if you want to know how much fee it'll take to be confirmed in a week, you sure as hell better wait at least a week  (but yes once you've done that once, you may not need to do it again on a restart)
+19:23:02 <morcos> gmaxwell: some of that stuff is changed in 10199 (for the better, obviously i guess)
+19:23:10 <luke-jr> if anyone else acks #10242, maybe mention the meeting going on in a P.S. :p
+19:23:12 <gribble> https://github.com/bitcoin/bitcoin/issues/10242 | An error has occurred and has been logged. Please contact this bot's administrator for more information.
+19:23:12 <jtimon> morcos: I know, I reveiwed it yesterday and linked to similar PRs of my own, at the time you only wanted to decouple the mempool from the estimator (9942 just did it), but not the estimator from the mempool, happy if you changed your mind and want both like me now
+19:23:37 <gmaxwell> I guess in general a thing to keep in mind for this sort of description is that we should try to make it detailed enough that if an academic showed up and wrote a paper on it based on only the description (which they will) would their results be likely useful to us or not. :)
+19:23:57 <morcos> but there are some open questions in 10199 that would be helpful to get feedback on
+19:24:06 <morcos> such as starting with not being able to upgrade from the old estimates
+19:24:14 <wumpus> imo the most important about the description is that we understand it
+19:24:20 <gmaxwell> morcos: we should think about saving more of its state in the future.  I have nodes that don't spend more than a few minutes down per month, but don't often make it to two weeks up.
+19:25:12 <luke-jr> morcos: how complicated is the upgrading? we only would need it for one version at most IMO
+19:25:15 <morcos> gmaxwell: i think thats problematic for being able to predict really long time horizons...   
+19:25:44 <wumpus> upgrading isn't much of an issue, if the estimation algorithm changes, feel free to throw away the data from the previous one
+19:25:55 <wumpus> just make sure it doesn't crash on upgrading/downgrading
+19:26:23 <gmaxwell> well, to really advance I think what we would probably want is a simulator (perhaps based on historical data) and a metric of success. 
+19:26:38 <wumpus> yes     
+19:26:41 <morcos> luke-jr: the complicated part is deciding what we want to do, implementing it probably isn't that bad...  but for instance the new estimates are smart about whether your estimates file is stale...  but should it just dumbly use your old estimates until it has new estimates...  what if the new estimates for 5 blocks which you do have is lower than the old estimate for 25 (which you dont' have a new estimate for)
+19:26:47 <morcos> etc.
+19:26:48 <gmaxwell> I think it's more or less fine to toss out data on algo changes. we could worry about doing better when the algo is stable for a long time.
+19:27:13 <wumpus> the difficult part, as with coin selection, is evaluationg algorithms
+19:27:31 <morcos> the historical data is useless... the question is whether you use the old estimates until your new estimates are warmed up (by calculating them before you throw away the data)
+19:27:58 <luke-jr> huh, someone's playing malleability games on testnet.
+19:28:10 <gmaxwell> Electrum does some things with using static estimates when it doesn't have data to estimate on its own.  I think there are a lot of interesting tradeoffs we could make to hotstart. But I don't think starting speed is at all our biggest concern.
+19:28:17 <gmaxwell> luke-jr: they have been for months.
+19:28:47 <gmaxwell> The purely retrospective algorithim is really slow to update to changing network conditions, in particular, it doesn't track the weekly load cycle well.
+19:28:49 <morcos> gmaxwell: right so that is the question..  my preference would be to merge as is.. and then if we get around to it before 0.15 we add a smarter hotstart
+19:29:06 <luke-jr> morcos: well, if it's  not already implemented, I'd say it's not important enough to spend time implementing
+19:29:43 <luke-jr> (upgrading, that is)
+19:29:56 <morcos> gmaxwell: yes... one of the main problems the new design was meant to address...  still using only a purely retrospective algorithm, so the problem fundamentally remains, but in practice its much more responsive  (b/c it looks at different time horizons simultaneously)
+19:30:59 <jcorgan> clearly this calls for Deep Fee Estimation
+19:31:08 <gmaxwell> die     
+19:31:36 <jcorgan> tell me what you *really* think
+19:31:40 <wumpus> hehe, deep fee estimation
+19:31:55 <luke-jr> no no, Xtreme Deep Fee Estimation!
+19:32:07 <morcos> anyway, ok for now i'll update the gist with a high level description of the algorithm
+19:32:11 <gmaxwell> I have a lovely algorithim for an efficient limited memory 2D exponentially weighed moving average somewhere....
+19:32:17 <gmaxwell> morcos: great.
+19:32:32 <sipa> Xthin fees
+19:32:36 <luke-jr> XD     
+19:32:46 <morcos> but my basic point here is that ideally we need weeks/months of testing in master to uncover possible edge cases
+19:33:14 <morcos> i'm relatively confident that overall this is better, but thats not the same thing as saying it doesn' thave problems that need fixing...  
+19:33:16 <wumpus> yes, it shouldn't be merged last minute
+19:33:34 <gmaxwell> morcos: well get your description up soon, and I'll review shortly after.  I think fee estimation is self contained enough we could merge something and back it out if we don't like it... but we need to have more than you understanding what we're doing at least. :)
+19:33:58 <morcos> gmaxwell: yes basically my point..  ok sounds good
+19:34:08 <gmaxwell> (if for no other reason than we need to understand it better to spot failures with it.)
+19:34:12 <jonasschnelli> morcos: maybe it was asked already, how fast are the estimations available after startup? Does it work with prune=550?
+19:34:26 <morcos> prune is irrelevant
+19:34:50 <morcos> it can give you an estimate for a target of N once it has been caught up for 2*N blocks... 
+19:35:01 <gmaxwell> jonasschnelli: Estimations for depth X need to at least see some multiple of X blocks.
+19:35:22 <morcos> but then it saves that
+19:35:24 <gmaxwell> Becuase you have a moving window of analysis, and no data for longer windows. 
+19:35:54 <jonasschnelli> So for a conf target of 2 you need to wait ~40min after startup?
+19:35:57 <morcos> so if you stop and restart you're starting over again for increasing your max possible target, but you still have access for up to that max possible target
+19:36:34 <morcos> jonasschnelli: correct, but again, only the first time  (or if you have been down for more than 6 weeks i think)
+19:36:37 <gmaxwell> jonasschnelli: well not really, because you save the results. so the first time, yes. But that goes back to the hot start question.. and there are lots of ways we could hot start these things, if we really had something that was working well otherwise.
+19:36:50 <jtimon> jcorgan: after alphago took go away from me I was looking for other problem to solve with https://github.com/jtimon/preann as an excuse to run it again </offtopic spam>
+19:37:42 <jonasschnelli> Okay. Thanks... I'll test 10199 with the mainnet GUI then a bit (before of after merging)
+19:37:51 <bitcoin-git> [bitcoin] ryanofsky opened pull request #10244: [qt] Add abstraction layer for accessing node and wallet functionality from gui (master...pr/ipc-local) https://github.com/bitcoin/bitcoin/pull/10244
+19:37:53 <jonasschnelli> *or     
+19:38:44 <morcos> gmaxwell: in the meantime the PR description in 10199 covers the changes pretty close to what i will write up on the gist
+19:40:09 <morcos> i guess i need to do a quick rebase now that 9942 is done
+19:44:25 * luke-jr crickets
+19:44:32 <wumpus> any other topics?
+19:44:54 <gmaxwell> I want to talk to luke some about the address reuse thing, but it can be post meeting.
+19:45:06 <wumpus> time to tag 0.14.1 final and start gitian building
+19:45:25 * luke-jr spins out a Knots branch :p
+19:45:54 <wumpus> gmaxwell: well there's time
+19:45:58 <wumpus> #topic address reuse thing
+19:46:47 <gmaxwell> so a serious privacy problem which has been actively exploited for a long time is that people make near-dust payments to addresses once they've been spent from, so that you spend from them again in new txn, creating snowballing that links all your transactions togeather.
+19:46:54 <wumpus>  * [new tag]         v0.14.1 -> v0.14.1
+19:47:32 <instagibbs> https://www.reddit.com/r/BitcoinBeginners/comments/66az3b/why_do_i_keep_getting_000000001_deposits/ for example
+19:47:35 <gmaxwell> Latest discussions seem to be driven by a user that runs a gambling site and whom cares about this because his customers get running into issues transactions that link back to him. 
+19:47:42 <wumpus> do we need a 'block transacton' functionality against such transaction abuse?
+19:47:45 <gmaxwell> but it's a general concern for everyone. 
+19:48:16 <gmaxwell> So there have been discussion about some very heavy handed manual methods, but I think I have a suggestion that could potentially be a default behavior:
+19:48:28 <gmaxwell> but I'm interested in hearing if other people think I'm crazy.
+19:48:31 <wumpus> wouldn't be the first time I have an UTXO I just want to ignore
+19:48:37 <morcos> stop the suspense!
+19:48:52 <BlueMatt> morcos: ack
+19:48:57 <gmaxwell> First create a seperate quarenteened balance. Any address or specfic txo could be manually quarenteened or unquarenteed at any itme.
+19:49:29 <gmaxwell> Then adjust coin selection to always spend all payments to a particular address at once (+/- some filtering with dust that might be needed to prevent dust attacks).
+19:49:56 <gmaxwell> Then once an address has been spent from, it's automatically added to tue quarenteen list (with any outputs that weren't spent, e.g. whatever failed the dust filtering).
+19:50:21 <wumpus> I think the quarantaine is a good idea, not so sure about adding things automatically though
+19:50:26 <gmaxwell> If users want to intentionally reuse an address, I suppose they'd need a way to prevent them from being reblocked.
+19:50:35 <morcos> i like the general idea
+19:50:42 <luke-jr> gmaxwell: and quarantined funds are excluded from balance or tx list somehow?
+19:51:05 <gmaxwell> Well I think the attacks will continue unless we could come up with something that was close to automatic... Could be something that gives a GUI user a choice the first time it happens or if the Q balance becomes non-negligble.
+19:51:05 <BlueMatt> morcos: I might prefer if we were Quarantine ing things and not quarantaine or quarenteened :p
+19:51:06 <morcos> but what if you have 10 10btc utxos at the same address and you need to pay someone 1 btc
+19:51:09 <morcos> you spend them all?
+19:51:28 <gmaxwell> luke-jr: they'd be shown in the tx list, but skipped for spending, and shown as a seperate balances. Like confirmed vs unconfirmed balance.
+19:51:59 <BlueMatt> gmaxwell: I'm somewhat unsold as default policy
+19:52:03 <gmaxwell> morcos: yep. and create a big change. Which I think is fine.  I think a seperate issue is that we should auto-split very large change. But thats 90% independant.
+19:52:04 <BlueMatt> it seems to be a somewhat-surprising break
+19:52:18 <jcorgan> and the name 'quarantined' might be a bit heavy handed
+19:52:27 <gmaxwell> BlueMatt: the current privacy trashing is itself a very surprising break. 
+19:52:32 <BlueMatt> fair
+19:52:36 <luke-jr> it might be less confusing if only the first receive ever was displayed/accepted, and all subsequent ones got quarantined
+19:52:48 <gmaxwell> jcorgan: well I came up with that on the spot, on github they're calling it frozen, which I think is super misleading (bank froze my funds!). :P
+19:52:55 <jcorgan> reserved?
+19:53:11 <luke-jr> suspicious? :P
+19:53:13 <wumpus> trash can
+19:53:16 <Chris_Stewart_5> extraneous?
+19:53:19 <gmaxwell> luke-jr: first recieved leads to an immediate attack: dust spammer races the payment then you get the dust and not the payment. :)
+19:53:22 <morcos> gmaxwell: hmm...   i do like the idea of auto-quarantining spent address or dust left over in mostly spent addresses, but not sure i like default spending all the inputs and possibly giving you large change
+19:53:35 <luke-jr> gmaxwell: first confirmed with a larger value?
+19:53:47 <gmaxwell> morcos: really I'm surprised at that. That change alone is something I've wanted to do for a while (and was carrying patches for it for a bit)
+19:53:49 <morcos> quarantine is a good name, but lets not bikeshed that
+19:54:14 <luke-jr> gmaxwell: maybe auto-quarantine dust too
+19:54:26 <instagibbs> morcos, assuming spending the dust is worthwhile, what's the concern?
+19:54:26 <BlueMatt> gmaxwell: I'm not sold on non-end-user wallets here. it seems like it woul dbreak many merchant workflows that use bitcoind
+19:54:29 <sdaftuar> auto-spending all the funds with a given address makes sense to me as well
+19:54:42 <wumpus> morcos: let's quarantine the bikeshed
+19:54:49 <luke-jr> BlueMatt: merchant workflows that reuse addresses are broken anyway
+19:54:52 <BlueMatt> (eg you receive half a payment, your coin selection spends from that addr, then you receive the other half, and now you dont realize you got paid?)
+19:54:53 <luke-jr> wumpus: lol
+19:54:55 <gmaxwell> BlueMatt: why? (thats why I'm asking.) -- obviously it would be configurable. 
+19:55:25 <jtimon> re bikeshedding: the class managing this obviously needs to be called quarantiner
+19:55:33 <gmaxwell> BlueMatt: how often are merchants doing that?  I mean you can get into advanced things like biasing selection to chose SPK that have least recently recieved funds to avoid that.
+19:55:56 <BlueMatt> gmaxwell: I assume most merchants at least support multiple txn to complete your payment?
+19:56:02 <BlueMatt> most guis ive read seem to imply that
+19:56:36 <morcos> yeah i suppose if its configurable, an option that autospends everythign from any address that gets spent makes sense
+19:56:40 <gmaxwell> BlueMatt: kinda. but they also require them to be recieved at effectively the same time. I think it's managable.
+19:56:45 <instagibbs> I'm not sure they accept multiple txn as policy
+19:56:50 <instagibbs> err automatically
+19:57:01 <gmaxwell> Just the autospend alone would radically improve privacy, and would almost be enough except for the malicious dust creation.
+19:57:03 <BlueMatt> gmaxwell: to make it compatible you'd have to never spend outputs newer than X, where X is merchant time frame
+19:57:32 <gmaxwell> BlueMatt: ya, which would be a trivial 'first try without x' in the current framework. 
+19:57:35 <BlueMatt> i agree in principal, but it sounds like you'd break some folks' workflow in subtle ways. adding the option and defaulting off for non-gui users, maybe?
+19:58:05 <sipa> i don't see how autospending would break anything?
+19:58:11 <luke-jr> or just tweak how RPC shows quarantine
+19:58:13 <gmaxwell> well it could evolve over time, too-- I do think it's not worth our time to do things here that we don't think could be on for a majority of users eventually in some form.
+19:58:21 <instagibbs> At a minimum you could make near-dust be quarantined
+19:58:25 <morcos> i would think there could be some threshold for auto-un-quarantining too right?  like if your quarantine address receives 1 BTC?  or maybe not, maybe it just becomes common sense to check that
+19:58:35 <wumpus> in the first version this is introduced it should be disabled by default in any case, I think, let's present it as a security feature first. Could always be enabled by default later but that should not be the initial goal.
+19:58:43 <gmaxwell> Because already people who are super aware of privacy can and will already manually do coin selection to achieve ends like this.
+19:58:50 <BlueMatt> gmaxwell: agreed in principal, but there are also easier fixes we can do initially. eg bias coin selection towards this with fallbacks?
+19:58:51 <luke-jr> wumpus: true
+19:58:55 <gmaxwell> wumpus: absolutely. 
+19:59:08 <wumpus> anything that potentially 'disappears' funds shouldn't be enabled lightly
+19:59:09 <luke-jr> it's harmless to add if it's disabled by default initially
+19:59:23 <wumpus> luke-jr: exactly
+19:59:23 <morcos> ok, so this sounds like general agreement that this is a good idea and has degenerated into arguing about defaults.   all development discussion in a nutshell!
+19:59:24 <BlueMatt> "disabled by default" can also mean "if something fails, fall back to the current behavior"
+19:59:31 <gmaxwell> Just in principle I don't think the resource investment is worth if it we don't think that the end goal couldn't be default-ish (e.g. GUI) use. 
+19:59:32 <BlueMatt> morcos: yup
+19:59:34 <wumpus> I'd enable it personally
+19:59:54 <wumpus> it's worth the resource investment if we think it's useful to have
+20:00:12 <sdaftuar> so perhaps a first simple step would be to enable auto-spending of all funds from a given address in the coin selection logic?
+20:00:19 <gmaxwell> I think users should be okay with 'multiple balances' we already have confirmed vs unconfirmed, and normal bank accounts have multiple balances. 
+20:00:20 <luke-jr> IMO the end goal should be to treat address reuse as something that just doesn't work, and have a quarantine people can dig out lost funds if necessary
+20:00:22 <BlueMatt> sdaftuar: ack
+20:00:26 <BlueMatt> DONG
+20:00:35 <jtimon> I would start with the quarantine thing as only usable manually, which we all seem to like, and then propose automatic things
+20:00:36 <wumpus> #endmeeting
+20:00:36 <lightningbot> Meeting ended Thu Apr 20 20:00:36 2017 UTC.  Information about MeetBot at http://wiki.debian.org/MeetBot . (v 0.1.4)
+20:00:36 <lightningbot> Minutes:        http://www.erisian.com.au/meetbot/bitcoin-core-dev/2017/bitcoin-core-dev.2017-04-20-19.02.html
+20:00:36 <lightningbot> Minutes (text): http://www.erisian.com.au/meetbot/bitcoin-core-dev/2017/bitcoin-core-dev.2017-04-20-19.02.txt
+20:00:36 <lightningbot> Log:            http://www.erisian.com.au/meetbot/bitcoin-core-dev/2017/bitcoin-core-dev.2017-04-20-19.02.log.html
+20:00:36 <gmaxwell> sdaftuar: yea, that would be a good first step with minimal impact, we might have to add some extra features with it, like automatic change splitting.
+20:00:42 <morcos> i do think it could be default on..  i just think its a matter of avoiding surprised users who are wondering why money appears to be lost, but that can be solved with informing them
+20:00:50 <wumpus> luke-jr: yeah, for the long long term I agree on that
+20:00:52 <BlueMatt> morcos: or fallbacks
+20:00:53 <luke-jr> jtimon: +1
+20:01:07 <BlueMatt> "wait, i hit spend and it says not enough money" can be prevented while still using this
+20:01:35 <gmaxwell> sdaftuar: I used to have a patch that basically post processes coin selection to add all other inputs that were in the same "address group" (listaddressgroupings) as anything selected.
+20:02:02 <gmaxwell> sdaftuar: but it was kind of suboptimal, and with the existance of coinjoin it's less important to use a whole group rather than a whole address.
+20:02:08 <wumpus> no one would send 1 BTC to an address to breach someones privacy
+20:02:16 <wumpus> it's always small amounts
+20:02:43 <luke-jr> wumpus: if they did, many people would be happy to give up their privacy XD
+20:02:52 <gmaxwell> wumpus: well never say never, but "champaign problems"
+20:02:54 <wumpus> luke-jr: xD
+20:03:19 <sdaftuar> gmaxwell: one thing just occurred to me, if you receive lots of payments to the same address, and issue lots of payments yourself, then this will tie up lots of your utxo's, which could be operationally annoying?
+20:03:28 <gmaxwell> unfortunately it can be realistic to send several dollars to do so, no problem, but there is only so much we can do.
+20:03:35 <sdaftuar> ie you'll be generating lots of big unconfirmed chains, and run out of utxos
+20:03:44 <sdaftuar> could* 
+20:03:45 <gmaxwell> sdaftuar: thus the comment about change splitting.
+20:03:51 <sdaftuar> that doesn't help?
+20:03:56 <sdaftuar> oh, some
+20:04:00 <gmaxwell> yes it does, they'll go to different addresses.
+20:04:06 <jcorgan> jtimon: i'll take a look at it
+20:04:20 <sdaftuar> well i was thinking that you're still spending an unconfirmed output, which will be under the descendant limit for the parent... eh, not sure how it would work out.
+20:04:20 <morcos> also the threshold as to what is too small to include in the spend and leave quarantined is tricky...
+20:04:38 <wumpus> in any case I agree on the long run, address reuse should be seen as something suspicious unless the user opted in to it (e.g. a publically published address)
+20:04:54 <gmaxwell> morcos: well I think there is a simple objective measure: at the current target feerate, what is the break even level?
+20:05:35 <gmaxwell> monero seems to get along okay with protocol prohibited address reuse, we're maybe too conservative on some of these things. :)
+20:05:44 <morcos> lets say you have 1mBTC that would cost 0.5mBTC to add as an input at the fee rate you are proposing for this tx...  maybe you prefer to leave that quarantined and send it separately at a lower fee rate  ..   certainly if you have multiple ones liek that that could be combined
+20:05:51 <jtimon> jcorgan: unfortunately the documentation for the university had to be in spanish and I never bothered translating it https://github.com/jtimon/preann/blob/master/doc/pfc-jorge-timon.org (there's a latex generated from that and can give you a pdf as well) </sorry offtopic again>
+20:06:07 <wumpus> so isn't such a bad idea to 'forget' old addresses after they've been used too long ago, or auto-quarantaine at least
+20:06:09 <gmaxwell> morcos: if only we had a fee estimator that could give us a reasonable floor feerate! :)
+20:06:20 <morcos> we do!
+20:06:30 <morcos> 2 sat/byte will get you confirmed within 500 blocks right now
+20:06:31 <wumpus> but shouldn't be enabled by default at this point
+20:07:04 <morcos> ahh, it went up to 3.3 since i last checked.. :)
+20:07:27 <wumpus> I'd like my transactions to be confirmed within 100 years at least :)
+20:08:21 <gmaxwell> morcos: right so you could use a floor feerate. But also I think it would be reasonable for us to have behavior that cleans up the UTXO set some at the users (small) expense, I think most users would support that, especially when it has privacy benefits.
+20:08:30 <wumpus> otherwise I'd have to restart my node first to prevent 64 bit node ids from overflowing
+20:08:55 <instagibbs> wumpus, no patience eh?
+20:09:11 <gmaxwell> There is a whole layer of extra features we could think about what to do with the quarantined funds... but I think that should be future work.
+20:09:17 <jcorgan> jtimon: eso no es problema
+20:09:28 <jtimon> hahaha, estupendo!
+20:10:29 <gmaxwell> e.g. if later we have some kind of coinjoin intergration, they could be preferentially sent into that.
+20:11:33 <gmaxwell> too many things going on, we've responded to this too slowly. :( oh well, in any case, I think that this will prevent a lot of dust from getting created.
+20:12:28 <gmaxwell> so it's kind of counter intutive, you might worry that the quarantine would result in UTXO bloat, but I suspect the opposite, at least if we're able to make this default-ish: with the incentive to make the tracing payments gone, they'll stop being created.
+20:12:49 <wumpus> add an 'empty trash can' that sends the quarantained funds into devnull
+20:13:25 <morcos> participate in network spam attack using quarantined funds button
+20:13:31 <gmaxwell> I've mused about the idea about having some shred wallet feature that creates some long timelocked spend of any remaining coins and gives them over to fees... then sends them off somewhere. 
+20:14:06 <wumpus> 'send wallet to wumpus'
+20:14:16 <sipa> ACK     
+20:14:24 <gmaxwell> because I am somewhat pained by all the utxo bloat created by people who end up with 0.00001 BTC in a wallet, in 100 inputs, and then they just delete the file because its effectively worthless.
+20:14:51 <gmaxwell> yea, wumpus is fine too. tricky part is timelocking it so that they have some time to reconsider their decision. :P
+20:15:07 <gmaxwell> personally I wouldn't want it, you'll get clowns using it as a backup service and demanding their funds back. :P
+20:15:35 <wumpus> gmaxwell: yes, there are certainly some practical issues :p
+20:15:36 <morcos> that reminds me, we should revisit before 0.15 the dust level the wallet will create
+20:16:32 <wumpus> sending to fees would be a better idea
+20:16:43 <wumpus> especially those small amounts...
+20:16:55 <gmaxwell> morcos: if we had a really good lower bound fee estimat it would be sensible to use that. e.g. don't create any change output where more than half its value would be lost in fees.
+20:17:29 <morcos> but it depends on what you mean by that
+20:17:49 <wumpus> morcos: what would you like to revisit it to?
+20:18:23 <morcos> wumpus: not change the network definition, but make the wallet smarter about not creating (ever) outputs just about the network standard limit
+20:18:32 <morcos> for instance like #9343 does 
+20:18:34 <gribble> https://github.com/bitcoin/bitcoin/issues/9343 | An error has occurred and has been logged. Please contact this bot's administrator for more information.
+20:18:52 <morcos> gmaxwell: the problem is historically the lower bound fee estimate is 1 sat/byte
+20:19:17 <morcos> i think any transaction ever created which paid more than that could have been mined by now, some probably weren't because they were collectively forgotten about
+20:19:40 <morcos> but the lowest feerate mined on the weekend often drops that low
+20:19:50 <morcos> people are just in a hurry to be confirmed quickly
+20:20:10 <wumpus> morcos: tagging #9343 for 0.15
+20:20:12 <gribble> https://github.com/bitcoin/bitcoin/issues/9343 | An error has occurred and has been logged. Please contact this bot's administrator for more information.
+20:20:34 <morcos> tag 10199 too please
+20:20:59 <wumpus> done
+21:01:23 <sipa> nanotube: can we have the bot not produce output instead of "An error has occurred" ?
+21:08:08 <BlueMatt> why does it fial so much in the first place?
+21:24:21 <luke-jr> is 0.14.1 supposed to be building a new Qt?
+21:24:46 <wumpus> relative to 0.14.1rcX? no
+21:24:57 <bitcoin-git> [bitcoin] laanwj pushed 3 new commits to master: https://github.com/bitcoin/bitcoin/compare/14c948987f0b...86ea3c2ff247
+21:24:58 <bitcoin-git> bitcoin/master a1fd450 Jorge Timón: Trivial: Remove unneeded includes from .h:...
+21:24:59 <bitcoin-git> bitcoin/master 1c897fc Jorge Timón: Missing includes
+21:24:59 <bitcoin-git> bitcoin/master 86ea3c2 Wladimir J. van der Laan: Merge #10181: Include cleanup...
+21:25:15 <bitcoin-git> [bitcoin] laanwj closed pull request #10181: Include cleanup  (master...2017-04-10-includes) https://github.com/bitcoin/bitcoin/pull/10181
+21:25:47 <wumpus> doesn't seem to be doing that here, win already finished buildling
+21:26:14 <luke-jr> wumpus: relative to 0.14.0
+21:26:19 <luke-jr> I missed the RCs
+21:27:06 <wumpus> I'm not sure of that
+21:27:48 <cfields> yes     
+21:27:55 <cfields> due to zlib bump
+21:28:01 <luke-jr> ah, since zlib is a dep?
+21:28:10 <cfields> yep     
+21:28:34 * luke-jr goes to figure out food then
+21:43:53 <jtimon> regarding https://github.com/bitcoin/bitcoin/pull/10193 I'm still failing at replacing BOOST_REVERSE_FOREACH and I don't understand why, maybe I should reduce the scope of the PR (I moved from working stuff to trying to fully remove boost/foreach.hpp by popular demand)
+21:44:07 <jtimon> ?     
+21:46:16 <wumpus> zlib is at the bottom of the food chain, dependency-wise, not surprised it triggers rebuild of everything
+21:46:51 <wumpus> jtimon: what's the problem with BOOST_REVERSE_FOREACH?
+21:49:11 <jtimon> wumpus: I'm trying to replace it with https://github.com/bitcoin/bitcoin/pull/10193/commits/1e59de57eecc1a61b036d7f89ff6bf918c2c7f67, which I found in the interwebs but although I thought I fully understood, it seems I don't
+21:49:32 <nanotube> sipa: yes, though it's easier to just fix the problem :) which is that github decided to add fancy middle-dots to its title, which make the existing code barf with unicode errors >_< 
+21:50:03 <luke-jr> lol     
+21:50:07 <luke-jr> nanotube: you're alive!
+21:51:36 <nanotube> luke-jr: o/ :)
+21:52:38 <jtimon> wumpus: it seems to interfere with prevector templates in prevector_tests.cpp, see https://github.com/bitcoin/bitcoin/pull/10193/commits/cfef34884684e71c6f43ef3e4f2e87590fc87c9e for the trick to make the PR pass travis. probably I should remove that commit already, but I wanted to make sure the commits after removing BOOST_REVERSE_FOREACH weren't breaking something else, plus that commit is kind of the link that maybe answers your
+21:52:38 <jtimon>  question
+21:53:47 <jtimon> I would really prefer to just solve the problem but I'm kind of lost
+21:54:10 <wumpus> jtimon: it's sad that c++11 doesn't provide an as-is replacement
+21:54:44 <jtimon> wumpus: yep, it seems things get slightly better on c
+21:54:48 <cfields> wumpus: does reverse_iterate not end up being a dangling reference? I'm not sure what lifetime is expected for the container in a range-based-for
+21:55:01 <jtimon> c++0.14, I mean...c++14
+21:55:38 <cfields> (rather, I don't know if the loop extends the lifetime of the container)
+21:55:53 <cfields> er, that was for jtimon, sorry
+21:56:19 <wumpus> jtimon: ok, so it's just a matter of waiting a few years (hey at least not 100 years :p)
+21:56:41 <wumpus> c++17 is pretty nice too, esp std::optional
+21:57:08 <nanotube> testing gribble title fix #9343
+21:57:10 <gribble> https://github.com/bitcoin/bitcoin/issues/9343 | Dont create change at dust limit by morcos · Pull Request #9343 · bitcoin/bitcoin · GitHub
+21:57:17 <nanotube> \o/     
+21:57:25 <wumpus> woohoo
+21:57:32 <jtimon> no, this can be certainly solved in c++11, but maybe not in a very clean way, perhaps we want our own macro to replace it
+21:58:40 <wumpus> I'd say replacing it with another macro would not be worth it
+21:59:39 <wumpus> there are still significant impediments to ditching boost wholesale, and until we have replacements for those, there's no use in rolling our own for the simpler things. Certainly not if they're not clean and simple.
+21:59:59 <jtimon> or just get rid of BOOST_FOREACH, ¿Q_FOREACH? and PAIRTYPE for now, but not BOOST_REVERSE_FOREACH or #include <boost/foreach.hpp> for now (although the include would only be used for BOOST_REVERSE_FOREACH now)
+22:00:27 <wumpus> but maybe we can get your reverse_iterator to work
+22:00:45 <wumpus> I would be surprised if it's not possible
+22:02:12 <jtimon> I am already surprised that this is not working, it's working for all the other cases using BOOST_REVERSE_FOREACH, just not compiling prevector_tests for reasons beyond me. it seems the templating is colliding somehow
+22:03:06 <jtimon> but the option of reducing the scope and leave fully removing boost/foreach.hpp for a later PR is also there, that's why I ask
+22:03:31 <jtimon> btw, sorry for asking again, but any blockers for  #10189 ?
+22:03:33 <gribble> https://github.com/bitcoin/bitcoin/issues/10189 | devtools/net: add a verifier for scriptable changes. Use it to make CNode::id private. by theuni · Pull Request #10189 · bitcoin/bitcoin · GitHub
+22:05:22 <TD-Linux> gmaxwell, you could have a checkbox when generating an address that indicates it's supposed to be public
+22:05:30 <jtimon> nevermind, just remembered cfields needs to enforce a commit tittle prefix
+22:05:54 <cfields> jtimon: that's done
+22:05:57 <TD-Linux> it seems more useful than the "reuse an existing address" checkbox there now
+22:06:07 <cfields> I suppose I should comment
+22:06:33 <gmaxwell> TD-Linux: there is a reuse checkbox? I don't recall that. 
+22:07:08 <TD-Linux> gmaxwell, maybe it's gone in the latest version, let me check. regardless I don't understand the use case
+22:07:19 <luke-jr> gmaxwell: I have a PR open to remove it..
+22:08:14 <jtimon> cfields: oops, great! thanks
+22:08:30 <gmaxwell> is that just the thing that brings up the dislog that shows you existing addresses.
+22:12:09 <jtimon> let me rebase and remove the travis-cheating commit for everyone to see the error without having to build locally, maybe it's obvious to someone else
+22:15:15 <TD-Linux> https://github.com/bitcoin/bitcoin/pull/3716
+22:17:32 <gmaxwell> oh well generating a QR code for an older address still seems useful.
+22:17:42 <gmaxwell> should probably be elsewhere though.
+22:18:34 <TD-Linux> I'd rather have it accessible via a right click in the list below but I guess that list is only so long
+22:41:41 <bitcoin-git> [bitcoin] shigeya opened pull request #10245: Minor fix in build documentation for FreeBSD 11 (master...freebsd-11-build-doc-fix) https://github.com/bitcoin/bitcoin/pull/10245
+23:02:42 <bitcoin-git> [bitcoin] practicalswift opened pull request #10246: Silence "warning: "MSG_DONTWAIT" redefined" when compiling under Linux (master...silence-msg_dontwait-warning) https://github.com/bitcoin/bitcoin/pull/10246
+23:06:15 <jtimon> also I insist if you don't find #8855 interesting to review, maybe you do find #8994 interesting
+23:06:18 <gribble> https://github.com/bitcoin/bitcoin/issues/8855 | Use a proper factory for creating chainparams by jtimon · Pull Request #8855 · bitcoin/bitcoin · GitHub
+23:06:19 <gribble> https://github.com/bitcoin/bitcoin/issues/8994 | Testchains: Introduce custom chain whose constructor... by jtimon · Pull Request #8994 · bitcoin/bitcoin · GitHub
+23:21:51 <bitcoin-git> [bitcoin] practicalswift closed pull request #10246: Silence "warning: "MSG_DONTWAIT" redefined" when compiling under Linux (master...silence-msg_dontwait-warning) https://github.com/bitcoin/bitcoin/pull/10246
+23:36:27 <luke-jr> y'all slow today; I had to build the new deps and still beat everyone but achow101 :P

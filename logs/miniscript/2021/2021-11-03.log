@@ -1,0 +1,83 @@
+03:44 <ademan[m]> is it possible to describe a pubkey hash in a policy? I've tried `ripemd160(pk(A))`, `pk_h(A)`, and `pkh(A)` I assume ripemd160 expects a literal, and I assume pk_h and pkh are miniscript, not policy... It seems like a size win to use pkh, an OP_HASH160 and some surrounding opcodes for a 12 byte saving per key, is there a reason why I shouldn't? (collision potential?)
+03:46 <sipa> no, you can't because in policy land there is no such thing
+03:47 <sipa> policies are "who has to sign"
+03:47 <sipa> whether that's done using a pubkey or a pubkeyhash is an implementation detail of how you map that policy to script
+03:53 <sipa> size isn't a concern in policies
+03:53 <sipa> the compiler is responsible for mapping it to something efficient
+03:53 <ademan[m]> hrm 
+03:55 <sipa> and both implementations will in fact map pubkeys in policy to pubkeyhashes in circumstances where it on average saves space
+03:57 <sipa> don't forget that if you're trying to spend using a pkh, you still have to supply the full pubkey as witness, which also costs space
+03:57 <sipa> so the analysis is perhaps slightly less trivial than you imagine
+04:09 <ademan[m]> does your miniscript compiler have a -OS? 😂 But in all seriousness, I guess I'm finding that policies are higher level than I thought they were, and I've already found miniscript to be lower level than I thought they were. I can write a miniscript that shoots me in the foot/behaves totally differently from what I'd expect: `or_b(pk(A),s:pk(B))` and `or_b(pk(A),pk(B))` both compile but the second one is nonsense. I'm not at all
+04:09 <ademan[m]> confident I can hand-write miniscript tbh
+04:09 <sipa> the compiler always optimizes for size
+04:10 <sipa> the second isn't just nonsense; it's invalid
+04:10 <sipa> it doesn't typecheck
+04:10 <sipa> i'm pretty sure that given a _valid_ miniscript, you can fairly easily read what it does
+04:11 <sipa> writing it by hand is not something i expect many people to be able to do, except for very simple cases perhaps
+04:25 <ademan[m]> hrm, well I guess for my use case `and(pk(A), or(after(42), pk(B)))` I want A to be a pkh to make it easy for the user to provide me a pubkey via a p2wpkh, rather than strictly about space. (Granted, I may find wallets have no idea how to sign this in the `and(pk(A), or(..., pk(B)))` case, but I'll address that when I get there, I guess)
+04:32 <sipa> i'd advise against that... you risk indeed getting keys from clients who have no way of signing for that
+04:33 <sipa> but if you must, and_v(v:pkh(A),or_d(pk(B),after(42))) will work
+04:37 <ademan[m]> thanks! That looks nearly identical to the version the compiler gave me, was it really as simple as swapping v:pkh() for v:pk() ?
+04:37 <sipa> yes
+04:37 <ademan[m]> er, I think what I'm asking is more "is that a generally safe substitution"
+04:38 <sipa> well i analysed it
+04:38 <sipa> and it typechecks
+04:38 <ademan[m]> ah, thanks
+04:42 <ademan[m]> I think I can retain a safe protocol by not broadcasting this tx using this script until after I get a correctly signed spend using A and B together, though the clients likely to be a problem might do something stupid like broadcast the tx automatically. But that's all OT, I'll take it elsewhere. Thanks for your attention and help sipa
+13:16 <sanket1729_> sipa: About musig descriptors, do you think it is useful to have wildcards in non-aggregated keys? i.e using musig2(K1/*, K2/*) over musig2(K1, K2)/*. 
+13:17 <sipa> i'm not sure
+13:19 <sipa> i can imagine that in some cases you just get participant pubkeys
+13:19 <sipa> and need to construct a deacriptor representing their musig aggregate for it
+13:20 <sanket1729_> Yeah, musig2(K1, K2)/* is more efficient for scanning outputs on blockchain
+13:20 <sipa> which would call for a musig2(K1,K2), where Ki are just pubs (not xpubs)
+13:20 <sipa> and if you need to support that
+13:20 <sipa> it'd be extra work *not* to support musig2(K1/*,K2/*) as well
+13:22 <sanket1729_> Does using musig2 on related keys change the security guarantees?
+13:22 <_aj_> you'd get quadratic addresses if musig2(K1/*, K2/*) matched musig2(K1/4, K2/7)
+13:23 <sipa> _aj_: /* expansion happens in lockstep
+13:25 <_aj_> sipa: cool, then +1 for musig(K1/*,K2/*) afaic
+13:25 <sanket1729_> musig2(K1/*, K2/*) does aggregation for every derivation. Where the musig2(K1, K2)/* is only one aggregation
+13:26 <sanket1729_> Assuming K1, K2 are regular pubs, not xkeys
+13:27 <sipa> really this is not the question
+13:28 <sipa> the question is whether we want to support (a) a musig(key,key) as valid key expression (b) musig(xkey,xkey) as valid xkey expression (c) both
+13:28 <sipa> an xkey expression is something that can be followed by /... derivation steps
+13:28 <_aj_> i thought both, but derivations only when everything is xpub/xprv fwiw
+13:29 <sipa> and every xkey expression is obviously a valid key expression too
+13:29 <sipa> one issue is that all of this will also require ways to represent it in psbt
+13:30 <sipa> so if you permit everything, and compositions, you need to deal with e.g. musig(musig2(X1/3,P2/*),musig2(X3,X4)/*)
+13:30 <sanket1729_> There is no harm is supporting both. 
+13:31 <sanket1729_> I want to confirm my understanding that we should encourage users to use (a) over (b) (when both suit the use case) for efficiency reasons? 
+13:31 <sipa> (for signing, i imagine it'd all be flattened out, so it doesn't need nested musig signing support)
+13:31 <sipa> b is more efficient
+13:31 <sipa> or rather
+13:32 <sipa> for the purpose of implementing a sequence of xpub-derived multisig policies, (a) corresponds to musig(xpub1/.../*,xpub2/.../*)
+13:32 <sipa> while (b) corresponds to musig(xpub1/...,xpub2/...)/*
+13:33 <sanket1729_> Yes, about the use-case of scanning funds from the blockchain using a descriptor.
+13:33 <sipa> b is more efficient
+13:33 <sipa> because the musig(xpub1/...,xpub2/...) part can be computed just once
+13:34 <sipa> and is shared across expansions
+13:34 <sanket1729_> Yeah, I got confused over what (a) and (b) meant.
+13:34 <sanket1729_> sorry, we are on the same page
+13:34 <sipa> ok
+13:34 <sipa> gtg, need to pack
+13:35 <sanket1729_> happy journey and safe travels
+15:58 <sanket1729_> Does hardened derivation make sense if all the inner keys in musig2(k1, k2)/1'/* are xpriv?
+15:58 <sipa> probably not
+16:00 <sanket1729_> Technically it should be possible to get aggregated priv key using all inner priv keys. But then why are doing musig2 in the first place :) ? Just use pk() combinator instead
+16:06 <sipa> right
+16:06 <sipa> because you can only expand the descriptor if you have access to all the privkeys
+16:06 <sipa> and if you do, why bother with musig
+17:53 <jeremyrubin> Can you mpc compute hardened derivation on b?
+18:04 <sipa> in theory, sure, but that doesn*t really fit iv descripuors...
+18:05 <sipa> because descriiuors are a language for computing scriptPubKeds uutimateiy
+18:07 <sipa> sorry for bad typing, huge lag here
+19:46 <jeremyrubin> I just meant to inquire about hardened vs non hardened derivation and preferences for music(a/*,b/*) if musig(a,b)/* was hard to do hardened for 
+19:47 <sipa> hardened derivation in general in combination with musig doesn't make much sense
+19:47 <sipa> the whole point is being able to aggregate using just participant pubkeys
+19:47 <sipa> if you're fine with interactive setup, there are many other approaches
+19:50 <jeremyrubin> I thought musig 2 has interactive setup for nonce 
+19:51 <jeremyrubin> And in general the signing protocols are interactive, right? Can't just use a broadcast channel?
+19:52 <jeremyrubin> Ah I guess the non interactive part is just key gen that makes sense 
+19:52 <sipa> nonce = signing tike, not setup
+19:52 <sipa> signing time

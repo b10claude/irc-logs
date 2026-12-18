@@ -1,0 +1,62 @@
+05:29 <gmaxwell> accounting for multiple comparisons I expect one failure in 407612 test runs; which is much less often then I'm seeing errors.
+06:09 <gmaxwell> sipa: dieharder is not impressed by secp256k1_rand_bits(31), assuming my bitpacking output isn't wrong.
+06:09 <sipa> dieharder?
+06:09 <gmaxwell> http://www.phy.duke.edu/~rgb/General/dieharder.php
+06:35 <gmaxwell> looks like the 31st bit is always 0.
+06:35 <sipa> well if you only ask for 31 bits, the highest bit will always be zero...
+06:37 <sipa> hmm, it does a x >>= bits
+06:37 <sipa> oh, but x is uint64_t, that should be well defined
+06:40 <gmaxwell> yea, my bitpacker was just off by one.
+06:49 <gmaxwell> with the fixed bitpacker it's passing. I still don't see the error in the test.
+06:53 <gmaxwell> (other than the multiple comparisons; which doesn't explain the failure rate I'm seeing.)
+08:31 <gmaxwell> oh. I know whats wrong. 2^32 isn't cyclic, so none of those multipliers could actually leave the result uniform. e.g. 289^134217728 mod 2^32 = 1, 3^1073741824 mod 2^32 = 1
+08:34 <sipa> you mean multiply or exponentiation?
+08:43 <gmaxwell> I'm showing that the multiply by foo map for each of those produces a group of size less than 2^32-1.
+08:44 <gmaxwell> which I think is a necessary condition to leave the result uniform?
+08:45 <sipa> foo map?
+08:45 <gmaxwell> foo being 3 or 289 above.
+08:48 <sipa> hmm, i'm not convinced by that argument
+08:49 <sipa> 3 mod 2^32 has a modular inverse, 2863311531
+08:49 <sipa> so after multiplying by 3, i can inverse the operation by multiplying with 2863311531
+08:50 <sipa> doesn't that imply that multiplication by 3 mod 2^32 is a permutation?
+08:52 <sipa> it's just a permutation that undoes itself after repeating it 1073741824 times, but that doesn't mean anything
+08:52 <sipa> (x ^ 1) is also a permutation; if x is uniformly distributed, (x ^ 1) is also uniformly distributed
+08:53 <gmaxwell> hm. okay, thats convincing.
+09:03 <gmaxwell> (to be clear, being a permutation isn't suffcient, cyclic rotation left by 1 bit is also a permutation, but would leave the low 6 bits highly biased)
+09:05 <sipa> eh?
+09:05 <gmaxwell> for a 31 bit input.
+09:06 <sipa> cyclic rotation left is not a permutation mod 2^31
+09:06 <sipa> multiplication with an odd number is a permutation mod every power of 2
+09:08 <gmaxwell> ::nods::
+09:09 <gmaxwell> I still don't know why it's failing far more often than it should.
+09:09 <sipa> maybe sha256 is not as random as we thought!
+09:09 <sipa> *ducks*
+09:12 <sipa> gmaxwell: oh, it's looking at the up-to-6 *highest* bits of the resulting number
+09:12 <sipa> it should be the lowest ones if the argument "it's a permutation mod a power of two" has to hold
+09:12 <gmaxwell> it's what? damnit.
+09:13 <sipa> it should not just look at the lower ones though, as that means we'd fail to detect nonuniformity there
+09:14 <sipa> perhaps instead of multiplying with odd numbers we should just choose 6 random bits out of N, and look at those
+09:15 <gmaxwell> it looks at all the windows 0-6) 1-7) 2-8) ... and so on. up to b-6
+09:15 <sipa> yup
+09:15 <sipa> i'm not convinced it's wrong
+09:15 <sipa> but my argument for why it should hold is bad
+09:16 <gmaxwell> well, I just tried multiplying only with 1 and it failed afer about a million trials (with 31 so the 26 shifts) which is much smaller than it should have.
+09:17 <gmaxwell> sipa: If a number is uniform mode 2^n  then any window of bits inside that is uniform too.
+09:20 <sipa> yup, just realized that too
+09:22 <sipa> CHECK((((uint64_t)r) >> bits) == 0);
+09:22 <sipa> that's undefined for bits == 32?
+09:23 <sipa> oh, no, it's cast to int64 first
+09:26 <gmaxwell> It fails for many different bits counts in any case, I've been testing with just 31. Even with it just set to a multiplier of 1 and b=31 only; if failed for me in about a million trials, which is far too early.
+09:30 <sipa> if it also fails with lower b and multiplier, you could just test exhaustively with way more iterations and see the distribution
+09:37 <sipa> oh, the iteration counts need to be higher
+09:37 <sipa> they are computed to make the chance for a single (out of 64) bit pattern to not be observed go below one in a billion
+09:37 <sipa> but there are 64 bit patterns
+09:38 <sipa> also, doesn't account for the different multiplications
+09:38 <gmaxwell> I know I said earlier it's not accounting for multiple comparisons.
+09:39 <gmaxwell> But I went and redid the numbers and did, and it's still failing far more often than I expected.
+09:39 <sipa> 1694 for 6, indeed
+09:39 <gmaxwell> I accounted for the windows and the multipliers and got 1 in 407612 as the expected rate
+09:40 <gmaxwell> of failure.
+09:40 <gmaxwell> so I'm quite surprised to see it fail after a thousand or whatever.
+09:41 <gmaxwell> and even with no multipliers I saw it fail after a million and after 750k
+09:42 <gmaxwell> (for just running with 31)

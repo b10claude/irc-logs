@@ -1,0 +1,223 @@
+00:15 <luke-jr> sipa: confusing >_<
+00:15 <luke-jr> sipa: any reason not to be consistent and drop the toward-block-sigop-limit too?
+00:17 <sipa> luke-jr: dropping limits scares me, but there's no reason to not consider it
+00:19 <luke-jr> sipa: well, I'd probably leave it, except it's already dropping it for signature-embedded scripts and tail-call scripts anyway..
+00:20 <sipa> why would you drop it for those?
+00:21 <luke-jr> not practical, since they break static analysis
+00:21 <luke-jr> you'd need to count them at execution
+00:22 <sipa> i think you either need a way to count them at execution, or not do it then
+00:23 <luke-jr> maaku was arguing that sigops are now so cheap that the weight limit is sufficient
+00:23 <gmaxwell> only if you can't do 2DUP 2DUP 2DUP 2DUP CHECKSIG CHECKSIG CHECKSIG ...
+00:23 <luke-jr> otoh, the possibility of recursive CHECKSIGs may change that :x
+00:24 <luke-jr> hrm
+00:24 <gmaxwell> I think the seperate limit can go away, but you can't stop counting. you need to compute a weight equivilent checksig count or whatnot.
+00:24 <luke-jr> gmaxwell: what need is there to count, if you don't limit it?
+00:25 <luke-jr> or you mean add it to the weight? (effectively decreasing block sizes?)
+00:25 <gmaxwell> It's not reasonable to ignore it completely, weight is not sufficient if you can just do the example I just gave, where each operation costs 2 weight.
+00:26 <luke-jr> hmm
+00:26 <gmaxwell> weight needs to only be one dimensional linear on a whole block basis, within a single transaction you can do things like:
+00:26 <gmaxwell> tx_weight = max(size + stripped_size*3, sigops * constant)
+00:27 <luke-jr> I suspect counting at execution will be painful. :<
+00:27 <gmaxwell> so that ordinary transactions work like now, but sigops abusers get a higher effective weight.
+00:28 <gmaxwell> It sure shouldn't be. The execution already has to be exactly specified for other reasons. e.g. you need to precisely specify which gets executed so you terminate on invalidity in a consensus consistent way.
+00:29 <luke-jr> well, I need to be absolutely sure the end count comes out the same as the static method
+00:30 <sipa> not if it's the only method
+00:31 <luke-jr> the current consensus rules use the static method
+00:31 <sipa> the current consensus rules don't apply to v1 scripts
+00:31 <luke-jr> right, I was thinking of refactoring sigops everywhere
+00:31 <luke-jr> I guess that's unnecessary
+00:33 <gmaxwell> The next question though is it better to do that non-linearity per transaction or per input.  Per input would be better for reasoning about fees if inputs are independanly computed.
+00:37 <maaku> luke-jr: I think you shouldn't add anything new except for the prefixed script version in witness
+00:37 <maaku> the only other thing you should do is cut things out, like unnecessary limits
+00:37 <maaku> (which sometimes means adding new things, making policy consensus or new per-input limits, to make that safe)
+00:40 <maaku> gmaxwell: 2DUP 2DUP ... CHECKSIG CHECKSIG ... doesn't do much thanks to the signature cache.
+00:41 <gmaxwell> then you've just made specific caching behavior consensus critcial... and there are similarly short sequences that can't be cached (or at least there are if the opcode set isn't absurdly limited)
+00:41 <maaku> it's not consensus critical, just critical to performance guarantees
+00:42 <gmaxwell> it's consensus critical because if you don't implement it you will potentially verify slowly enough that you'll end up on a seperate chain in the presence of it.
+00:43 <gmaxwell> performance can be consensus critical, that fact that it doesn't form a black and white boundary doesn't make that not the case.
+00:43 <maaku> go benchmark secp256k1 and see how long it will take you to verify a block chock full of CHECKSIGs
+00:44 <sipa> around a minute, on reasonable hardware
+00:44 <maaku> sipa: and that's a single core, I presume, based on my own checks
+00:44 <gmaxwell> two million checksigs are about two minutes, on a fastish i7, verified sequentially.
+00:44 <sipa> maaku: no, quadcore
+00:45 <gmaxwell> and that is more than enough to split the network.
+00:45 <maaku> if that's not acceptable, then limit an input to no more than witness_size / 64 checksigs.
+00:45 <maaku> now you've reduced it to seconds
+00:45 <gmaxwell> Thats what it appears that you were arguing against above. :)
+00:46 <maaku> > 01:37 < maaku> (which sometimes means adding new things, making policy consensus or new per-input limits, to make that safe)
+00:46 <maaku> per-input, not per-block
+00:46 <maaku> it doesn't enter into transaction selection that way.
+00:46 <gmaxwell> maaku: you should read the backscroll.
+00:48 <maaku> I don
+00:48 <maaku> I don't see myself saying anything different
+00:48 <gmaxwell> You're repeating what I said above, before you started talking but it sounds like you're disagreeing.
+00:48 <sipa> luke-jr: i don't understand why a separate witness for code would be needed
+00:48 <sipa> luke-jr: bip114 does not need it
+00:49 <sipa> gmaxwell, maaku: this discussion is too meta for me to follow
+00:49 <sipa> please, repeat the statement you saw someone make you agree or disagree with - i think it would help everyone
+01:39 <maaku> I'm not sure. I don't think it's relevant. I think we should drop limits where we can and where the worst you can do with them is comparable to what can be accomplished by other means.
+01:40 <maaku> That means ideally just the size/weight limit, and everything else is naturally limited because we've eliminated anything with greater than linear cost, and the max block weight is picked from the worst thing you can do, extrapolated to fill the block.
+01:42 <maaku> In this case that means making signature caches a requirement for low latency validation, and maybe some other tweaks, or if that can't be accomplished then have a per-input limit instead of a global one, so transaction selection still deals with a linear metric.
+01:43 <maaku> Obviously we can't change existing global limits, but at least don't make it worse by continuing to count towards them in new-style scripts.
+01:43 <sipa> thanks, now i understand what you're talking about :)
+01:49 <luke-jr> I'm liking the idea of requiring all executable stuff be directly in the witness stack, and having a tag at the start of each element for number of times executed..
+01:49 <luke-jr> does that work for all use cases?
+01:49 <luke-jr> (this preserves static analysis)
+01:50 <sipa> why would the number of times executed be above 1?
+01:50 <gmaxwell> maaku: but then you end up with patterns like DUP2 DUP HASH160 XOR DUP2 DUP HASH160 XOR DUP2 DUP HASH160 XOR... CHECKSIG CHECKSIG CHECKSIG  being phenominal blowups it worst case cost.
+01:51 <luke-jr> sipa: using the same condition script for multiple signatures, for example
+01:52 <sipa> luke-jr: it's either valid or not, no need to evaluate it more than once
+01:52 <gmaxwell> e.g. that has checksig costs about 20 times higher per weight than sane usage, which effectively translates into limits that need to be lower (perhaps under some arguments 20x lower)
+01:53 <sipa> luke-jr: i haven't read about the condition script - it sounds a bit like signature delegatio
+01:53 <luke-jr> sipa: hm, that might be worth giving up the stack copy to guarantee..
+01:53 <sipa> stack copy?
+01:53 <luke-jr> sipa: yes, the signature is currently appended with a script, which is executed with a copy of the current stack
+01:54 <sipa> luke-jr: giving it a separate stack sounds safer
+01:54 <luke-jr> I haven't thought through if there are any use cases for the stack copy
+01:54 <sipa> or rather, a separate initial stack
+01:55 <luke-jr> but separate stack and cache the answer sounds like a good idea
+01:55 <luke-jr> right
+01:55 <luke-jr> especially since the condition scripts are most likely to be used for things like CHECKBLOCKATHEIGHT, which are likely to be reused for all sigs
+01:55 <sipa> it sounds a bit premature to include that in a proposal right now, though
+01:55 <luke-jr> it's a pretty annoying thing to have missing in Segwit IMO
+01:56 <gmaxwell> ugh, please. don't propose things inside script that aren't pure functions of the transactions; thats recreating the ethereum non-scalablity disaster.
+01:56 <luke-jr> gmaxwell: ?
+01:56 <gmaxwell> that was a comment to CHECKBLOCKATHEIGHT
+01:57 <luke-jr> we don't have any place to put it outside script..?
+01:57 <gmaxwell> if the validity of a transactions scripts aren't a pure function of the transaction you must reevaluate the scripts every time something changes that could invalidate them, which means you either need tracing execution that extracts the invarients, or no caching at all or...
+01:58 <luke-jr> or cache the additional condition
+01:58 <gmaxwell> So? Life is hard. The fact that it's currently the only way you have to do it doesn't makes it acceptable.
+01:58 <gmaxwell> Script's purity is a long standing design invarient that we reconized as important, a view which has only been confirmed by the total mess in ethereum.
+01:59 <luke-jr> I don't see why this should be unacceptable. It's more or less the same thing as SigAgg?
+01:59 <sipa> sigagg validity only depends on the txn
+01:59 <sipa> not on the context in which it is evaluated
+02:00 <luke-jr> sipa: implement CHECKBLOCKATHEIGHT as "always NOP, but log a condition for the transaction to be valid"
+02:00 <luke-jr> this way, it's effectively the same as the locktime field
+02:00 <gmaxwell> (the other problem with CHECKBLOCKATHEIGHT is that it causes all outputs of the transaction to be non-equally fungible due to their destruction in reorg, so they need maturity like coinbases)
+02:00 <luke-jr> except you don't need to store it redundantly
+02:00 <sipa> luke-jr: right, so make it actual work like locktime, not as a script feature
+02:01 <luke-jr> sipa: that's insanely more complex, for negative value..
+02:01 <luke-jr> (now your transaction needs to specify the information twice, and it doesn't improve anything)
+02:01 <sipa> i don't understand
+02:02 <sipa> for example, allow a particular witness stack element to encode an extra condition
+02:02 <sipa> which does not require scriot execution to detect
+02:02 <sipa> and signatures automatically commit to it
+02:03 <sipa> as if it were part of the txin
+02:03 <luke-jr> and then in the script, you still need a CLTV-equivalent with a copy of the data, to make sure it's in there..?
+02:03 <luke-jr> hmm, I guess that's redundant with the CHECKSIG
+02:04 <luke-jr> provided there is a CHECKSIG in the first place (but condition scripts don't help if there aren't anyway)
+02:04 <luke-jr> ok, so how would you detect the particular witness stack element? add a type prefix to every element? :/
+02:04 <sipa> fair, but transactions with no checksigs at all are pointless anyway
+02:05 <sipa> luke-jr: let the bikeshedding begin :)
+02:05 <luke-jr> :<
+02:10 <luke-jr> while a possible option, I don't really see how this is *better* than a CLTV-like opcode that implies the locktime on the tx rather than requires a separate commitment. It just adds complexity, but the net result is essentially identical.
+02:13 <luke-jr> I suppose it comes down to the static analysis thing again
+02:15 <maaku> sipa: a hypothetical 2-way SPV peg implemented in an expanded script would have no checksigs but be useful
+02:15 <maaku> also there's NONE|ANYONECANPAY
+02:17 <luke-jr> maaku: in that hypothetical, I'm not sure there is a use case for replay protection
+02:20 <sipa> luke-jr: it isn't. if the context is visible.to svript execution, you need to invoke the script validation essentially after every block for your whole mempool, for example
+02:20 <sipa> things that are recognizable external to scripts can be dealt with directly
+02:23 <sipa> luke-jr: for example, in CLTV, we can just reevaluate the locktimes when a reorg occurs... we know the script validity can't ever change
+02:23 <luke-jr> sipa: no, because the outcome of CHECKBLOCKATHEIGHT (hypothetical, ignore the BIP for now) would be NOP *always*; there is a side effect of copying the expected block hash and height to a transaction variable, which is the same for all executions of that script; the transaction validity depends on compatibility of the context and that variable
+02:23 <luke-jr> it's the same as runtime counting of sigops
+02:24 <sipa> define 'transaction variable' ?
+02:24 <sipa> ah, i see - some tx-wide result of script execution
+02:24 <luke-jr> sipa: we could store it on CTxMemPoolEntry, or even CTransaction (but never serialise it)
+02:24 <luke-jr> right
+02:24 <sipa> i think that's ugly - just make the outcome of that variable directly something part of the transaction
+02:25 <sipa> why make it be the outcome of script validation?
+02:25 <sipa> it's semantically the same, but the construction is easier
+02:25 <luke-jr> simpler and less ugly :x
+02:26 <luke-jr> also programmable
+02:26 <luke-jr> eg, this way a script can commit upfront to specific heights
+02:27 <sipa> right
+02:29 <sipa> you effectively have the script has output true/false, plus a list of additional validity criteria
+02:30 <sipa> but the evaluation itself is context independent, it's just the produced criteria that may be context-dependent and need re-evaluation
+02:31 <luke-jr> right, and in this case, the end output can be collapsed for all the inputs
+02:31 <luke-jr> (select the lattermost height)\
+02:31 <luke-jr> well, assuming the inputs don't contradict each other.. maybe not so simple to optimise there
+02:31 <gmaxwell> among other things now you need to execute scripts fully to even know if the result is valid with your current context.
+02:32 <gmaxwell> you cannot ban a peer for having a different context than you...
+02:32 <luke-jr> hmm, true
+02:33 <gmaxwell> and you also now have some output property (outputs that need maturity) depending on script execution.
+02:34 <luke-jr> ugh
+02:35 <luke-jr> if only the witness data was a map.. XD
+02:36 <luke-jr> I suppose we could serialize the entire initial-stack for witnessv1.. although that feels ugly, it's probably less ugly than tagging every single stack item?
+02:36 <luke-jr> (going back to sipa's idea of a witness-data field)
+02:41 <maaku> luke-jr: you might consider expanding the CHECKBLOCKATHEIGHT bip. it's not obvious to me what use cases it enables that are both interesting and not easily accomplished by other means
+02:44 <luke-jr> maaku: not sure what there is to say besides the Motivation section.. :/
+02:45 <luke-jr> you're looking at the BIP 115, right?
+03:54 <CryptAxe> It seems like the relay protection that OP_CHECKBLOCKATHEIGHT would provide couldn't be done in any other way, so there's that
+03:55 <CryptAxe> Also didn't see what time you guys were disussing this but maybe you'll still see that
+06:50 <maaku> CryptAxe: there are a great many other ways that replay protection can be provided
+06:50 <maaku> luke-jr: I was looking at an earlier version in your repo it seems. the one in the bips repo is more clear
+06:53 <maaku> But the first motivating feature, "Securely recovering from double spends" seems like a NASA space pen vs Russian pencil situation. We have a mechanism for resolving double-spends. If you want to make sure that one transaction is dependent on another transaction going through, including an output linking the two.
+06:55 <maaku> The second motivating feature is not very motivating. Purposeful chain splits should have built-in replay protection, by changing the signature hash, for example, and we should be advocating for a standard approach to that (in as much as we should be advocating for anything regarding chain splits)
+06:58 <maaku> pinning specific block heights has the disadvantage of not being something you can do until after the split, whereas most people are interested in preparing for the split -- signing time-locked transactions valid on one but not the other. And if you constrain yourself to only being able to sign post-split, then there's already an existing technique that requires no consensus code changes -- using
+06:58 <maaku> post-split coinbase outputs or their descendents
+07:01 <CryptAxe> maaku agreed, but I'm not familiar with any method that wouldn't require a soft fork of some kind. So an opcode that could handle replay protection, and provide other features seems interesting
+09:19 <maaku> CryptAxe: what's wrong with what BCH did? https://github.com/Bitcoin-UAHF/spec/blob/master/replay-protected-sighash.md
+15:10 <uiuc-slack1> <amiller> https://eprint.iacr.org/2017/963
+15:10 <uiuc-slack1> <amiller> Non-interactive proofs of proof-of-work
+15:26 <kanzure> win3
+15:26 <kanzure> aaaaaa
+18:42 <maaku> amiller: thank you for continuing work on this
+18:55 <maaku> amiller: is there a code implementation to look at somewhere?
+18:56 <uiuc-slack1> <amiller> we're working on it, we have some simulation code that should already be up, currently working on some demo integration of an ethereum verifier and bitcoin testnet as the sidechain
+19:05 <uiuc-slack1> <amiller> this is the project's working-in-the-open repository https://github.com/dionyziz/popow/
+19:05 <maaku> thanks. I'm not familiar with all the terminology in the paper and it helps to see the end result
+19:21 <Chris_Stewart_5> amiller: look forward to reading!
+19:32 <maaku> clear as mud.
+19:33 <maaku> amiller: the diagrams in the paper show regularly spaced skip links, but this should be probabilistic, right?
+19:34 <uiuc-slack1> <amiller> yes they're probabilistic, the diagrams just show an average case
+19:34 <maaku> layer 2 points back to the last 2x (but not >=4x) lucky block, which is not necessarily every other block
+19:34 <maaku> ok gotcha
+19:35 <maaku> wait actully was what I said correct? would a layer 2 point to, say, a 8x lucky block if that was the most recent >2x block?
+19:36 <maaku> or rather does that matter?
+19:42 <maaku> section 3.2 isn't clear on that
+20:18 <maaku> amiller: If I am reading section 5 correctly, it is possible for an attacker with <50% hashpower starting from a superblock to create a chain from which a succinct proof can be extracted that is "more work" than the honest chain
+20:18 <maaku> with >50% probability.
+20:19 <maaku> it would be very interesting to have numbers for what minimum hash power is required for these attacks to be reasonable
+21:03 <dionyziz> maaku: You're reading section 5 right. But the proof has very loose bounds, because the aim was just to show that the probability is non-negligible.
+21:03 <dionyziz> The attack has been weakened to make the analysis easier.
+21:04 <dionyziz> e.g. the fixed constant r is really stupid from the adversary's point of view
+21:04 <dionyziz> Normally a clever adversary would try the supression attack and wait until either the honest parties get a block or the adversary gets two.
+21:04 <dionyziz> And then stop.
+21:04 <dionyziz> So the analysis works out with a fixed r, but it's not an ideal situation for the adversary.
+21:05 <dionyziz> I'd like to also get some estimates on the computational power required for the adversary to be able to make these attacks.
+21:05 <dionyziz> I think one way to do it is through running some monte carlo simulations (akin to kls-attack/simulate.cpp)
+21:11 <CryptAxe> maaku it seems that the bitcoin cash replay protection has to be built in to the fork that we don't want our transactions replayed on?
+21:12 <sipa> CryptAxe: any sane fork would do that
+21:12 <CryptAxe> Yeah, I wouldn't expect them to be sane though.
+21:12 <CryptAxe> Luke's seems to work for any fork regardless of sanity, or maybe I'm confused
+21:13 <CryptAxe> bip 115
+21:14 <sipa> right, it would require pretty crazy trickery to subvert it
+21:14 <sipa> but it's not impossible
+21:14 <CryptAxe> To me it seems a lot better for Bitcoin to have replay protection, than to expect forks to be nice to us.
+21:14 <CryptAxe> Already I think you can see that people aren't interested in playing nice
+21:15 <CryptAxe> So 115 seems like a good idea to me, the bitcoin cash method also works of course but I wouldn't want to rely on them doing anything
+21:16 <sipa> CryptAxe: bitcoin has very good replay protection; it's what it's designed to solve (double spending)
+21:16 <sipa> forking without changing the genesis block or validity rules is intentionally subverting that protection
+21:16 <CryptAxe> What about this kind though? https://github.com/bitcoin/bips/blob/master/bip-0115.mediawiki#replay-protection-in-the-event-of-a-persistent-blockchain-split
+21:16 <CryptAxe> true
+21:17 <sipa> anf if that is the goal, anything can be subverted in a hard fork
+21:17 <sipa> it can only be made harder
+21:18 <sipa> for starters, they can choose to just not implement the checkblockhash opcode... resulting in at best one-way protection
+21:18 <esotericnonsense> i can't see that it is possible to implement two-way replay protection without cooperation.
+21:19 <CryptAxe> That's a good point, one way protection does seem to be all that Bitcoin can do
+21:19 <esotericnonsense> if you had a magical box that would allow you to scrap ECDSA tomorrow and started using a different signature scheme entirely, the other fork can just copy it and allow those transactions.
+21:19 <CryptAxe> So I guess it can't actually be solved completely in the way I'm thinking
+21:19 <esotericnonsense> if you have a magic p2sh box the other fork can decide to hardcode it in, etc.
+21:20 <CryptAxe> yeah... :\ darn
+21:20 <CryptAxe> I guess it doesn't really matter what some weird fork wants to do
+21:20 <CryptAxe> anyone can make an altcoin at any time
+21:21 <esotericnonsense> consider the simplest, most ridiculous hard fork case, which just hardcodes in a single invalid block
+21:24 <CryptAxe> "some mechanism is desired by which the UTXOs valid in either chain may be spent without the transaction being validly replayable on the other chain." I guess that isn't possible either, given that the other chain determines what is valid to themselves
+21:24 <esotericnonsense> yes, that's the key
+21:36 <maaku> CryptAxe: you can't protect against another chain choosing to treat bitcoin transactions as valid.
+21:39 <CryptAxe> maaku I understand your criticism now, agreed
+21:53 <andytoshi> "replay protection" is something of a misnomer, what's really under consideration is whether the alternate system should require users produce and publish unrelated valid bitcoin transactions
+21:53 <andytoshi> this will obviously cause confusion and loss of funds, but unfortunately it's also obviously impossible for bitcoin to prevent other software from working this way
+21:56 <gmaxwell> you cannot prevent someone from building a system which maliciously allows updates for another system to effect it and vice versa, unfortunately. (except by keeping your system secret).
+21:56 <CryptAxe> "keeping your system secret" ahh the nxt approach
+21:57 <CryptAxe> security via hiding behind curtains

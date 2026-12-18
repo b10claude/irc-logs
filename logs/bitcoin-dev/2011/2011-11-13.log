@@ -1,0 +1,1132 @@
+00:16:39 <CIA-89> bitcoinj: miron@google.com * r260 /trunk/src/com/google/bitcoin/core/PeerGroup.java: Improve locking in PeerGroup. Do not use shutdownNow. Resolves issue 93
+00:16:41 <roconnor> etotheipi_: hi, do you know how negative -1 is represented in scripts?
+00:17:03 <etotheipi_> hmm... isn't that what OP_NEGATE is for?
+00:17:06 <etotheipi_> or something along those lines
+00:18:10 <etotheipi_> OP_1NEGATE
+00:19:15 <etotheipi_> roconnor, one trip up I ran into I just remembered... OP_0 actually pushes [] (empty array) onto the stack
+00:19:35 <etotheipi_> roconnor, which evaluates to false AND has OP_SIZE=0
+00:19:59 <etotheipi_> roconnor, that one tripped me up pretty bad when trying to debug those crazy scripts
+00:23:27 <gmaxwell> denisx: \0/
+00:23:53 <denisx> gmaxwell: but it has some limits
+00:24:11 <denisx> it is only async up to the next call, then the last one must be finished
+00:24:28 <sipa> hmm, what program?
+00:24:33 <denisx> pushpool
+00:24:45 <sipa> ok
+00:24:58 <gmaxwell> denisx: ah, so you just moved them into a seperate thread and have a simple input queue or something like that?
+00:25:08 <roconnor> etotheipi_: More specificially, how is -1 represented as a vector of chars?
+00:25:13 <denisx> gmaxwell: no
+00:25:21 <etotheipi_> roconnor, oh... that I don't actually know
+00:25:26 <roconnor> etotheipi_: 0xff?
+00:25:36 <etotheipi_> roconnor, I never saw a script that used -1, so I didn't need to figure it out
+00:25:39 <roconnor> leading bit determines the sign?
+00:25:43 <roconnor> etotheipi_: :)
+00:25:45 <denisx> I simply switched from PQexecParams to PQsendQueryParams
+00:25:50 <roconnor> etotheipi_: ok
+00:25:55 <gmaxwell> denisx: if you're using the async api you could simply have an array of handles for getting the results and then you could have a bunch outstanding.. though one outstanding is probably enough.
+00:26:05 <sipa> roconnor: 79
+00:27:31 <etotheipi_> roconnor,            CBigNum bn((int)opcode - (int)(OP_1 - 1));                  stack.push_back(bn.getvch());
+00:27:49 <etotheipi_> that's from the src... so it's pushed back the same as all the other non-OP_0  OP_X codes
+00:28:35 <etotheipi_> roconnor, damnit... you're right, I don't know
+00:28:46 <etotheipi_> "OP_1 through OP_16 push single bytes (0x01 through 0x10) onto the stack."
+00:28:56 <etotheipi_> I don't know how -1 would be represented, if not 0xff
+00:29:59 <etotheipi_> It seems you can look at CBigNum::getvch() if the underlying value is -1
+00:31:10 <sipa> i just looked at openssl's bn2mpi code
+00:31:51 <sipa> it seems negative numbers are indeed stored as two's complement
+00:39:54 <roconnor> etotheipi_, sipa: in particular this implies that [0x7f] + [0x01] isn't [0x80] ... it is presumably [0x00,0x80]
+00:45:07 <etotheipi_> roconnor, but those aren't valid op_codes
+00:45:30 <etotheipi_> roconnor, any numbers other than OP_1-OP_16 are represented with a PUSHDATA call first
+00:45:57 <roconnor> etotheipi_: sorry, What I mean by what I wrote is PushData 0x7f, OP_1, OP_Add
+00:46:09 <cjdelisle> You writing an alt client with scripting?
+00:46:10 <sipa> roconnor: indeed
+00:46:30 <roconnor> cjdelisle: an alt something;  I hesitate to call it a client at this point
+00:46:45 <sipa> i think 'library' is the appropriate term?
+00:46:57 <cjdelisle> just a script verifier would be awesome
+00:47:11 * sipa wants a lazy script evaluator
+00:47:36 <roconnor> cjdelisle: I'm writing a functional reference implemenation for validating blockchains
+00:47:46 <cjdelisle> ooo
+00:47:56 <cjdelisle> I have 1 suggestion!
+00:48:00 <sipa> so you can write OP_1 (OP_CHECKSIG stuff) OP_OR OP_VERIFY, which doesn't execute the expensive signature verification
+00:48:03 <roconnor> I mean functional is two different ways :D
+00:48:17 <cjdelisle> oo functional programming :D
+00:48:21 <cjdelisle> <3
+00:48:49 <roconnor> cjdelisle: it already works on standard transactions ... well almost; it needs to handle orphan blocks
+00:48:54 <roconnor> instead of crashing :D
+00:49:38 <roconnor> I forget if it crashes or simply forgets it
+00:49:43 <CIA-89> bitcoin: Luke Dashjr * r71fd9cbc02a9 gentoo/net-p2p/ (26 files in 3 dirs): net-p2p/{bitcoind,bitcoin-qt,wxbitcoin}: Conform to stricter main-portage-tree guidelines
+00:49:50 <roconnor> cjdelisle: what is your suggestion?
+00:49:51 <cjdelisle> at least you didn't crash
+00:50:44 <cjdelisle> It takes transactions from stdin and it outputs transaction inputs which must be filled to stdout.
+00:51:11 <roconnor> cjdelisle: I don't understand
+00:51:44 <roconnor> oh I kinda understand, but not entirely
+00:51:59 <cjdelisle> that way you can start one, feed it 100 blocks through stdin and it will begin validating, then you start another and feed it the next hundred blocks worth of transactions and you take everything output from process 2 and feed it to process 1.
+00:52:38 <cjdelisle> so by chaining a bunch or processes you can do really fast validation on a many core processor
+00:53:23 <cjdelisle> make any sense?
+00:53:30 <roconnor> cjdelisle: what do I do if the blocks are not in order?
+00:54:04 <cjdelisle> You would have to validate the headers in the main process but that's no big deal.
+00:54:12 <roconnor> I just require each succesive block have the previous block as the prevblock and fail otherwise?
+00:54:14 <cjdelisle> I think most of the work is validating the transactions.
+00:54:16 <roconnor> cjdelisle: interesting idea
+00:54:45 <roconnor> I was trying to figureout how to validate block in parallel optimistically
+00:55:19 <cjdelisle> just be dumb and require everything to be passed to it
+00:56:33 <cjdelisle> so the blocks are downloaded out of order
+00:56:33 <cjdelisle> ?
+00:56:53 <roconnor> cjdelisle: sometimes
+00:57:07 <roconnor> sometimes there are chain forks
+00:58:44 <cjdelisle> you can seperate the code for validating transactions from the code for making the chain
+00:59:41 <roconnor> well, you cannot fully validate a transaction without being able to look up the inputs in the chain
+00:59:59 <roconnor> and you cannot know what the chain is without knowing how the block fits into that chain.
+01:00:32 <cjdelisle> you can decide what the headers are and what order without looking at the transactions.
+01:01:52 <cjdelisle> assuming you know what all of the headers are, you can put the transactions in chronological order
+01:02:36 <roconnor> I see, get all the headers and then validated later in parallel
+01:02:42 <roconnor> that's a good idea
+01:02:51 <cjdelisle> you don't need to get *all* of the headers
+01:04:05 <cjdelisle> actually yea, it would be easier to get all of the headers and resolve all forks first.
+01:04:43 <cjdelisle> then you just chop the chronologically ordered list of transactions into groups and feed one group to each process.
+01:05:04 <cjdelisle> inputs which that process can't validate itself, it sends via stdout to the next process
+01:05:32 <cjdelisle> if there's an input which cascades all the way down to the bottom process and out the other end, it's invalid.
+01:08:05 <cjdelisle> each process just needs to keep a list of all unspent transactions and if a transaction input gets sent to that process, it compares it to it's input list.
+01:10:56 <roconnor> cjdelisle: it's a little complicated;  I don't think I would do this for a while
+01:11:11 <roconnor> but overall it seems like a pretty good idea
+01:11:16 <cjdelisle> indeed, writing a script validator is complicated alone
+01:11:27 <roconnor> ya, I'm doing that bit anyways
+01:11:41 <cjdelisle> I had considered doing it but if I were to do it I would have just hacked it into bitcoin :)
+01:11:54 <roconnor> but if you validate a block optimistically, you still need to wait to make sure that the inputs are not from spent coins.
+01:12:14 <roconnor> getting the logic right is a bit tricky
+01:12:20 <cjdelisle> mm indeed
+01:12:55 <cjdelisle> perhaps it would make more sense if the processes used bidirectional pipes
+01:13:02 <cjdelisle> so they can really communicate
+01:13:18 <sipa> rat which point you're really defining a protocol
+01:13:22 <sipa> -r
+01:13:30 <cjdelisle> indeed
+01:13:55 <cjdelisle> which I would troll hard by doing it the satoshi way and just let everyone discover how it actually works later...
+01:14:10 <cocktopus> hehe
+01:20:08 <roconnor> I still don't understand the purpose of CODE_SEPARATOR
+01:35:23 <roconnor> wtf, there is a negative 0
+01:35:59 <roconnor> sipa: I don't understand this format at all :(
+01:37:12 <roconnor> etotheipi_, sipa: it looks like [0x80] is negative 0
+01:37:35 <roconnor> rather than -128
+01:37:39 <roconnor> I think
+01:38:26 * roconnor thinks no one will ever be able to reimplement this protocol
+01:39:59 <roconnor> etotheipi_: I don't suppose you can test if PUSHDATA [0x80] OP_0 OP_EQUAL is true or false?
+01:47:53 <roconnor> sipa: I think you are wrong, this isn't two's complement
+01:52:02 <roconnor> but this is really confusing
+01:59:20 <devrandom> sipa: devrandom == mi...@google.com == mi...@hyper.to
+02:09:16 <Rabbit67890> is the network clooged?
+02:09:46 <Rabbit67890> in technical details
+02:13:36 <gmaxwell> How is babby formed?
+02:20:13 <copumpkin> you need to do way instain mother
+02:20:22 <copumpkin> who kill thier babby because these babby cant frigth back?
+02:20:32 <copumpkin> it was in the news this mroing a mother in ar who had kill her three kids!
+02:20:35 <Rabbit67890> ...
+02:20:39 <cjdelisle> roconnor: where are you looking?
+02:20:40 <copumpkin> they are taking the babby back to new york too lady to rest
+02:20:49 <roconnor> cjdelisle: bignum.h
+02:20:57 <copumpkin> my pary are with the rather, who lost his chrilden. i am truley sorry for your lots
+02:20:59 <Rabbit67890> any devs willing to help?
+02:21:37 <Rabbit67890> im stuck at 0 confirmations and broadcasts for one transaction
+02:21:46 <Rabbit67890> and i pastebinned some part of my log http://pastebin.com/ZXTm39EY
+02:21:57 <cjdelisle> looks like everyone hates your tx
+02:21:59 <cjdelisle> too bad
+02:22:08 <Rabbit67890> FFFFFFFUUUUUUUUUUUUUU
+02:22:16 <Rabbit67890> that was 10 BTC
+02:22:27 <gmaxwell> Rabbit67890: what version of the software are you using?
+02:22:46 <Rabbit67890> 4.0-beta
+02:23:02 <gmaxwell> Rabbit67890: any modifications to it?
+02:23:06 <Rabbit67890> no
+02:23:08 <gmaxwell> also, I don't see any retransmits there.
+02:23:18 <gmaxwell> how long have you been waiting?
+02:23:26 <Rabbit67890> a few mins
+02:23:30 <gmaxwell> ...
+02:23:32 <Rabbit67890> or 10 - 20 minutes
+02:23:55 <gmaxwell> sometimes a transaction doesn't get confirmed in the first block after it. You're expecting it to move too quickly.
+02:24:16 <Rabbit67890> i started on block 15035
+02:24:39 <gmaxwell> oh, you're not even synced with the blockchain yet?
+02:24:48 <gmaxwell> how many blocks do you see right now?
+02:24:52 <gmaxwell> ;;bc,blocks
+02:24:53 <gribble> 153038
+02:24:55 <Rabbit67890> i started on 15035, im on 15038
+02:25:08 <Rabbit67890> it was block 15035 when i sent it
+02:25:10 <gmaxwell> are you dropping some digits??
+02:25:18 <Rabbit67890> no?
+02:25:29 <gmaxwell> The network is at _153038_
+02:25:31 <roconnor> Rabbit67890: dropped a 3
+02:25:41 <Rabbit67890> no
+02:25:47 <Rabbit67890> i started a few mins at 15035
+02:25:56 <Rabbit67890> my count is at 15038
+02:25:58 <roconnor> Rabbit67890: you started a few mins at 153035
+02:26:39 <gmaxwell> roconnor: can't tell, he doesn't even recieve any blocks in that log segment.
+02:26:59 <gmaxwell> roconnor: if you're really at 15038 and not 153038 then you'll need to wait a while while it syncs up.
+02:27:24 <Rabbit67890> i mean 153038
+02:27:30 <Rabbit67890> didnt notice that 3
+02:27:59 <gmaxwell> 153037 processed no zero fee txns.
+02:28:36 <Rabbit67890> im dumping everything
+02:28:39 <Rabbit67890> except my wallet
+02:28:53 <gmaxwell> Whats that mean?
+02:29:02 <Rabbit67890> deleting %APPDATA%/Bitcoin
+02:29:11 <gmaxwell> why?
+02:29:22 <gmaxwell> You really sound like you're being far too impatient.
+02:29:37 <gmaxwell> Also, by restarting you're delaying retransmission.
+02:29:58 <gmaxwell> So if indeed your txn hadn't propagated well you're making it worse.
+02:31:41 <gmaxwell> Rabbit67890: can you find your txn here? http://bitcoincharts.com/bitcoin/
+02:33:35 <cjdelisle> looking at satoshi's templating tricks is like looking at God
+02:34:57 <roconnor> what templating tricks?
+02:34:59 <Rabbit67890> not really
+02:35:14 <Rabbit67890> God --> Satoshi --> Pools --> Us :3
+02:40:38 <Rabbit67890> w00t reloading fixed it
+02:40:50 <Rabbit67890> i think my chain was corrupted so i loaded a backup
+02:47:39 <gmaxwell> Rabbit67890: no,... most likely having patience fixed it.
+02:48:05 <gmaxwell> It probably just got confirmed in 153039 and would have been confirmed in 153039 regardless of what you did.
+02:48:52 <Rabbit67890> and i just wonder why your not op here
+02:49:07 <roconnor> sipa: I'm now very confused
+02:49:29 <cjdelisle> roconnor: can you tell me where to look for the serialization of bignums? am I looking at getvch()/setvch()?
+02:49:58 <roconnor> cjdelisle: ya there
+02:50:16 <cjdelisle> bignum.h is fucking brilliant IMO
+02:50:32 <roconnor> cjdelisle: I was also browsing at setint64 and setuint64
+02:51:03 <cjdelisle> Using templates and operator overloading to make bignums act like ints
+02:51:05 <cjdelisle> brilliant
+02:51:47 <gmaxwell> cjdelisle: thats ... what operator overloading is there for!
+02:51:48 <roconnor> cjdelisle: OTOH, wrapping an existing bignum library to make another bignum library is ... confusing.
+02:52:20 <gmaxwell> overloading is a shit feature generally, but using it to make bignums, vectors, and matrixes work sanely is pretty much the only good use for it.
+02:52:48 <cjdelisle> gmaxwell++
+02:53:07 <cjdelisle> I can't stand that streaming with >> it's just pointless
+02:53:52 <gmaxwell> yea, I was so confused when I first saw C++ code... You're ... right shifting a string?! wtf?!
+02:54:18 <gmaxwell> What even more sad is the occasional stackoverflow question where someone is confused because they're unaware of the shift operators.
+02:54:44 <cjdelisle> I took 1 c++ class and just did as told, then went on and learned java and C, then came back and was like "oh I was doing that horrific hack"
+02:55:06 <cjdelisle> Actually in my 1 semester of c++ I wrote...
+02:55:11 <cjdelisle> a bignum library
+02:56:40 <gmaxwell> Want to talk about crazy uses of overloading... I sometimes use a C++ library that makes it so you write some code that implements an arbitrarily complex function x=f(a,b,c,d,e,...) and the library gives you the partial derivatives δx/a,δx/b,δx/c,...
+02:57:20 <gmaxwell> it's ... utterly hideous, and if anything goes wrong— misplace a character— the compiler spits 40 pages of template garbage.
+02:57:28 <roconnor> gmaxwell: ya, you can do that using automatic forward differentation
+02:57:31 <cjdelisle> That went over my head but ok
+02:57:38 <roconnor> it isn't so much harder than implementing complex numbers
+02:58:16 <gmaxwell> roconnor: well, its reverse mode to get the partials as a function of each of the inputs.. forward mode gets you the partials on the outputs.
+02:58:52 <gmaxwell> But yea... its a lifesaver because correctly implementing derivatives for software you keep changing is impossibly annoying. But the libraries are also impossibly annoying.. :)
+02:59:04 <roconnor> :)
+02:59:12 <gmaxwell> (at least in C++, perhaps there are also solutions in other languages which are nicer)
+02:59:22 <roconnor> I use it to do por
+02:59:27 <roconnor> portfolio optimisation
+03:01:34 <gmaxwell> Ah, I use it for audio codec development. Drop a whole chunk of the codec, complete with a psychoacoustic model, into an optimizer... and do local optimizations on hundreds of parameters at once.
+03:07:55 <Kiba> hello
+03:08:21 <theymos> Hi. I haven't seen you in a while.
+03:52:26 <cocktopus> calling all devs, especially gavinandresen: http://research.microsoft.com/apps/pubs/default.aspx?id=156072 look at the PDF in that article
+03:52:43 <cocktopus> microsoft's ideas to imporve bitcoin
+03:52:49 <cocktopus> improve*
+03:54:51 <OneFixt> whoa
+03:55:12 <cocktopus> mathematical proofs showing how to prevent a sybil attack
+03:55:52 <OneFixt> excellent
+04:01:45 <imsaguy> good press is a wonderful thing
+04:02:36 <imsaguy> although, I find it ironic that the one company the open source community loves to complain about is the one that did it
+04:02:49 <cocktopus> lol me too
+04:02:49 <imsaguy> well not one, but one of the biggest
+04:02:59 <imsaguy> maybe microsoft isn't so bad after all ;)
+04:03:02 <cocktopus> but i bet they have ulterior motives
+04:03:21 <cocktopus> they have been discussign plans for a distributed voting system
+04:03:30 <cocktopus> who's to say it won't be based on bitcoin
+04:30:54 <MimeNarrator> Is there seriously a vulnerability in wallet encryption in 0.4 client?
+05:07:07 <phantomcircuit> MimeNarrator, yes if you take a wallet and then encrypt it the private key might still be in plaintext
+05:08:15 <cocktopus> is it safe to assume that new wallets that are encryped before any transactions happen are safe?
+05:08:31 <gmaxwell> MimeNarrator: I cringe to see it called serious. It absolutely is serious, but at the same time only a small minority use encryption at all— and its still more secure than not using encryption.
+05:08:44 <gmaxwell> cocktopus: no. They aren't.
+05:09:18 <MimeNarrator> gmaxwell: really? Why on earth are so many people using no encryption at all?
+05:09:43 <cocktopus> as long as isn't s data destroying bug, then its cool with me, i protect my wallet with external means as well
+05:09:51 <gmaxwell> MimeNarrator: ::shrugs:: Most users haven't even upgraded to 0.4 (the first version that has it available)
+05:10:22 <gmaxwell> It's also a (minor) inconvenience, and people obviously believe their computers are secure.
+05:10:31 <MimeNarrator> Seems like encryption would be a very good incentive to upgrade. I'm surprised.
+05:10:53 <phantomcircuit> MimeNarrator, in practical terms it isn't worth a lot truth be told
+05:11:03 <gmaxwell> What phantomcircuit said.
+05:11:11 <gmaxwell> The actual improvement is real but modest.
+05:11:17 <phantomcircuit> it just requires a *slightly* more sophisticated attack
+05:11:24 <phantomcircuit> so
+05:11:26 <phantomcircuit> whatevah
+05:11:41 <gmaxwell> MimeNarrator: if there is a trojan on your system it can pull the key data out of memory or sniff your keyboard. It's only a few lines of modification to existing attack tools.
+05:11:46 <MimeNarrator> sure, but upgrading is pretty easy.
+05:12:28 <phantomcircuit> i think i speak for most users when i say
+05:12:29 <phantomcircuit> meh
+05:12:53 <MimeNarrator> if someone can run arbitrary code on your machine you're fucked. But at least it should prevent someone from easily copying your wallet.dat to a USB drive while you are away from your machine and taking your balance.
+05:13:48 <gmaxwell> Looks like 4.0+ is about 35% of the network. More than last time I checked, still not that much.
+05:14:17 <gmaxwell> MimeNarrator: yes. A real improvement, but thats not a particular attack people are usually worried about.
+05:14:32 <gmaxwell> If I can attach USB to your computer I can also insert a keyboard shim.
+05:14:44 <gmaxwell> http://www.keyghost.com/
+05:16:52 <MimeNarrator> sure, it mostly deters very unsophisticated attackers, but that's a benefit. I'm not saying it's even close to perfect, but it's a good thing. I'm less concerned by the bug itself than by it's not getting caught sooner.
+05:17:44 <gmaxwell> MimeNarrator: The 'bug' wasn't visible in the bitcoin source. It's due to BDB having non-obvious (though expectable) behaivor.
+05:18:00 <MimeNarrator> ah
+05:18:04 <gmaxwell> When the client deletes the database records for the old plain-text private keys... SURPRISE they aren't reliably deleted.
+05:18:18 <MimeNarrator> that's unfortunate
+05:19:30 <cocktopus> wonder if it would be easier or possible even to simply overrite the old addresses with blank data before deleting
+05:19:32 <gmaxwell> Just as a sanity check we should have scanned the files for them... but apparently no one did. I did a @#$@@!#! load of testing, but I was mostly concerned with accidently losing keys during reencryption, losing keys durning runtime, and deadlocks.
+05:20:15 <gmaxwell> cocktopus: No. Thats the point. The database lets you replace/delete records but it doesn't actually do these operations in place. (and it shouldn't in order to reduce the risk of corruption if you're shutdown while updating the files)
+05:21:07 <gmaxwell> cocktopus: in any case, the fix is (mostly) to create a new wallet and move the data over and nuke the old one.
+05:22:14 <cocktopus> yep ok
+05:22:26 <MimeNarrator> so is there a timeframe on pushing a fix?
+05:23:12 <gmaxwell> 'a few days'
+05:23:26 <MimeNarrator> ah
+05:24:27 <gmaxwell> The fixes are up but they need more testing and review (and backporting)
+05:24:38 <gmaxwell> https://github.com/bitcoin/bitcoin/pull/635
+05:25:04 <MimeNarrator> so transfering coins to a freshly installed client (with a fresh wallet.dat) would fix it, yes?
+05:25:31 <gmaxwell> No.
+05:25:35 <phantomcircuit> yes
+05:25:40 <gmaxwell> Gah. Stop.
+05:25:49 <phantomcircuit> gmaxwell, yes
+05:25:54 <gmaxwell> No. it will not, not until you're running a fixed version.
+05:25:58 <cocktopus> ^
+05:26:10 <gmaxwell> phantomcircuit: No sir. It will _NOT_. Because the keypool in the new wallet may have leaked.
+05:26:23 <gmaxwell> (s/may/almost certantly will have/)
+05:26:26 <phantomcircuit> gmaxwell, private keys generated as encrypted are written to the database unencrypted?
+05:26:34 <phantomcircuit> lol
+05:26:38 <gmaxwell> ...
+05:26:45 <phantomcircuit> yeah i get it
+05:26:48 <gmaxwell> I thought you knew how the software works?
+05:26:49 <gmaxwell> okay.
+05:26:55 <phantomcircuit> that's unfortunately
+05:27:03 <phantomcircuit> i never looked at the encryption layer
+05:28:41 <gmaxwell> Yea, the keypool is generated on startup. You encrypt after that.. so... The fact that the keypool hit the disk wasn't surprising, in fact it was a documented behaivor. The surprising and unfortunate part is that they stayed in the wallet.dat file afterwards.
+05:29:47 <nanotube> i thought gavin ran some tests and found that doing a bunch of compactions fixed it as well?
+05:30:46 <gmaxwell> nanotube: nope. he still had one left behind in some runs.
+05:30:51 <phantomcircuit> nanotube, that's a game of probabilities
+05:32:04 <nanotube> heh ic. sucks
+06:29:34 * roconnor managed to screw up implementing OP_NOT
+06:33:59 <gmaxwell> Better than screwing up NOP, enh?
+06:37:11 <roconnor> :D
+06:37:22 <roconnor> I don't think I've implemented NOP actually
+06:39:22 * roconnor wonders why pools haven't formed a cartel yet.
+06:40:08 <justmoon> roconnor, cartels just invite others to come in and undercut the cartel
+06:40:30 <gmaxwell> roconnor: who says they haven't? dum dum dum!
+06:42:28 <roconnor> justmoon: the idea of the cartel would be to filter out (almost) all non-cartel blocks
+06:42:49 <roconnor> giving more money to the cartel, and their pool members
+06:43:04 <justmoon> then we would start working on filtering out the cartel
+06:43:18 <bd_> roconnor: if you have less than 50% of the network's CPU power, then this actually works against you
+06:43:35 <justmoon> bd_, pretty sure he assumes a cartel with >50%
+06:43:36 <roconnor> bd_: a cartel of the top pools easily holds more than 50% of the network
+06:43:52 <bd_> such a cartel breaks the network's security model :)
+06:44:29 <roconnor> bd_: I'm not sure what you mean by that
+06:45:25 <bd_> a cartel holding >50% of the network's processing power could double-spend coins, by secretly minting blocks including a spending transaction for coin X, but not revealing them publically until another transaction spending X has been confirmed in another, shorter block chain
+06:45:52 <roconnor> bd_: well pools rely on their members, so they pools can't do anything to piss them off very much.
+06:46:24 <gmaxwell> bd_: secret fork mining and pool operation aren't super compatible.
+06:46:25 <roconnor> but a cartel would actually enchance their member's returns, so they'd probably like that.
+06:46:27 <bd_> roconnor: how often do most members get payouts? I could see a pool pulling this off in a timespan shorter than a typical payout interval
+06:46:37 <gmaxwell> Though I guess the fact that we've got >1TH of pps pools makes it more possible.
+06:46:50 <bd_> assuming the recipient of the voided txn only needs an hour or two worth of confirmations
+06:47:32 <gmaxwell> the loss of rate during the forking time would still be quite visible.
+06:48:05 <bd_> not if the pool makes up for it by paying its members extra out of pocket in the meantime
+06:48:08 <gmaxwell> (and people show up whining every time there is an unlucky run)
+06:48:23 <Graet> what long term advantage is there to pool owners to collude to do this?
+06:48:29 <gmaxwell> bd_: no, the lack of the pools hashpower on the main chain is still visible.
+06:48:40 <roconnor> bd_: whether or not it breaks the security model or not, the incentives seem to be in place for cartel forming.
+06:48:43 <gmaxwell> Graet: none. They could debase bitcoin in order to steal it...
+06:48:54 <Graet> yep
+06:49:10 <bd_> I suppose it would be self-defeating to do something that would reduce confidence in bitcoin security though
+06:49:16 <Graet> yes
+06:49:37 <justmoon> gmaxwell, would we checkpoint a cartel's profits out of existence? tricky question
+06:49:49 <gmaxwell> justmoon: of course not.
+06:50:02 <roconnor> It seems like the major pools will eventually form a cartel and become as evil as the banks bitcoiners are trying to subvert :)
+06:50:14 <gmaxwell> roconnor: say you own $big_pool_x.  You want to form a cartel.  You ask $big_pool_y to join you.  Big pool y can maximize their income by simply publishing the request.
+06:50:26 <nanotube> roconnor: unless the major pools become p2pool :)
+06:50:59 <roconnor> gmaxwell: I'm not so sure about that.
+06:51:14 <roconnor> nanotube: I guess I'm not familiar with p2pool
+06:51:17 <gmaxwell> roconnor: depends on how stupid the hash power is.
+06:52:20 <nanotube> roconnor: check out #p2pool and p2pool.org
+06:52:33 <justmoon> gmaxwell, i don't think you can assume that it's rational not to form a cartel because you worry about bitcoin's value
+06:52:36 <gmaxwell> roconnor: because of the frequent DOS attacks pretty much every pool miner is already setup to easily switch pools. If you found out some pool was doing evil that would endanger the success of bitcoin, you'd switch.
+06:52:55 <justmoon> gmaxwell, a cartel could easily make some extra money without endangering bitcoin
+06:53:06 <gmaxwell> justmoon: it's rational to not join a cartel containing a big pool because you can do better by exposing their evil.
+06:53:11 <justmoon> I think it'd be the user who have an incentive to stop them mostly
+06:53:50 <gmaxwell> the ecosystem has mostly done an adequate job keeping the biggest pools below 50%.
+06:53:59 <justmoon> gmaxwell, only if miners switch away from the cartel, not to it
+06:54:20 <justmoon> gmaxwell, in essence you're just moving the argument back one step, i.e. what is rational to do for the miners
+06:54:49 <justmoon> gmaxwell, in my opinion it would be joining a cartel if the cartel seems responsible (i.e. keep bitcoin competitive, just extract as much as they can get away with)
+06:54:53 <gmaxwell> welp, the debate is kinda pointless— the motivations haven't changed and there is no evidence of this behavior.
+06:55:11 <gmaxwell> In the prior three months solo mining I had zero invalid solutions (and a lot of luck)
+06:55:52 <roconnor> gmaxwell: it is more profitable for you to join the cartel; because (1) they are now paying out more and (2) no one outside the cartel can mine.
+06:56:23 <roconnor> ya, sorry for bringing this up
+06:56:32 * roconnor moves it to #bitcoin
+06:57:00 <gmaxwell> roconnor: and then people widely advertise that bitcoin's security model has been compromised and all your bitcoin lose value. ::shrugs::
+06:58:03 <justmoon> gmaxwell, it wouldn't compromise bitcoin's security - as long as the cartel is honest, just it's economic model and the fact that it's decentralized
+06:58:55 <justmoon> it would become closer to something like swift perhaps
+06:59:10 <roconnor> justmoon: I moved the conversation to #bitcoin
+07:21:45 * roconnor thinks he doesn't understand how OP_CHECKMULT works
+07:21:51 <roconnor> 0  30460221  30440220  2  048c006f  04b68ef7  0  3
+07:22:05 <roconnor> 0  30460221...  30440220...  2  048c006f...  04b68ef7...  0  3
+07:22:18 <roconnor> how can OP_CHECKMULT succeed on that stack?
+07:22:34 <roconnor> there is no way that 2 is the signature for public key 0
+07:24:16 <roconnor> etotheipi_: you still awake?
+07:34:33 <gmaxwell> OP_CHECKMULT pops an extra element off the stack for no good reason.
+07:34:39 <roconnor> oh I don't undrestand OP_CHECK_MULT
+07:34:51 <gmaxwell> (I think that was the OP that did that)
+07:34:57 <roconnor> the number of sigs and keys can be different :?
+07:35:31 <roconnor> oh all sigs must match some public key?
+07:36:16 <roconnor> wow
+07:36:29 <roconnor> that is quite the number of CHECKSIGs that need to be executed
+07:38:54 <gmaxwell> you looking at that dos attack transaction?
+07:39:04 <roconnor> nope
+07:39:14 <roconnor> Just trying to implement OP_CHECKMULTI
+07:39:14 <gmaxwell> https://en.bitcoin.it/wiki/Incidents#OP_CHECKSIG_abuse
+07:41:29 <roconnor> this OP_CHECKMULTI seems ... bizzare
+07:43:06 <roconnor> and certainly not adquately documented on the wiki
+07:44:46 <gmaxwell> roconnor: this patch implements using checkmulti in txn for the official client: https://github.com/groffer/bitcoin/commit/77f429dfaabd9a077662d2c66df72fa47addeff5
+08:00:21 <CIA-89> poolserverj: shadders * b2cbf2720659 r229 /poolserverj-main/ (8 files in 6 dirs):
+08:00:21 <CIA-89> poolserverj: add flush link to mgmt ifc listWorkers method
+08:00:21 <CIA-89> poolserverj: import Jine's version string patch
+08:00:21 <CIA-89> poolserverj: build process change to tag version strings with build number
+08:00:21 <CIA-89> poolserverj: update utils lib for above change
+08:00:22 <CIA-89> poolserverj: shadders * 05f11a46ca80 r230 / (3 files in 3 dirs): catch nullpointer where bitcoin connection fails due to bad address
+08:00:23 <CIA-89> poolserverj: shadders * 83e3f6857e69 r231 /poolserverj-core/src/main/java/com/shadworld/ (2 files in 2 dirs):
+08:00:23 <CIA-89> poolserverj: fix errors reported in these posts:
+08:00:24 <CIA-89> poolserverj: https://bitcointalk.org/index.php?topic=51226.msg613311#msg613311
+08:00:24 <CIA-89> poolserverj: https://bitcointalk.org/index.php?topic=51226.msg614656#msg614656
+08:00:25 <CIA-89> poolserverj: shadders * 3cde080ff0b7 r232 / (8 files in 8 dirs): (log message trimmed)
+08:00:25 <CIA-89> poolserverj: Json rpc:
+08:00:26 <CIA-89> poolserverj:  - extra debug output when failed to resolve auth realm credentials
+08:00:26 <CIA-89> poolserverj:  - now registers auth realm keys using every variation of hostname/ipv4/ipv6/interface
+08:00:27 <CIA-89> poolserverj:  - support unregistered realms by creating a clone with the requested realm if not found
+08:00:27 <CIA-89> poolserverj: Extra trace targets to clean up some uneccesary default logging
+08:01:07 <CIA-89> poolserverj: isDebug now true if debug || trace
+08:07:05 <CIA-89> bitcoin: Wladimir J. van der Laan master * r405ce5a / src/qt/bitcoingui.cpp :
+08:07:06 <CIA-89> bitcoin: Add model null pointer check (solves issue #595 and https://github.com/laanwj/bitcoin-qt/issues/29)
+08:07:06 <CIA-89> bitcoin: Missed this one before, which can be triggered in race condition if window event arrives before model is set - http://git.io/0UBHRg
+08:31:16 <CIA-89> poolserverj: shadders * d5e730c5756c r233 /poolserverj-main/src/main/java/com/shadworld/poolserver/servlet/mgmt-header.html: fix javascript confirm message on mgmt interface shutdown and fireblockchange links
+09:07:58 <coderrr> anyone see any mistakes here? http://coderrr.wordpress.com/2011/11/13/simplified-summary-of-microsoft-researchs-bitcoin-paper-on-incentivizing-transaction-propagation/
+09:17:40 <gmaxwell> coderrr: they're assuming that nodes are incentivized to not relay transactions because they want to keep the fees for themselves.
+09:18:14 <gmaxwell> In reality forwarding is super duper cheap, and lots of nodes do it without mining. The originiator of the txn also has a good incentive to spread his transaction far and wide.
+09:18:19 <gmaxwell> So it's all kinda moot.
+09:18:27 <justmoon> for now.
+09:18:46 <coderrr> gmaxwell, im not asking if the paper is accurate, just if my summary was accurate
+09:19:29 <gmaxwell> Moreover, it would be really bad to bake more assuptions about the current craptastic p2p network into the system. The bitcoin algorithim is completely blind to the transport, and should stay that way.
+09:20:19 <gmaxwell> There isn't any reason, e.g. that we couldn't have edge nodes simply hand txn directly to their pick of miners rather than p2p flooding them... it's just that there isn't any great way to bootstrap that, and back when all nodes were miners it didn't make sense.
+09:20:50 <gmaxwell> IP multicast would be a pretty no-brainer thing to use for this, for example, if it actually worked across the internets.
+09:21:29 <coderrr> i guess i'll add a disclaimer that im not supporting their assumptions :P
+09:22:41 <gmaxwell> coderrr: there is other fun crap like, "find miners and then maxsybil txn before handing directly to them"
+09:22:56 <coderrr> yea, i thot about that
+09:23:16 <gmaxwell> also, there is a much easier way for miners to give incentives to people to relay to them.. just randomly use IP transactions to give lottery payouts to nodes that give them txn with big fees. :)
+09:23:17 <coderrr> there could definitely be negative consequences of their proposed solution
+09:24:44 <coderrr> gmaxwell,  hey the other day u and thomasv were talking about that word encoding stuff, was that just basically converting a number to base X and then using a word list as the digits ? or was it something totally different
+09:25:12 <OneFixt> <gmaxwell> coderrr: there is other fun crap like, "find miners and then maxsybil txn before handing directly to them" <-- yeah, pools would maxsybil it themselves
+09:25:49 <gmaxwell> coderrr: it was different— same end goal, but using multiple words and a list that was much smaller than the base of the number.
+09:26:08 <coderrr> ah ic
+09:27:49 <coderrr> i did a test of base 10^6 using unique two word pairs from the cablegate dump and it came out kinda interesting https://gist.github.com/3a9e65bb5d8509abef7d
+09:27:55 <gmaxwell> OneFixt: nah, part of the basis of the argument here is that they'd want to give fee to relayers.
+09:28:01 <coderrr> seemed like it might be easier to memorize
+09:28:38 <OneFixt> gmaxwell: but wouldn't a large miner want to relay it and then mine it himself?
+09:29:44 <coderrr> OneFixt, the reward is based on chain length
+09:29:51 <coderrr> so if the chain is shorter u get a higher reward
+09:29:59 <coderrr> so they actually dont need to maxsybl i think
+09:30:07 <OneFixt> hm
+09:30:37 <OneFixt> then the incentive is to not forward it... i'll have to read the paper in detail and not the summary
+09:30:38 <coderrr> f + β (H  h + 1)
+09:30:47 <coderrr> where H is max length and h is actual length
+09:31:10 <coderrr> yea u should look at details is kinda complicated
+09:31:39 <coderrr> that's H-h
+09:31:50 <OneFixt> thankfully all nodes already do have an incentive to forward - the health of the network is the health of their wallets
+09:32:16 <coderrr> yea, it's in no way an immediate problem
+09:37:47 <gmaxwell> coderrr: when I looked at it earlier they didn't seem to even try to address how you could create unstrippable txn chains.
+09:38:08 <coderrr> yea, i didnt see that either
+09:38:15 <gmaxwell> So I just assumed that they were using bitcoin as a ... toy idea that they could hang their useful payout scheme ideas on.
+09:38:23 <coderrr> could be
+09:38:47 <gmaxwell> In an actual implementation you would just strip off the identities of all the prior forwarding nodes and pass it on.
+09:39:06 <coderrr> right, so is there a way to prevent that though
+09:39:38 <OneFixt> i think any system to prevent that is a re-implementation of bitcoin itself
+09:39:47 <gmaxwell> It could potentially be done in the right kinds of blinded cryptosystem, but not in anything that looks like bitcoin.
+09:40:02 <coderrr> well their proposal is a pretty big reimplementation already
+09:40:17 <gmaxwell> coderrr: its not a reimplementation at all though.
+09:40:42 <coderrr> i mean i'm not sure their incentive proposal could jsut be tacked on
+09:40:47 <gmaxwell> its a payment scheme that is unrelated to bitcoin that uses bitcoin to inspire the thoughts, as far as I can tell.
+09:41:01 <OneFixt> i mean proving that the tx chain is unstripped, and doing it in a decentralized system, would require proof-of-work
+09:41:13 <gmaxwell> OneFixt: yo dawg.
+09:41:17 <OneFixt> =D
+09:41:21 <coderrr> hah
+09:41:24 <OneFixt> i heard you like work ;)
+09:41:47 <gmaxwell> I heard you like decenteralized consensus algorithims...
+09:42:15 <gmaxwell> But who will incentivize the relay of the relay incentive consensus blocks?
+09:43:15 <gmaxwell> You can creat a system that works this way directly, e.g. when you relay a txn you encrypt (part of) it. And then the txn is eventually mined and in order to collect your reward you'd disclose the encryption keys you use.
+09:43:27 <coderrr> they do say this: Each node on the path in the tree from the seed to the authorizer appears on this
+09:43:28 <gmaxwell> but man, thats bloated and ugly.
+09:43:41 <coderrr> chain (nodes are not able to remove their predecessors from the chain due to the use of cryptographic
+09:43:45 <coderrr> signatures),
+09:43:52 <coderrr> but i dont think they expand on it
+09:44:00 <gmaxwell> yea, that doesn't make any sense however.
+09:44:31 <gmaxwell> SIGNC(SIGNB(SIGNA(TX()))) .. I can strip it all the way down to TX().
+09:44:51 <coderrr> i think the way it works is
+09:45:10 <coderrr> when the originator sends it out, they sign it with the pubkey of who theyre sending it to
+09:45:26 <coderrr> so its only valid if you have the correspodning privkey
+09:45:35 <coderrr> so when u broadcast, you broadcast a diff tx to each node
+09:45:35 <Graet> <gmaxwell> but man, thats bloated and ugly. <, um but fits with ms policy?
+09:45:42 <coderrr> signed with their pubkey
+09:45:42 <gmaxwell> Hm? still doesn't work.
+09:45:46 <coderrr> does that work
+09:45:50 <coderrr> ?
+09:46:07 <gmaxwell> Graet: MS research does some neat stuff,.. that has nothing to do with MS's products. :)
+09:46:23 <coderrr> hrm yea... cuz you can re-sign it urself, yea not sure
+09:46:28 <gmaxwell> coderrr: No, because you can still strip it... yea.
+09:47:18 <coderrr> ugh ,theres no way they overlooked that, theres gotta be something
+09:47:49 <gmaxwell> lets see.. you take the txn and add to it SIGN_A(TXN+giving_to_coderr) .. then SIGN_CODEERR(SIGN_A(TXN+giving_to_coderr)+giving_to_Graet) ... then SIGN_GRAET(SIGN_CODEERR(SIGN_A(TXN+giving_to_coderr)+giving_to_Graet)+giving_to_OneFixt)
+09:47:58 <gmaxwell> but .. thats horribly bloated too.
+09:48:14 <coderrr> yea
+09:48:22 <coderrr> that works right ?
+09:48:37 <gmaxwell> Yes, that works though. Terribly bloated and would also bloat the blockchain.
+09:48:41 <coderrr> thats not really _that_ bloated
+09:48:49 <gmaxwell> Perhaps there is a clever way to make that prunable though.
+09:49:24 <gmaxwell> You'll and 2/3rds the size of a normal txn at every hop.
+09:49:27 <coderrr> yea here it is
+09:49:31 <coderrr> We modify
+09:49:45 <coderrr> the protocol so that every node that transfers the transaction to its children cryptographically signs
+09:49:59 <coderrr> the transaction, and speciﬁcally identiﬁes the child to whom the information is being sent using that
+09:50:04 <coderrr> child’s public key
+09:50:34 <gmaxwell> Yes, so you need to add 190 bytes of data every hop... which is pretty terrible.
+09:50:41 <gmaxwell> but yes, that would work.
+09:51:01 <OneFixt> if the number of hops > H there's no more reward for forwarding?
+09:51:22 <coderrr> yea
+09:51:35 <OneFixt> wouldn't that stop all forwarding after H hops?
+09:51:44 <gmaxwell> Sure.
+09:51:57 <coderrr> yea, but they assume forwading is already not happening due to no incentive
+09:52:00 <gmaxwell> (even if they would have otherwise done it for free.. go go incentives fucking things up)
+09:52:04 <coderrr> so its a better situation than that
+09:52:19 <OneFixt> gmaxwell: exactly
+09:52:28 <gmaxwell> coderrr: due to assuming there is a disincentive because nodes want to keep fees for themselves.
+09:52:39 <gmaxwell> Which is a bad assumption for bitcoin.
+09:53:28 <coderrr> yea, hard to predict the future though
+09:53:37 <gmaxwell> hm. amusingly, if we changed how signature checking applied to scripts, OP_EVAL almost allows this scheme.
+09:53:59 <gmaxwell> but the overhead is still terrible.
+09:54:18 <OneFixt> if the problem were real, a much easier solution could be to simply modify each node to send to more than 8 nodes
+09:54:48 <gmaxwell> OneFixt: just get miners announce deposit IP addressess, and have nodes deliver it to miners themselves.
+09:54:52 <OneFixt> or to have an available list of mining nodes
+09:54:56 <gmaxwell> jinx
+09:54:58 <OneFixt> right
+09:55:31 <gmaxwell> you can also encourage behavior by playing a little lottery using ip transactions, though we're going to remove them. :(
+09:56:15 <OneFixt> ip tx do sound impossible to secure
+09:56:24 <OneFixt> though interesting to play with
+09:57:23 <OneFixt> you could always have servers give a bitcoin address when a standardized request is sent to them though
+09:57:34 <OneFixt> that emulates sending by ip
+09:58:54 <gmaxwell> OneFixt: hm. I don't see what complaint you have about IP transactions which wouldn't apply to anything substantially similar.
+09:59:10 <OneFixt> how does it work with computers on a shared ip?
+09:59:47 <gmaxwell> OneFixt: if you were able to measure the node you wanted to incentivize then you have a way of communicating with it already.
+10:00:32 <gmaxwell> e.g. if you're trying to reward nodes for relaying to you... you have a connection up for it to relay to you over.. or if you're trying to incentivze people to run listening nodes or running a current version.. you just connect to it.
+10:01:40 <gmaxwell> There are two risks with IP transactions, one applies here one doesn't. The one that doesn't is the MITM risk... there isn't a risk because you don't care about the particular identity of the node for a good-behavior-lottery.
+10:01:45 <OneFixt> yes that's true, i was just drifting off into general thought about IP t
+10:01:45 <OneFixt> tx
+10:01:50 <gmaxwell> The other risk is the marked bills attack.
+10:02:12 <gmaxwell> Where you rain 1e-8 coins on all the nodes you can connect to...
+10:02:38 <gmaxwell> then when you see those used in txn you'll learn the IPs of the persons originating the txn.
+10:02:44 <gmaxwell> And that.. I have no solutions for.
+10:03:13 <OneFixt> that's a neat attack
+10:04:18 <gmaxwell> yea, also applicable to things like blackmarket sites.. rain nanocoins on them.. and then use the nanocoins to identify txn from the blackmarket showing up at exchanges.
+10:05:03 <OneFixt> the site could potentially identify and launder those nanocoins
+10:05:33 <gmaxwell> Yes. Potentially. Any attack has a countermeasure.
+10:05:52 <extor> Can someone explain to me why I must have an account on bit-pay in order to use the WHMCS plugin here? https://bit-pay.com/clientBilling.html
+10:05:55 <gmaxwell> Likewise you could improve things for the iptxn case by doing the same in the client.  In practice, no one will .. lots of complexity.
+10:06:44 <extor> Couldn't I just look at the sauce and mod it to work with my own wallet?
+10:07:24 <Habbie> extor, presumably, that WHMCS plugin uses the bit-pay API, not the bitcoind API. But looking at the source is always informative.
+10:08:04 <extor> Habbie, it just makes me wonder why bit-pay would set themselves up as a middleman for a supposedly anonymous currency. Puzzling.
+10:08:47 <Habbie> extor, if you're running a hosting service, why would you care about anonymity on your end?
+10:09:20 <extor> Habbie, I don't.
+10:09:57 <Habbie> and presumably, bit-pay makes some money off transactions
+10:10:35 <gmaxwell> They'll also pay you in USD rather than bitcoin, if you want.
+10:11:11 <gmaxwell> (I'd never heard of them before now— for all I know its a scam. :) )
+10:11:16 <extor> Oh I didn't know bit-pay would convert it for you
+10:11:27 <gmaxwell> extor: see their FAQ
+10:11:56 <extor> There's another WHMCS plugin that is supposed to not work right now. I wish I was code savvy so I could just mod it for my use
+10:12:09 <gmaxwell> No time to learn like the present.
+10:12:14 <OneFixt> gmaxwell: they have some nice videos http://youtu.be/YZ-pqo0cLcE
+10:13:53 <OneFixt> http://youtu.be/DNpcf9rSBIk   win
+10:14:48 <gmaxwell> do.. people use QR codes to send data between phones like that!@#?!
+10:15:10 <OneFixt> i don't even have a phone capable of it so i don't know =)
+10:15:31 <gmaxwell> IRDA ... Bluetooth.. oh fuck it, lets jus display hieroglyphics. Perhaps the next gen phones will just use smoke signals.
+10:16:07 <OneFixt> we should yell private keys at each other
+10:16:46 <gmaxwell> hm. I should make a scheme to encode binary -> obscenity.
+10:17:06 <OneFixt> i can actually see that having a place in the world
+10:22:31 <justmoon> so what would be a better way than QR?
+10:24:12 <OneFixt> semaphores
+10:24:28 <gmaxwell> "MONKLEIGH DOMINATRIX PENAS TESTICLE PAKI KUNT KIKE PUSSY VITTU ARSCHLOCH MIBUN ASSHOLES NIGGA SEXY OROSPU RECKTUM MASTERBATE NAZIS PICKA PAKY PACKI DOMINATRICKS ENEMA KLOOTZAK INJUN FAEN TEETS AZZHOLE HELVETE KNOB FUCKING ORGASUM" < here is a bitcoin address in 'badcode'.   (don't blame me for the poorly spelled badwords, I got them from the internets)
+10:24:43 <OneFixt> i do like qr though, since it can be printed
+10:25:01 <gmaxwell> justmoon: there have been many different protocols for device to device communication over the years. QR is pretty darn crude, but I guess nothing else actually work(s/ed).
+10:25:30 <gmaxwell> sure, for printed things QR isn't especially ugly... but for device to device it seems weird.
+10:26:11 <gmaxwell> (because you'd probably like to have a duplex channel that can retransmit.. perhaps with low latency and high bandwidth too)
+10:31:45 <Eliel> has this paper been talked about yet? http://research.microsoft.com/pubs/156072/bitcoin.pdf
+10:32:36 <coderrr> Eliel, yea scroll up
+10:32:45 <OneFixt> gmaxwell: what's the algo for the words? alphabetic ordering of each letter signifying 1 or 0?
+10:33:04 <OneFixt> hm, that could be a fun encoding...
+10:54:12 <Eliel> hmm... the entities that would have the incentive to encourage relaying of transactions are the owner of the transaction, the receiver of the transaction and in a subtle way, miners.
+10:54:37 <Eliel> miners have the incentive to get transactions but not to spread them to other miners.
+10:54:58 <Eliel> while sender and receiver have the incentive to get the tx to every miner out there.
+10:56:05 <Eliel> so, if this is ever implemented, it sounds very much like it ought to be part of the fee system.
+10:56:35 <Eliel> and the central management it needs handled either by sender or receiver or both.
+11:02:56 <coderrr> Eliel, there's probably an incentive for miners to relay it also, you assume some other miners probably have the tx already, so if you dont relay it you might not solve the block first and get nothing, but if you do relay it, some miner in your chain may solve it and then you at least get  some reward
+11:04:10 <coderrr> how that is optimized is what the math in the paper deals with i think
+11:04:43 <Eliel> ah, yes, true. But it still needs central management of the chain so it doesn't get falsified.
+11:05:07 <coderrr> Eliel, what do you mean ?
+11:05:19 <Eliel> the incentive chain proposed in the paper
+11:05:34 <coderrr> i mena, what do you mean by falsified ?
+11:05:57 <Eliel> well, nodes have an incentive to drop it all out and pretend they started it.
+11:06:29 <coderrr> Eliel, we went over that earlier, how its possilbe to make it so you cant do that
+11:06:43 <Eliel> I better reread it, I think I missed it
+11:06:57 <coderrr> <gmaxwell> lets see.. you take the txn and add to it SIGN_A(TXN+giving_to_coderr) .. then SIGN_CODEERR(SIGN_A(TXN+giving_to_coderr)+giving_to_Graet) ... then SIGN_GRAET(SIGN_CODEERR(SIGN_A(TXN+giving_to_coderr)+giving_to_Graet)+giving_to_OneFixt)
+11:07:02 <coderrr>  We modify
+11:07:16 <coderrr>  the protocol so that every node that transfers the transaction to its children cryptographically signs
+11:07:30 <coderrr>  the transaction, and speciﬁcally identiﬁes the child to whom the information is being sent using that
+11:07:36 <coderrr>  child’s public key
+11:08:06 <coderrr> so you dont broadcast the same data to each node, you broadcast a unique tx that specifies the pubkey that it's being sent to
+11:09:02 <Eliel> how does that prevent yanking the path off the tx?
+11:09:47 <Eliel> the Tx still needs to be clearly readably, what's to prevent a node from just pretending they're the first relay?
+11:14:37 <coderrr> SIGN_A(TXN+giving_to_coderr)
+11:14:49 <coderrr> only A can change that giving_to_coderr to giving_to_eliel
+11:15:45 <coderrr> they change the protocol to require that you include that giving_to field at each point
+11:16:15 <Eliel> oh, you mean A is the sender and that signature is part of the transaction? It can't be replaced by someone else while keeping the Tx valid?
+11:16:31 <coderrr> right
+11:18:05 <Eliel> ok, that way it could work.
+11:18:30 <Eliel> although, it'd also serve to quite clearly identify the nodes on the network too.
+11:18:36 <Eliel> Not sure if that's desired.
+11:20:55 <TD> i posted to the forum thread about it
+11:21:06 <TD> https://bitcointalk.org/index.php?topic=51712.0
+11:21:13 <TD> broadcast is probably going to become less important over time
+11:21:15 <TD> hey devrandom
+17:26:57 <CIA-89> bitcoinjs/node-bitcoin-p2p: Stefan Thomas master * r263c5dc / lib/db/leveldb/storage.js : Actually obey path from config url. (+8 more commits...) - http://git.io/wCwY9w
+17:33:47 <CIA-89> bitcoinjs/node-bitcoin-p2p: Stefan Thomas master * r6b165fb / (3 files in 3 dirs): Implemented index for spent outpoints in LevelDB backend. - http://git.io/-zXsXg
+17:33:48 <CIA-89> bitcoinjs/node-bitcoin-p2p: Stefan Thomas master * r7984db0 / (test/blockchain.js test/simnet.js test/storage.js): Unique prefixes for all unittest temporary datastores. - http://git.io/9qlgnw
+17:33:48 <CIA-89> bitcoinjs/node-bitcoin-p2p: Stefan Thomas master * rfb7c097 / bin/bitcoinjs : Fixed bitcoinjs test command line for Node.js 0.6. - http://git.io/N8N9eA
+17:40:50 <CIA-89> libbitcoin: genjix * re92c1798de6d / (21 files in 7 dirs): bdb plugin reading/saving blocks with txs.
+17:49:09 <roconnor> sipa: I don't suppose you'd be interested in editing the wiki to state how negative numbers are represented.
+17:50:11 <cjdelisle> isn't an MPI just represented as a 2's complement byte array?
+17:50:27 <cjdelisle> it should be well documented in the openssl documentation
+17:51:57 <sipa> cjdelisle: apparently not - it has an explicit sign bit
+17:52:14 <cjdelisle> where do you get this infoz?
+17:52:29 <sipa> from openssl's crypto/bn/bn_mpi.c
+17:52:42 <sipa> i misread it earlier
+17:53:15 <sipa> but if the number of bits to represent the absolute value is a multiple of 8, an extra byte is prepended in front
+17:53:24 <cjdelisle> hmm, I think it's documented in the libgcrypt documentation since it can export to "openssl format"
+17:53:33 <sipa> and the sign is just encoded by (|= 0x80)'ing the first byte
+17:56:47 <cjdelisle> sipa: that is 2's complement, the only difference is that they truncate the top byte if it happens to be 0
+17:56:58 <sipa> no
+17:57:08 <sipa> -1 is encoded as 0x81
+17:57:14 <sipa> not as 0xFF
+17:58:31 <cjdelisle> oh ic
+17:58:48 <cjdelisle> so it's an extra flag bit but if the top byte is 0x00 then it's dropped
+17:58:55 <cjdelisle> makes sense to me
+17:59:12 <cjdelisle> I remember, this is documented in the gcrypt documentation.
+17:59:47 <sipa> it also means that the number 128 would be encoded as 0x00 0x80
+18:00:00 <sipa> as 0x80 means negative zero
+18:00:06 <cjdelisle> oh indeed
+18:00:20 <cjdelisle> so the top number 0 isn't *always* dropped.
+18:00:24 <cjdelisle> goodjob openssl
+18:00:33 <sipa> 18:38:47 < sipa> but if the number of bits to represent the absolute value is a multiple of 8, an extra byte is prepended in front
+18:01:40 <Eliel> what if the governments of several big countries (with most of the bitcoin mining power) made a law that dictates that they're not allowed to include any transaction in any blocks they mine unless the target (and/or sender) addresses are on an approved addresses list.
+18:02:43 <sipa> that would cripple bitcoin, even for allowed purposes
+18:03:08 <Eliel> yes, it would. It'd basically mean mandatory registration of your addresses.
+18:03:28 <sipa> which would cripple bitcoin, even for those willing to use registered addresses
+18:03:44 <sipa> privacy of the system relies on using frsh addresses
+18:04:30 <Eliel> basically, I'm wondering if there's any way to counter that.
+18:05:03 <sipa> such a law would mean outlawing bitcoin's intended usage
+18:10:27 <etotheipi_> on that note, how difficult do you think it would be to add encryption to node-to-node communication?
+18:11:02 <etotheipi_> it wouldn't require a protocol change, would it?
+18:11:23 <sipa> not that hard, but i'm not sure how useful it would be
+18:11:47 <etotheipi_> well, even if they can identify the BTC packets, they can't identify which transactions are in them
+18:12:03 <sipa> if "they" are powerful enough, they'll just mitm
+18:12:29 <sipa> end-to-end encryption only works against passive eavesdroppers
+18:13:22 <etotheipi_> actually you're right:  the law would affect the miners, not the individual nodes -- and even with encrypted communication, it should be fairly easy to identify which miner created a block
+18:14:12 <wumpus> just run it over tor...
+18:14:30 <etotheipi_> but I think that the pools would have to follow suit
+18:15:01 <sipa> wumpus: yes, that's even how satoshi used bitcoin
+18:15:13 <wumpus> there's really no use in implementing overlay or encryption support in bitcoin itself, it's a too big a responsibility and very hard to do right
+18:15:16 <etotheipi_> most blocks are mined by the pools, and with anyone being able to connect to each pool, it would be fairly easy to determine which pool created a block
+18:15:42 <etotheipi_> wumpus, fair enough
+18:15:43 <wumpus> see how much time it takes people like ioerror to make tor *reasonably* private, a overlay network which has one specific function is really doomed to fail
+18:16:03 <wumpus> sipa: yup
+18:16:57 <sipa> well, end-to-end encryption (not a full overlay) does already have an advantage: privacy from passive attackers
+18:17:22 <sipa> but using tor is easier, and has more advantages
+18:17:44 <etotheipi_> sipa, and Tor is not trivial to use... not for average users
+18:17:53 <wumpus> tor is very easy to use with the bundle
+18:17:56 <wumpus> much easier than bitcoin
+18:18:05 <roconnor> etotheipi_: do you mean network encryption between peers? or something affecting the blockchain?
+18:18:19 <etotheipi_> the really devoted folks will figure it out, but the average user won't, and I think the average user needs it in order for it to be useful
+18:18:38 <wumpus> tor is really focusing on the average user/activist lately
+18:18:55 <sipa> etotheipi_: then maybe we need a bitcoin distribution that contains tor, and automatically uses it
+18:18:55 <etotheipi_> roconnor, I was just throwing out the idea of encrypted communication as a thought experiment about what it would achieve... it sounds like not much, though
+18:19:02 <wumpus> sipa: yes
+18:19:04 <Eliel> there is some work being done towards moving bitcoin blocks over freenet, for example.
+18:19:06 <wumpus> that'd be a good idea
+18:19:11 <etotheipi_> sipa, I had thought about that... but it's really tough for developers, too
+18:19:26 <etotheipi_> tor-integrated-into-client is in my long-term plans
+18:19:35 <wumpus> maybe even use a patched bitcoin that can *only* use the bundled tor, so make it extra safe (the tor bundle does similar things with the packaged applications)
+18:19:36 <sipa> freenet is indeed antoher option
+18:19:40 <etotheipi_> but first I have to get *a* client implemented :)
+18:19:54 <roconnor> etotheipi_: there is a group interested on distributing the blockchain (and transactions?) through freenet
+18:19:59 <roconnor> on #btcfn
+18:20:23 <wumpus> does freenet also support socks? or does it require specific support?
+18:20:29 <Eliel> freenet and it's darknet mode could theoretically work in china too.
+18:20:43 <Eliel> wumpus: freenet isn't a gateway protocol.
+18:20:59 <wumpus> tor also works in china, though you can't use the published relays
+18:21:04 <sipa> wumpus: freenet is an anonymous distributed storage engine, afaik
+18:21:15 <wumpus> ahh I was confused with i2p
+18:24:32 <roconnor> sipa: Do you know of any theorem that the memory usage of the script in O(n^2) in the lenght of the script?
+18:24:32 <etotheipi_> anyone know if there's a way to guarantee that python will clean up/deallocate memory?
+18:24:40 <roconnor> anyone looked into this?
+18:25:00 <sipa> roconnor: wah?
+18:29:52 <eueueue> Hi, is it possible know how many clients are connected on the network?
+18:30:05 <eueueue> how many people are with bitcoin client opened
+18:30:22 <CIA-89> libbitcoin: genjix * r79ca5761c170 / (21 files in 7 dirs): bdb plugin reading/saving blocks with txs.
+18:31:04 <eueueue> abd distinguish it by country
+18:31:17 <wumpus> etotheipi_: use the gc module
+18:32:39 <roconnor> sipa: the operations that have been disabled: multiplication, etc, seem to be designed to limit the memory use of scripting computations
+18:32:41 <wumpus> though with cpython it's the case that object immediately are deallocated once the refcount goes to zero afaik, so gc mainly cleans up reference cycles
+18:32:54 <Eliel> eueueue: http://bitcoinstatus.rowit.co.uk/
+18:33:02 <eueueue> will see
+18:33:35 <eueueue> Eliel: not possible real time?
+18:33:53 <Eliel> eueueue: if you want accuracy, no.
+18:34:05 <eueueue> ok
+18:34:11 <etotheipi_> wumpus, thanks, I'll look into that... I'm using cpython, and it looks like gc doesn't allow me to explicitly state what memory to clean up, but it can improve the situation
+18:34:20 <etotheipi_> err.. *not* using cpython
+18:35:33 <etotheipi_> I've got a pure-python module which does ECDSA signing, and I want to make sure it's cleaning up after itself
+18:35:59 <wumpus> cpython is the default python that most people are using
+18:36:20 <sipa> roconnor: it is my impression that disabling all those operations was over-cautious
+18:36:25 <etotheipi_> it's not critical, though, because I intend to offload all such secure operations to C++ (pulled in via SWIG) where I have better control... but I want to keep the pure-python part functional
+18:36:39 <wumpus> sipa: yes, afaik it was just to be sure
+18:37:05 <wumpus> some operations were unsafe, so it was decided that everything not directly needed was disabled
+18:37:36 <etotheipi_> wumpus, ohh... I'm thinking of a C-code importer module for python... I thought cpython was one of them, but I got mixed up
+18:38:00 <wumpus> etotheipi_:  maybe you're confused with cython :)
+18:38:07 <etotheipi_> wumpus, that's exactly it
+18:38:50 <wumpus> but for security it's  a different story; gc doesn't give you any guarantee that the memory is overwritten, just freed for re-use
+18:40:04 <etotheipi_> wumpus, that's better than nothing, though, since the biggest concern would be swapping
+18:40:15 <etotheipi_> if the memory is "freed", It wouldn't be swapped, as far as I know
+18:40:26 <sipa> surely it can
+18:40:38 <sipa> it is not erased, just marked available for reuse
+18:40:48 <sipa> and unused parts are easily swapped out
+18:41:11 <etotheipi_> sipa, agreed that it's not erased, but why would the system swap memory that is only "available" for use
+18:41:15 <luke-jr> Linux doesn't really free memory ever
+18:41:26 <sipa> because the system doesn't know it is available
+18:41:38 <sipa> only the memory allocator (which is user space)
+18:41:40 <etotheipi_> damnit
+18:41:40 <luke-jr> glibc just marks it free for reuse *within the application*
+18:41:50 <etotheipi_> okay, you guys win
+18:42:24 <etotheipi_> this is why I'm using secure allocators in C++... but I wanted to maintain some sense of "security" even the pure-python module is used
+18:42:28 <luke-jr> the only way to really allocate/free memory in Linux is mmap
+18:42:49 <etotheipi_> but it sounds like it's not easy to get python to really clean up that memory
+18:44:21 <Lolcust_Backup> join bitcoin
+18:44:30 <sipa> roconnor: did you read about my idea for a lazy script evaluator
+18:57:11 <roconnor> sipa: nope
+19:00:31 <wumpus> luke-jr: afaik at least for large allocations glibc's malloc uses mmap/mmunmap
+19:00:39 <roconnor> sipa: what is it?
+19:02:00 <luke-jr> wumpus: true
+19:04:05 <cjdelisle> wow I can't believe there are no converters for switching between openssl MPI and like any other format...
+19:04:39 <cjdelisle> I looked up the gcrypt apis and they don't parse or serialize openssl mpi, only openpgp's
+19:17:21 <eueueue> Make sense use other bitcoin clients, only when they be able to export private keys?
+19:20:56 <copumpkin> http://research.microsoft.com/pubs/156072/bitcoin.pdf ?
+19:24:44 <firesign> copumpkin: fun paper read ja
+19:25:18 <roconnor> copumpkin: do you have a summery?
+19:25:34 <copumpkin> I've only read the abstract, but I can summarize that for you if you want :P
+19:29:54 <firesign> paper clean ja
+19:37:48 * roconnor still hasn't got CHECKMULTI right :/
+19:38:04 <sipa> i believe bitcoin doesn't get it right either
+19:38:06 <etotheipi_> yeah, it's a pain
+19:38:18 <etotheipi_> although if you have OP_CHECKSIG, it's a lot easier
+19:38:32 <firesign> reward microsoft research people
+19:39:07 <roconnor> etotheipi_: the specification for CHECKMULTISIG is very bizzare to me.
+19:39:23 <roconnor> firesign: oh is it written by microsoft research?
+19:39:33 <etotheipi_> oh, I am looking at my code now... I tried following the Satoshi client implementaiton, and it was a mess
+19:39:36 <firesign> paper copumpkin link
+19:39:57 <roconnor> etotheipi_: good for you; I tried following the wiki, and it was a disaster :D
+19:40:11 <firesign> http://research.microsoft.com/pubs/156072/bitcoin.pdf
+19:40:15 <etotheipi_> roconnor, which wiki?
+19:40:48 <roconnor> etotheipi_: https://en.bitcoin.it/wiki/Script
+19:41:25 <roconnor> firesign: ya, microsoft research is pretty great.  It is important for them not to be confused with mircosoft
+19:41:39 <etotheipi_> roconnor, the wiki doesn't really tell you much
+19:41:48 <roconnor> nope
+19:41:56 <etotheipi_> I highly recommend looking at the satoshi implementation, or mine (which is basically the same thing, just in python)
+19:41:58 <firesign> PR good for M$ responsible social
+19:42:10 <roconnor> "For each signature and public key pair, OP_CHECKSIG is executed". <-- this is false
+19:42:17 <etotheipi_> right...
+19:42:38 <etotheipi_> it seems that you can have more pubKeys than sigs
+19:42:45 <etotheipi_> and it will walk down the list for each sig looking for a key
+19:42:54 <etotheipi_> but they must be in the same order
+19:43:09 <roconnor> etotheipi_: the tricky bit was trying to figure out from which end they walk down
+19:43:41 <etotheipi_> roconnor, just FYI... I recognize the value of working towards the standards, and I definitely think the standards should be updated to reflect the intent of code
+19:43:53 <etotheipi_> roconnor, the problem is, the Satoshi implementation is essentially "truth"
+19:44:05 <etotheipi_> regardless of whether it matches the spec
+19:44:21 <etotheipi_> (or intent, for that matter)
+19:44:49 <roconnor> yep
+19:45:06 <roconnor> and that is why OP_MULTISIG pops an extra stack item
+19:45:08 <etotheipi_> so I would default towards that
+19:45:09 * roconnor sighs
+19:45:31 <etotheipi_> I copied all 0.4.0 code into a MSVS project and use it to go scavenger hunting for these details
+19:45:52 <roconnor> Why didn't they just fix the CHECKMUTLISIG before people started using it?
+19:46:14 <etotheipi_> I bet no one noticed, since OP_CHECKMULTISIG isn't standard... there wasn't any scripts in the blockchain for them to realize it was wrong
+19:46:43 <roconnor> if there weren't any scripts in the block chain with the opcode, then you can just change the meaning of the opcode :)
+19:47:22 <etotheipi_> the problem is that it's still possible to inject scripts with those opcodes in the blockchain, even though the default client doesn't consider them standard
+19:47:31 <roconnor> that is true
+19:47:53 <etotheipi_> once the devs make that change, someone can mine a block with a tx that is invalid in the old chain but valid in the new chain (or vice versa) and fork the network
+19:47:56 <roconnor> you'd have to check that none of the scripts have this opcode; even the unexecuted ones
+19:53:51 <etotheipi_> anyone have an update on the wallet-encryption update?
+19:55:16 <etotheipi_> anyone want to donate to me for finding that bug ? :))
+19:55:38 <roconnor> etotheipi_: I can give you some testnet coins :)
+19:55:39 <etotheipi_> (err.. for disclosing the bug, instead of exploiting it... that's a bit more accurage)
+19:57:09 <copumpkin> MSR is behind a big chunk of the haskell development
+19:57:11 <copumpkin> so I'm a fan :)
+19:58:47 <roconnor> etotheipi_: heh, right; since you found the bug you should be able to exploit it to donate to yourself :P
+20:03:28 <etotheipi_> I suppose I could, if I had anyone elses' backed up wallets... but I'm more interested in seeing BTC succeed
+20:03:53 <etotheipi_> nothing will destroy the community faster than peoples' money just magically disappearing
+20:03:53 <roconnor> :D
+20:04:01 <sipa> etotheipi_: there's a pull request with a fix
+20:04:09 <sipa> but it needs testing
+20:04:30 <etotheipi_> sipa, I assume you need to compile the client yourself...?
+20:04:38 <sipa> yes
+20:04:55 <etotheipi_> gah... I would like to test it, but I could spend all day trying to figure that out
+20:07:24 <phantomcircuit> A node in the network has an incentive to keep
+20:07:24 <phantomcircuit> the knowledge of any transaction that offers a fee for itself, as any other node that becomes aware of the
+20:07:24 <phantomcircuit> transaction will compete to authorize the transaction first and claim the associated fee
+20:07:25 <phantomcircuit> ahah
+20:07:34 <phantomcircuit> the entire premise of their paper is non sensical
+20:07:45 <phantomcircuit> that only applies to miners who comprise a tiny% of the network
+20:07:47 <phantomcircuit> idiots
+20:08:12 <etotheipi_> I haven't read it, but I suppose it's more relevant in the far future when the miners are the only really feasible nodes to be verifying the blocks/txs
+20:08:32 <etotheipi_> lightweight nodes aren't supposed to forward txs unless they can verify they are valid
+20:08:45 <cjdelisle> phantomcircuit: thankyou for the synopsys, I started on page 1 and it looked interestingish, now I don't need to read it :)
+20:08:48 <roconnor> phantomcircuit: seems fine to me; why should miners broadcast transactions?
+20:08:50 <etotheipi_> so the only nodes that would be forwarding (in a future with a multi-terabyte blockchain) is the miners
+20:09:07 <phantomcircuit> roconnor, they shouldn't, but who gives a shit they're a tiny % of the network
+20:09:38 <phantomcircuit> etotheipi_, wrong you'd still have the lightweight client connected to multiple nodes, so at the very least you would be connected to multiple miner
+20:10:04 <etotheipi_> phantomcircuit, I don't know what you mean by multiple miner
+20:10:05 <phantomcircuit> the entire basis of their criticism is false
+20:10:11 <phantomcircuit> miners
+20:10:27 <etotheipi_> oh, sorry, misread that
+20:11:17 <etotheipi_> arguably, you are correct... in such a future, if you broadcast a tx, you'll explicitly connect to a bunch of miners and make sure they each get it
+20:11:32 <etotheipi_> so.... yeah, I agree with you
+20:11:38 <phantomcircuit> a 17 page paper that boils down to "lol we dumb"
+20:12:03 <firesign> msr correct when txn fee strong
+20:12:43 <phantomcircuit> firesign, wat
+20:13:15 <etotheipi_> on the topic of huge blockchains, I'm trying to thresh out an idea (most likely debated thousands of times)
+20:13:16 <phantomcircuit> this paper shows a fundamental failure to comprehend the basic economics of the situation
+20:13:32 <phantomcircuit> it is in the best interest of the initial sender to forward the transaction to as many peers as possible
+20:13:33 <etotheipi_> but basically allowing, even miners to forget early blockchain
+20:13:41 <phantomcircuit> the cost of doing so is effectively zero
+20:13:59 <firesign> no, txn forwarding expensive when scale up
+20:14:07 <phantomcircuit> mining is so close to being a perfect market that the expected profits from running a mining operation are also zero
+20:14:32 <phantomcircuit> firesign, no actually it isn't
+20:15:15 <phantomcircuit> firesign, since i can connect to say 100 peers and send them all the transaction i can practically guarantee that miners wont be able to keep my transaction to themselves
+20:15:34 <phantomcircuit> their solution is some crazy ass scheme to incentivize forwarding transactions
+20:15:50 <phantomcircuit> when the real solution it simply to have the first peer that's sending connect to more nodes temporarily
+20:16:09 <phantomcircuit> truly a stunning failure to understand the situtation
+20:26:09 <roconnor> copumpkin: did you write elliptic curve bindings for haskell?
+20:26:20 <copumpkin> nope, bindings to what?
+20:26:36 <roconnor> presumably to openssl
+20:26:39 <copumpkin> nah
+20:26:46 <copumpkin> I thought you'd already written your own EC code in pure haskell
+20:26:49 <etotheipi_> roconnor, if you were a real man, you'd implement it yourself
+20:26:52 <roconnor> I did
+20:26:55 <copumpkin> etotheipi_: ^
+20:27:10 <copumpkin> never question the manliness of roconnor
+20:27:26 <etotheipi_> I was tempted to, in python... since they have arbitrary length integers
+20:27:32 <etotheipi_> but someone else did it already (Lis)
+20:27:40 <etotheipi_> I thought it would be fun
+20:27:47 <roconnor> it was fun :D
+20:27:52 <etotheipi_> but surely I don't actually have the time for it
+20:28:09 <roconnor> well, FWIW, it is much easier than the rest of bitcoin
+20:28:33 <copumpkin> roconnor: how general are your elliptic curves?
+20:28:36 <etotheipi_> yeah, well once you get EC-Point addition, I guess the rest isn't that bad
+20:28:51 <roconnor> copumpkin: it is somewhat optimized for this specific curve
+20:28:55 <copumpkin> ah
+20:29:14 <copumpkin> so it's not abstracted over a field
+20:29:29 <roconnor> copumpkin: one of the curve pameters, a, is 0
+20:29:47 <roconnor> which means you can remove some arithmetic
+20:29:58 <copumpkin> I see
+20:30:53 <firesign> sb goto -10
+20:30:57 <etotheipi_> roconnor, obviously you're a big fan of Haskell... I got into it briefly a couple years ago, but my impression was that the compilers aren't actually good at optimizing it (i.e. multithreading)
+20:31:17 <copumpkin> etotheipi_: quite the opposite :P although the situation has improved significantly over the past couple of years
+20:31:19 <etotheipi_> sure, there's a lot of other advantages of functional languages
+20:31:47 <etotheipi_> but one of my issues was that "optimal" haskell seemed to still be slower than C++, and not multithreaded to the extent I expected
+20:31:56 <copumpkin> oh, sure it is
+20:32:17 <copumpkin> but it's not that much slower than C++ :) and tends to be a hell of a lot safer (and friendlier, once you're used to it)
+20:32:43 <etotheipi_> I'm not disagreeing... I really do believe in the value of functional languages (I'm a mathematician... it's tough not to like it)
+20:32:50 <firesign> phantomcircuit: no incentive others relay txn. presume majority perfectly trusty, no verify
+20:33:29 <copumpkin> consider that good GHC-compiled code approaches around 2-3x of good C code, and GHC performs almost no low-level optimizations
+20:33:36 <etotheipi_> but when you take away the fact that it wasn't even close to C++ in terms of speed, I couldn't convince myself to dive in too deep
+20:33:42 <phantomcircuit> firesign, your english isn't good enough for me to understand you
+20:33:45 <copumpkin> things will change faster now that we have our nice LLVM back-end
+20:34:04 <etotheipi_> well maybe I'll give it another shot... someday
+20:34:20 <copumpkin> I recommend it :)
+20:34:27 <copumpkin> besides, there's more to programming than speed
+20:34:35 <firesign> phantomcircuit: you send txn to 100. why 100 relay txn?
+20:34:58 <phantomcircuit> again
+20:35:00 <copumpkin> although I do think speed is important :)
+20:35:02 <etotheipi_> copumpkin, I'm not disagreeing... but my application at the time was pretty speed-critical
+20:35:04 <copumpkin> yeah
+20:35:21 * copumpkin got sucked down the rabbit hole a couple of years ago
+20:35:26 <copumpkin> never looked back :)
+20:35:27 <etotheipi_> I got sucked into CUDA
+20:35:29 <roconnor> etotheipi_: my main purpose is to understand the bitcoin protocol; my secondary purpose it to make a semi-formal functional specification of the bitcoin protocol.
+20:35:50 <etotheipi_> my workplace ended up putting high-power NVIDIA GPUs in all the computers
+20:36:02 <etotheipi_> so for "speed", CUDA programming was a much better choice than haskell
+20:36:11 <etotheipi_> 100x speedup in some situations
+20:37:18 <copumpkin> not mutually exclusive anymore :D
+20:37:31 <copumpkin> we have a couple of libraries for doing CUDA in haskell now, but I'm not sure how good they are :)
+20:37:41 <etotheipi_> copumpkin, it is mutually exclusive when you only have time to learn one
+20:37:45 <copumpkin> yep
+20:37:45 <etotheipi_> both were completely foreign to me
+20:39:35 <copumpkin> yeah
+20:39:37 <copumpkin> what kind of math?
+20:39:45 <copumpkin> (did you study)
+20:39:49 <etotheipi_> we're doing a lot of image processing
+20:40:20 <etotheipi_> oh... just "applied" math... mainly focused on stochastic processes
+20:40:30 <etotheipi_> but took quite a bit of crypto, too
+20:40:37 <copumpkin> ah, cool
+20:42:14 <etotheipi_> I think it was a good choice... but of course my brain is wired for it
+20:42:31 <etotheipi_> as such Bitcoin development is a lot of fun
+20:55:43 <cjdelisle> Is the coinbase placed in the location for the sigscript in the coinbase transaction?
+20:56:02 <cjdelisle> I've been looking through the specs and I figured it would be easier to just ask
+20:56:20 <etotheipi_> cjdelisle, this is why I made these pics:  https://bitcointalk.org/index.php?topic=29416.0
+20:56:39 <etotheipi_> there's 3 standard types of TxIns, and two types of TxOuts... they're all shown there
+20:56:53 <extor> etotheipi_, what does your work use CUDA for?
+20:56:56 <cjdelisle> ok thanks
+20:57:12 <copumpkin> so have people thought about the issue raised in that MSR paper?
+20:57:28 <copumpkin> the incentives to nodes to relay transactions
+20:57:30 <etotheipi_> cjdelisle, the coinbase TxIns have arbitrary scripts... you can put anything there... and they're frequently used as an extra nonce field
+20:57:39 <etotheipi_> extor, we do image processing at my work
+20:57:48 <etotheipi_> so CUDA is an excellent tool for it
+20:58:00 <extor> etotheipi_, you're a captcha farm? *snicker*
+20:58:07 <etotheipi_> extor, haha.... not quite
+20:58:20 <cjdelisle> I'm looking for the where they place the merged mining stuff
+20:58:44 <etotheipi_> but we regularly need to perform 9x9 convolutions over 1024x1024 images.... that's dirt slow on a CPU
+20:58:44 <extor> I'm thinking of making a captcha farm but not quite sure how feasable it is
+20:59:03 <graingert> extor: amazon mech turch
+20:59:09 <extor> convolutions as in re-rendering the pic to a thumbnail?
+20:59:15 <copumpkin> etotheipi_: at what point do convolutions become faster using the convolution theorem?
+20:59:20 <copumpkin> I've wondered this before
+20:59:25 <etotheipi_> well, I don't remember where I left it, but I my https://github.com/etotheipi/CUDA-Image-Processing library worked really well
+20:59:36 <etotheipi_> copumpkin, you mean using FFTs?
+20:59:37 <copumpkin> I guess when your mask is fairly large
+20:59:38 <copumpkin> yeah
+20:59:43 <extor> graingert, oh that's a good idea but there's still some visual captchas that can be solved by OCR and the right algos
+21:00:00 <etotheipi_> copumpkin, your kernel size needs to be on the order of the size of the image
+21:00:04 <copumpkin> yeah
+21:00:13 <etotheipi_> well wait... I shouldn't say "on the order"
+21:00:31 <etotheipi_> regular convolution gets extraordinarily slow with increasing PSF size
+21:00:40 <etotheipi_> (PSF here, because we're simulating blur)
+21:00:46 <copumpkin> ah
+21:00:59 <skitixch> Hey, would someone knowledgable about websockets mind taking a look at this and see if they can figure out what's going wrong? https://gist.github.com/1215530
+21:01:21 <etotheipi_> I was able to fit everything nicely into shared memory in the CUDA blocks up to 25x25 PSFs... beyond that, I would probably switch to FFT-based
+21:04:55 <extor> are the built in vidya cards on AMD Phenom mobos usually CUDA compliant? I should check the chipsets just in case I've got a mining situation at hand
+21:05:13 <etotheipi_> I seriously doubt it
+21:05:42 <etotheipi_> I'm spoiled, though... at work there's no question about money or savings... just get GTX 580s for all the computers
+21:05:47 <etotheipi_> two of 'em, if they fit
+21:07:26 <etotheipi_> extor, actually I misread your message
+21:07:46 <etotheipi_> AMD bought ATI and uses ATI chipsets on all their stuff
+21:07:57 <etotheipi_> CUDA is proprietary *NVIDIA*
+21:07:59 <extor> $600 each wow. I saw a chart a couple days ago that showed how many dollars and watts each GPU cost and how many hased/min it could do
+21:08:21 <etotheipi_> you have to use OpenCL if you want to do GPU proc on ATI chips
+21:09:00 <etotheipi_> the new AMD Llano CPUs *do* have quite a few cores in them, and you can use OpenCL on them
+21:09:08 <extor> yeah still would be nice to divert some of the GPU power of my 10 frankenservers to mining if possible. Right now they're just sitting half empty holding a few VPS
+21:09:31 <extor> LLano CPUs are the bulldozers?
+21:09:37 <etotheipi_> extor, no
+21:10:13 <etotheipi_> Llano is aimed more at midrange consumers who wouldn't mind having a decent GPU for light gaming, but not enough to purchase a dedicated GPU
+21:10:27 <extor> Ahh the FX ones perhaps
+21:10:59 <etotheipi_> bulldozer chips don't have the GPU cores... they're meant to be just powerful CPUs
+21:11:00 <extor> I wonder if these could be made to do double duty without too much of an increase in wattage consumptuon
+21:11:12 * Mqrius always wonders if it's prudent to start a completely different topic of conversation, if there's already a conversation going on in the channel...
+21:11:54 <extor> babby says: yes!
+21:12:38 <Mqrius> I've figured out a way for someone to securely generate a vanity address for someone else. (It's not that hard, really: http://bitcointalk.org/index.php?topic=25804.msg615923#msg615923 ) I was wondering though, if this could be expanded to securely generating vanity addresses for lots of people at the same time.
+21:12:40 <Mqrius> The problems involved seem to resemble multi-party signatures, albeit somewhat different. Maybe someone more knowledgeable in that field has an idea on how to implement it? (justmoon?)
+21:14:31 <etotheipi_> Mqrius, looks like a fun problem I'd like to dig into, but I'm way too distracted at the moment
+21:15:20 <gmaxwell> Mqrius: I posted the same scheme previously. :)
+21:15:26 <Mqrius> :) Are there any good papers on EC multi-key signing with threshold yet? I could see if I could understand it.
+21:15:49 <gmaxwell> Mqrius: thought I only came up with it because bytecoin said it was possible.
+21:16:04 <Mqrius> gmaxwell: Heh, didn't see it. It's nearly trivial for just 2 people though :P
+21:16:41 <CIA-89> bips: genjix master * r3ef3138 / bip-0014.md :
+21:16:41 <CIA-89> bips: BIP: 14
+21:16:41 <CIA-89> bips: Title: BIP Protocol Version and User Agent - http://git.io/x4BTYA
+21:17:29 <Mqrius> with a few more people, you could still ask for everyone's private key except for the person whose vanity address was found, but that would be troublesome, since all users need to be communicated with.
+21:17:36 <gmaxwell> Mqrius: to get multiparty speed up... sum several starting keys.. then increment.. if you find a solution you can give it to any of the starting key paries by telling them the sum of the rest and the increment.
+21:18:16 <Mqrius> gmaxwell: Yup. But ideally you would set up a site that wouldn't require contacting a user unless his address was found
+21:19:43 <gmaxwell> Mqrius: why would it? he wouldn't need to be contacted except at signup.
+21:20:20 <Mqrius> Well, you need the sum of the rest, so you need to contact all the rest to get the privkey they were using, and add that
+21:20:45 <Mqrius> Well, yeah, there's 2 distinct setups you could consider. 1 node searching for a lot of users (for a fee), or the distributed version where a lot of users search for a lot of users (probably fee-less).
+21:21:04 <gmaxwell> No you don't.
+21:21:25 <gmaxwell> oh darn, yes you do.
+21:21:29 <Mqrius> Sure you do. :)
+21:21:29 <gmaxwell> Blonde moment.
+21:22:16 <Mqrius> But yeah, the fully distributed search is easier, since all nodes are online searching anyway, but as soon as 1 node is offline, it doesn't work anymore.
+21:22:36 <gmaxwell> obvious way to solve this is by writing a daemon.
+21:22:43 <Mqrius> Myeah...
+21:23:47 <Mqrius> But I was wondering if there's a way to do this where just 2 private keys are enough. Like with threshold multikey signing, you would need just the "finder"'s privkey, who found the vanity address, and the person's privkey whose address was actually found
+21:23:54 <Mqrius> But I'm not sure if that's feasible.
+21:24:13 <Mqrius> It just reminded me of multikey signing :P
+21:24:23 <gmaxwell> no, It's not fesable, at least not without changing the type of keys and signing algo.
+21:25:57 <Mqrius> Hmm, I suppose I should look into multikey signing to find out why that /is/ possible, while this isn't :)
+21:32:32 <etotheipi_> roconnor, earlier, you asked about run time of scripts based on size:  I was wondering if you noticed the check in the main client that disallows scripts with more than one sigOP per 34 bytes...
+21:33:30 <etotheipi_> I don't know if that's part of the "spec" so to say... but it does consider tx's invalid if they don't meet that criteria
+21:49:08 <roconnor> etotheipi_: ya, I haven't impelemented any of the arbitrary limitations yet
+21:50:01 <roconnor> etotheipi_: I guess I want to make an idealized bitcoin engine first
+21:50:26 <roconnor> I was thinking of adding a statistics gathering monad which then could be used to easily enforce these arbitary limits
+21:50:50 * roconnor found his bug in CHECKMULTISIG
+21:51:01 <roconnor> I was decoding public keys before they were used
+21:51:12 <roconnor> so decoding the public key "0x00" failed
+21:51:30 <cjdelisle> cool
+21:51:48 <etotheipi_> haha, that's similar to what happened to me
+21:51:53 <etotheipi_> trying to Hash160 an OP_0
+21:54:52 <etotheipi_> ugh... is anyone here really familar with crypto++?
+21:55:15 <etotheipi_> I cannot, for my life, figure out how to do ECDSA with double-hashing...
+22:00:49 <Mqrius> etotheipi_: I think I read somewhere that a hash160 of an op_0 needs to be predefined...
+22:01:05 <Mqrius> I don't really know what I'm talking about though.
+22:07:11 <devrandom> TD[gone]: hey, that was 3am here...
+22:07:19 <TD> heh
+22:07:26 <TD> yeah sorry. i realized that afterwards
+22:08:16 <devrandom> TD: what's up?
+22:09:01 <TD> not a whole lot. was just saying "hey". you know, casual style ;)
+22:09:29 <TD> i was starting to think about a selectcoins implementation. i'm thinking using a constraint solver might be the way to go
+22:09:47 <TD> painful and large dependency, but might as well get the best solution done once and not have to revisit it later
+22:10:10 <devrandom> I did a constraint logic programming language in undergrad
+22:10:35 <devrandom> are there libraries out there for this purpose these days?
+22:10:36 <TD> yeah, me too. universities love that stuff, for some reason. too bad they never mentioned memory management, hah
+22:10:43 <TD> yeah, there are some for java
+22:11:07 <devrandom> thinking...
+22:11:19 <devrandom> it's an optimization problem I suppose
+22:11:22 <etotheipi_> Mqrius, I got it working... because yes, it is supposed to be carefully defined and I didn'
+22:11:32 <etotheipi_> devrandom, I feel like I came up with a really good algo
+22:11:38 <Mqrius> Nice
+22:11:48 <devrandom> TD: maybe it is equivalent to knapsack?
+22:12:03 <TD> that's how satoshi did it, sort of. etotheipi_ wrote up a description
+22:12:18 <TD> it basically does a multipass knapsack problem. but there are some things it doesn't deal with
+22:12:26 <TD> it'll produce suboptimal solutions in some cases
+22:12:31 <etotheipi_> mine?
+22:12:54 <etotheipi_> if you only plug in random solutions, it will come up suboptimal
+22:13:03 <TD> no, i meant satoshis
+22:13:16 <TD> sorry. i don't recall your algorithm (or didn't read it yet)
+22:13:21 <etotheipi_> but that's why I have 2 dozen non-random solutions that I throw in there... one for each type of starting conditions
+22:13:35 <etotheipi_> I don't actually know how the satoshi implementation works
+22:13:56 <devrandom> etotheipi_: you came up with a general solution to the knapsack problem?  isn't it supposed to be NP?
+22:14:00 <etotheipi_> the gist of my solution is, don't sweat coming up with one, massively-complicated, end-all algorithm
+22:14:11 <etotheipi_> devrandom, I don't "solve" the problem, I just find a decent solution
+22:14:45 <devrandom> okay, that makes sense then
+22:14:59 <etotheipi_> I came up with one, elaborate, end-all, solution *evaluator*... then try 2 dozen different techniques of sort-then-take-top-N elements->=-target value
+22:15:35 <etotheipi_> then I create all sorts of naive solutions, and even a bunch of random solutions... just throw them into a list:  and the evaluator sorts them
+22:15:49 <etotheipi_> the "best" one for the moment wins...
+22:16:10 <TD> i suspect it's better to try and reuse a general constraint solver than come up with an algorithm specifically for this problem. it _feels_ like the sort of thing a constraint solver should be good at
+22:16:18 <TD> but i could well be wrong
+22:16:27 <TD> pretty much anything is better than what bitcoinj has now
+22:16:40 <etotheipi_> even better... the evaluator depends on a set of weights -- so you can change the weighting if you prefer max-anonymity on this tx-- or temporarily want to avoid zero-conf inputs
+22:16:48 <devrandom> etotheipi_: cool... is there code or docs to look at?
+22:17:34 <devrandom> TD: etotheipi_: maybe we can try both and see which works well under different conditions.  Probably a merchant and a consumer will have different coin distributions, etc. .
+22:18:04 <etotheipi_> devrandom, there's a lot of code, but you can see the evaluator on line 3213 in https://github.com/etotheipi/PyBtcEngine/blob/master/pybtcengine.py
+22:18:43 <etotheipi_> it computes 6 weights, and then the next method linearly combines the scores with the 6 weights, and picks the best solution
+22:19:07 <etotheipi_> err  *it computes 6 _scores_ and then linearly combines them with the weights
+22:19:47 <TD> wow
+22:19:49 <TD> that's a lot of code
+22:19:50 <etotheipi_> I throw in all sorts of naive solutions--mostly sorting by size or priority.... some sorting with grouped addresses.... lots of solutions aiming for 2x target
+22:20:47 <etotheipi_> ignore the specific solutions, and just look at the method in 3213... it shows you how I evaluate a score in [0,1] for each of priority, numAddressLinking, allowFree, output anonymity, etc
+22:21:27 <etotheipi_> once you have that method... you can throw in 2000 shitty solutions, and as long as one of them produces a decent solution, the evaluator will find it
+22:22:05 <TD> i'll have to study this when i'm more awake
+22:22:29 <etotheipi_> I really nailed the output-anonymity score...
+22:22:35 <etotheipi_> which makes me the most happy :)
+22:23:29 <devrandom> I suppose the scorer and the soulution finder are orthogonal
+22:24:00 <etotheipi_> I don't know if orthogonal is the right word, but they are independent
+22:25:42 <etotheipi_> just remember, there isn't really a "solution-finder", there are a ton of naive solutions added to a list, and the scorer figures out which one is best based on the weights you gave it
+22:26:15 <etotheipi_> then each solution I add to that list is usually good at a different kind of starting condition
+22:27:36 <devrandom> TD: do the constraint satisfaction libs do local optimization?  i.e. backtrack and try a variation?
+22:27:47 <TD> some do
+22:27:53 <etotheipi_> arguably, though, you could use some kind of simplex algorithm
+22:28:40 <etotheipi_> I'll have to think of a good reason, mathematically, why I prefer my method (besides the fact it seems to work really well)
+22:29:21 <devrandom> I guess this is not really knapsack, because you can always return change
+22:29:43 <etotheipi_> well, I believe finding an "optimal" solution would still be NP-hard
+22:31:28 <etotheipi_> given a target combined-score (given a set of weights), it would be NP-complete to determine if a subset exists that satisfies it
+22:32:57 <devrandom> lag...
+22:34:29 <roconnor> damn
+22:35:02 <roconnor> if OP_CHECKSIG fails to decode the publickey, then False is pushed onto the stack rather than the script failing
+22:35:15 <roconnor> I really should be writing this all down
+22:35:20 <etotheipi_> right, it's not OP_CHECKSIGVERIFY
+22:46:23 <roconnor> etotheipi_: I'm starting to think gavin is wrong.  No one should ever reimplement bitcoin :P
+22:46:36 <etotheipi_> roconnor, I pretty much agree with you
+22:46:45 <etotheipi_> that's why I'm focused on a not-full-client
+22:47:58 <etotheipi_> I have lots of ideas for user interface, and efficiently doing what a user wants to be done... but it would take me a year to get all the protocols implemented correctly...
+22:48:30 <etotheipi_> that's why I'm skipping all the verification stuff, and all the networking
+22:48:46 <etotheipi_> and I'm pretty sure Gavin has warned against reimplementing it
+22:48:55 <roconnor> true
+22:49:03 <roconnor> though he also said he supports reimplementation efforts
+22:49:25 <cjdelisle> reimplementation will help weed out any latent bugs
+22:49:26 <etotheipi_> I think ideal would be a networking/verification engine
+22:49:36 <cjdelisle> because to rewrite something you must understand it perfectly.
+22:49:58 <etotheipi_> so that devs like me, can latch onto a "perfect" implementation of all that stuff I don't care about... and focus on competing clients
+22:50:05 <etotheipi_> no risk of forking the blockchain
+22:50:52 <roconnor> etotheipi_: isn't the standard client by definition a perfect implementation?
+22:51:05 <etotheipi_> cjdelisle, that's a very good point -- also there's no better way to learn about something than by implementing it yourself
+22:51:30 <etotheipi_> roconnor, that was my point:  if I can actually use the standard client *engine* in my client, then I have a "perfect" implementation
+22:52:11 <roconnor> why aren't use using the standard client with python bindings or rpc?
+22:52:14 <etotheipi_> that's why my client will, at least to start, require having the std client open, and connect to it through localhost.... it will only see my client as another node, one that only asks for inv and occasionally sends it txs
+22:52:59 <etotheipi_> unfortunately, the std client is one blob of spaghetti... there's no real way to decouple the GUI from the rest of it...
+22:53:48 <roconnor> oh
+22:53:50 <roconnor> okay
+22:54:01 <etotheipi_> err.. not just the GUI... but all the wallet stuff
+22:54:03 <EvanR> we need a haskell client
+22:54:06 <etotheipi_> :)
+22:54:23 <roconnor> EvanR: python can bind to Haskell?
+22:54:41 <EvanR> sounds frankensteiny
+22:54:48 <EvanR> but probably, via C
+22:55:05 <roconnor> sounds fun
+22:56:46 <cjdelisle> decoupling the gui is something best done one piece at a time
+22:58:55 <cjdelisle> figure out what apis are called, make a list, dev RPCs for each, allow rpc to use a persistent telnetish connection to avoid polling for things like block and connection counts
+23:00:40 <extor>  I'm intrigued by the number of people who make their living by playing poker online. Some of them also seem to be programmers. I used to think that online gambling was just a scam like the lottery where the house always wins. http://en.wikipedia.org/wiki/Amir_Taaki
+23:01:15 <EvanR> well poker isnt gambling ;)
+23:01:30 <etotheipi_> I used to kinda make a living playing poker, in college
+23:02:03 <etotheipi_> was making about $40/hr
+23:03:04 <etotheipi_> it was fantastic, but quite stressful ... it's still gambling just gambling with an edge
+23:03:28 <etotheipi_> if you play well, you'll win in the long run... but the short-term can look a LOT different than the long run
+23:03:30 <Eliel> I tried it out at small stakes and did manage to double the money I started with but I didn't enjoy it so I gave up.
+23:04:14 <etotheipi_> the variance of that game is sky-high
+23:04:29 <roconnor> heh
+23:05:10 <roconnor> one thing I learned playing in fake markets that there is a small upside if you have an edge, but if you screw up there is an unlimited downside.
+23:05:19 <roconnor> I'm glad I learned that with fake money
+23:05:30 <etotheipi_> and i learned it with a lot of real money
+23:06:02 <etotheipi_> although I still came out WAAAY ahead... my lifetime profits probably could've been double if I never sat down at the "big game" like I did half-a-dozen times
+23:06:55 <etotheipi_> I didn't feel like I was beaten (skill-wise), but one bad decision can destroy 8 hours of great play/profit
+23:07:08 <roconnor> I can believe that
+23:07:28 <roconnor> that's the feeling I get when I look at the unlimited downside
+23:07:31 <etotheipi_> I started designing a pokerbot
+23:07:48 <etotheipi_> actually got pretty far with neural nets and SVMs, but I never got it online
+23:19:37 <nanotube> poker bot design, step 1: give bot good poker face. :)
+23:19:49 <etotheipi_> :)
+23:22:46 <eueueue> Hi, sorry if is a stupied question, but I was reading abour serval project that use a wireless mesh network: http://p2pfoundation.net/Serval
+23:23:14 <eueueue> http://en.wikipedia.org/wiki/Wireless_mesh_network
+23:23:42 <nanotube> so far, it's not even a question :)
+23:23:55 <eueueue> I would like to know if is possible for example bitcoin android client use this kind of network to propragate blockchain
+23:24:02 <eueueue> without neeed to have internet
+23:24:22 <eueueue> probably crazy newbie question
+23:24:25 <eueueue> hehe
+23:24:48 <eueueue> just amazing with p2p possibilities
+23:24:51 <sipa> you could propagate the blockchain using pigeons
+23:25:08 <eueueue> what is pigeons?
+23:25:16 <sipa> aq kind of bird
+23:25:53 <sipa> but if the delay of the network becomes close to ten minutes, you'll get lots of stalw blocks
+23:25:56 <sipa> stale
+23:28:01 <eueueue> you were kidding with me right sipa?
+23:28:13 <eueueue> probably my question was stupid
+23:28:14 <eueueue> hehe
+23:28:33 <eueueue> sorry for my english
+23:28:38 <roconnor> eueueue: the larger point is the the blockchain can be distriubted by people by any means they like
+23:28:57 <sipa> the serious answer: any network is good, including mesh networks, as long as the network delay is in the order of seconds
+23:29:11 <eueueue> understand
+23:29:13 <eueueue> thanks
+23:29:33 <roconnor> and depending on your application, you could even tollerate larger delays
+23:30:30 <gmaxwell> I thought there was someone distributing the blockchain on freenet. Did that go anywhere?
+23:30:35 <luke-jr> eueueue: Bitcoin needs to be interconnected to work
+23:30:37 <roconnor> I was wonder if amount of work done above a transaction would be a better measure of amount of confirmation than the number of blocks?
+23:30:40 <roconnor> *wondering
+23:31:13 <roconnor> gmaxwell: I still have some interest in that; I've been siting on #btcfn
+23:33:50 <gmaxwell> roconnor: work done over the available computing capacity, or times the cost of work is better.. and blocks is a fair proxy for those.
+23:34:55 <eueueue> the function that we will have the option to confirm on other device to allow spend btc. Will be possible without any business?
+23:34:58 <gmaxwell> (cost of work is a metric for offline/isolation attacks, vs available capacity is the metric for chain racing attacks)
+23:35:19 <gmaxwell> eueueue: can you restate that?
+23:36:38 <eueueue> I don't know if the correct name is multi sign. Example: I want to spend btc here on my pc. But will be approved only if I confirm it on a mobile app
+23:37:01 <eueueue> is it possible to have this without any company service
+23:37:21 <eueueue> example: without need to pay taxes for it
+23:37:28 <gmaxwell> Yes, you could do that all on your own without any third party service. Someone will have to make the software for it.
+23:37:59 <eueueue> It's not necessary any central network?
+23:38:23 <gmaxwell> No central party is required.
+23:38:28 <eueueue> good
+23:38:31 <eueueue> thanks
+23:41:11 <TD> i have a colleague who is interested in mesh networks
+23:41:25 <TD> he is intruiged by the idea of using bitcoin to pay nodes for routing traffic
+23:42:05 <TD> how to do it efficiently in a packet switched network is, i think, a topic of interest in academia at the moment
+23:43:34 <eueueue> Is it planned things like: I want people donate 50 bitcoins for a key, but I only receive the coins if all donated be 50 bitcoins or more. If is 49, all bitcoins donated will back to people who donated
+23:43:37 <eueueue> ?
+23:43:54 <TD> yes
+23:43:59 <TD> that's called an assurance contract
+23:44:06 <eueueue> in this case is necessary third parties?
+23:44:16 <TD> https://en.bitcoin.it/wiki/Contracts#Example_3:_Assurance_contracts
+23:44:43 <TD> people make "pledges". the pledge is only activated, ie the coins are only taken from you, if enough pledges are made to reach the target
+23:45:05 <eueueue> thanks
+23:45:08 <TD> you don't need a third party, but you do need somebody to run the contract - ie, decide what the target is (50 BTC or whatever) and collect the pledges (run the software)
+23:45:11 <eueueue> will read
+23:59:34 <roconnor> w00t, passed CHECKMULTSIG

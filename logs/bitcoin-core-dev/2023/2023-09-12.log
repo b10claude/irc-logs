@@ -1,0 +1,70 @@
+11:14:40 <MacroFake> > [16:31] <sipa> MacroFake: any idea why DrahtBot repeatedly requests and unrequests reviews from vincenzopalazzo on #28196 ?
+11:14:42 <gribble> https://github.com/bitcoin/bitcoin/issues/28196 | BIP324 connection support by sipa · Pull Request #28196 · bitcoin/bitcoin · GitHub
+11:14:44 <MacroFake> That's a GitHub bug
+11:17:56 <MacroFake> Usually it is not possible request review from external users, only from users in a "team". GitHub usually checks for that and errors out of the API request. However, here it doesn't error out and just does something nonsensical.
+11:18:38 <MacroFake> [19:59] <jon_atack> MacroFake: what are the criteria for DrahtBot to request PR re-reviews? I see it happening for quite a few PRs, but not for other PRs.
+11:19:23 <MacroFake> The code is open source, but the logic should be: "If has_current_ack: re_request_stale_acks();"
+11:31:18 <vincenzopalazzo> MacroFake, maybe because I did not review the last version after the rebase?
+11:33:53 <MacroFake> vincenzopalazzo: Right, but the GitHub bug is that it *un*-requests the review when the API call is for a *re*-request of a review
+11:37:29 <vincenzopalazzo> MacroFake, I see, probably
+14:20:26 <dergoegge> MarcoFalke: according to the afl++ docs we are using __AFL_INIT (slightly) wrong: https://github.com/AFLplusplus/AFLplusplus/blob/stable/instrumentation/README.persistent_mode.md#3-deferred-initialization
+14:20:26 <dergoegge> e.g. our initialization of tmp files and threads (test setups) before calling __AFL_INIT should/can cause problems
+14:20:29 <gribble> https://github.com/bitcoin/bitcoin/issues/3 | Encrypt wallet · Issue #3 · bitcoin/bitcoin · GitHub
+14:21:24 <dergoegge> interesting that we've never seen these problems on oss-fuzz (or maybe we have?)
+14:22:36 <dergoegge> MacroFake
+16:08:29 <dergoegge> yea so looks like all of our targets that spin up threads on initialization don't work with the deferred fork server mode
+17:27:50 <cfields> sipa: ok, I give up, can you explain MallocUsage() ?
+17:28:52 <cfields> context: I'm tying myself in knots trying to get a grasp on https://github.com/bitcoin/bitcoin/pull/28385#discussion_r1323354371
+17:29:11 <cfields> the accounting seems off, but it's not clear to me what it should be either.
+17:48:16 <sipa> cfields: oh i know it's off; i left a comment on some PR a while ago where i re-benchmarked it all
+17:48:25 <sipa> i probably should have opened an issue instead
+17:48:39 <sipa> the current MallocUsage was for some old glibc, and it seems incorrect now
+17:49:12 <sipa> i wish i remembered which PR that was
+18:46:07 <hebasto> cfields: sipa: maybe #18086 and #26614 ?
+18:46:10 <gribble> https://github.com/bitcoin/bitcoin/issues/18086 | Accurately account for mempool index memory by sipa · Pull Request #18086 · bitcoin/bitcoin · GitHub
+18:46:11 <gribble> https://github.com/bitcoin/bitcoin/issues/26614 | Accurately account for mempool index memory by hebasto · Pull Request #26614 · bitcoin/bitcoin · GitHub
+18:47:08 <sipa> hebasto: no, but that provided me with the right pointers!
+18:47:09 <sipa> https://github.com/bitcoin/bitcoin/pull/27748#discussion_r1215541260
+18:47:12 <sipa> cfields: ^
+18:59:05 <cfields> sipa: mmm. ok, I have some reading/catching up to do. But that seems quite naive for containers, especially here where we only ever write to this unordered_map after doing a full reserve: 
+18:59:08 <cfields> https://github.com/bitcoin/bitcoin/pull/28385/files#diff-9e09b43c9f7a145d1b601fde94995e760bec5802744f5b5b16e1f31af562b4a3R34
+18:59:40 <sipa> cfields: ehh, what do containers have to do with MallocUsage?
+18:59:44 <cfields> Seems the numbers would be pretty inflated compared to a relatively smart single malloc
+19:00:18 <sipa> MallocUsage just computes how much memory an allocation of N bytes uses in heap space.
+19:01:01 <cfields> sipa: https://github.com/bitcoin/bitcoin/pull/28385/files#diff-33f5ad9ae321c77fe0cd7e467ced4221209f9d6edb18e0d843c637295517789dR164
+19:02:44 <cfields> My understanding is that that's accounting for malloc's slight over-allocations. But I would think that reserve() would prevent the over-allocation-per-node to some extent.
+19:03:17 <sipa> that link is not loading for me on mobile
+19:03:39 <sipa> can you copy the relevant line?
+19:04:25 <cfields> It's adding std::list to memusage.h:
+19:04:29 <cfields> static inline size_t DynamicUsage(const std::list<X>& l)
+19:04:29 <cfields> {
+19:04:29 <cfields>     return MallocUsage(sizeof(list_node<X>)) * l.size();
+19:04:51 <sipa> that sounds right
+19:05:05 <sipa> where is the over-allocation?
+19:07:18 <sipa> std::list has one malloc per element in the list, and each element is a node with an X, and pointers backward/forward
+19:08:13 <sipa> std::list also has no reserve()
+19:08:14 <cfields> *sigh*
+19:08:16 <cfields> nevermind
+19:08:27 <cfields> Yes, that last thing heh.
+19:08:59 <cfields> The reserve got stuck in my head. But obviously that's for the unordered_map in DisconnectedBlockTransactions, not the list.
+19:09:15 <sipa> Ah.
+19:09:21 <cfields> Ok, but I guess the question still stands. Because we do reserve on unordered_maps elsewhere.
+19:09:54 <cfields> And I guess it screws up the accounting. But if it's intended to be worst case that's fine.
+19:10:59 <sipa> i think the implemented code is correct besides (a) MallocUsage is outdated and (b) the exact memory layout of unordered_map data structures is ultimately guesswork as it depends on the stl
+19:11:49 <sipa> but ignoring those two points, an unordered_map consists of a single allocated hash table, plus one allocated object per entry in the map
+19:12:17 <sipa> the reserve only affects the size of the hash table, not the elements in iy
+19:12:41 <sipa> *it
+19:14:15 <sipa> https://github.com/bitcoin/bitcoin/blob/master/src/memusage.h#L167
+19:14:38 <sipa> the first part is the allocations for the entries in the map
+19:14:53 <sipa> thr second part is for the hash table
+19:16:10 <cfields> ok, that all makes sense. And vector makes sense in that regard as well. 
+19:16:19 <cfields> sipa: thanks very much for the help. I got myself good and confused :)
+19:16:29 <sipa> cfields: yw
+19:17:56 <hebasto> accounting allocators were able to handle most (all?) containers presicely
+19:19:41 <hebasto> *precisely
+22:36:16 <PaperSword> Is there method in CScript that will print the op codes in the same way bitcoin-cli decodescript does?
+22:37:16 <PaperSword> or do I have to just run ls
+22:38:18 <PaperSword> sorry *or do I have to just iterate over the script with GetOp and print the results as I iterate through?
+22:39:17 <sipa> PaperSword: i think you can figure out the answer for yourself, by looking at the implementation of decodescript
+22:45:39 <sipa> the answer is no, but obviously decodescript must be doing this conversion to human-readable form in some way, and you can probably invoke and/or reuse that code
+23:15:19 <lightlike> it's a really nice side-effect of migrating to GH actions that win/mac CI now run when pushing sth to my local repo, before opening a PR.

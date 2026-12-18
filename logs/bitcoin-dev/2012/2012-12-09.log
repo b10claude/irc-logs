@@ -1,0 +1,587 @@
+00:04:42 <jgarzik> leveldb was definitely designed to group related elements together
+00:04:55 <jgarzik> where "related" is defined as consecutive keyspace
+00:24:50 <D34TH> now can we `group` transactions together and make it the wallet instead of bdb?
+00:39:29 <gmaxwell> D34TH: uhhh. the user of bdb for the wallet has absolutly nothing to do with grouping.
+00:39:46 <gmaxwell> The wallet uses bdb for compatiblity and because just changing it to level db doesn't buy anything.
+00:42:53 <jgarzik> chain-verf: spend block @ 150000
+00:42:54 <jgarzik> w00t!
+00:43:05 <jgarzik>  5820 jgarzik   20   0 1155m 1.0g 2204 R 98.6 27.2   1042:24 memcheck-amd64-
+00:43:31 <jgarzik> I think I might have the RAM, but at this rate, it will take a week :)
+00:43:47 <sipa> TD[gone]: Hal just confirmed to me that he indeed already did the proposed optimization
+01:04:01 <jgarzik> sipa: just looked at the linked post... it should be faster allocate BIGNUM on the stack + BN_init().  worth benchmarking at least.
+01:06:26 <jgarzik> stack BIGNUM + BN_init() eliminates one malloc/free for each bignum
+01:06:31 <jgarzik> versus BN_new()
+01:06:48 <jgarzik> same amount of internal allocations, either way, for the numeric data itself
+01:10:15 <jgarzik> sipa: plugged your test thread on reddit
+01:10:19 <gmaxwell> jemalloc says that during a coins rebuild to height 210000 we're doing 3.8 billion allocations of size 16-32.
+01:10:25 <jgarzik> sipa: you should post it to google communities too
+01:10:49 <jgarzik> gmaxwell: is that with or without Hal's opt?
+01:10:54 <gmaxwell> thats with.
+01:11:25 <jgarzik> yeah, it definitely wants the aforementioned stack treatment
+01:11:32 * jgarzik goes to look at OpenSSL's ECDSA code
+01:11:33 <gmaxwell> but that also amounts to a bit over 400 per transaction, so getting some out of hal will help but won't magically make the number of allocations small. :P
+01:12:20 <gmaxwell> Hm. I want instrumentation that tells me about every heap allocation which is freed within 1ms. :P
+01:12:37 <sipa> sure, almost all will be in per-txin code
+01:13:06 <sipa> jgarzik: hmm, i wonder why no OpenSSL code allocates BIGNUMs on the stack
+01:14:01 <jgarzik> sipa: looking at ecdsa_do_verify(), it looks like allocs might be grouped
+01:14:08 <jgarzik> whereas Hal just does BN_new()
+01:14:27 <gmaxwell> well for BN_new it can get resized, no?
+01:15:36 <jgarzik> Confirmed.  Internally, OpenSSL calls BN_CTX_get() which provides a pool of temporaries.
+01:15:53 <jgarzik> All freed with          BN_CTX_end(ctx);
+01:15:53 <jgarzik>         BN_CTX_free(ctx);
+01:16:05 <sipa> jgarzik: see "my" Hal code
+01:16:10 <sipa> that's the first thing i changed
+01:16:15 <jgarzik> ok :)
+01:16:44 <sipa> I also precalculate Glam, bnn, bnp, ... now
+01:17:40 <sipa> btw, benchmark of rebuilding 193k->211k with -par=6: 14:40 without halcode, 12:00 with halcode
+01:19:02 <jgarzik> hmmm
+01:19:06 <slush> is there any graph displaying blocks v1 versus v2?
+01:19:13 <slush> well - there is one, but I lost URL
+01:19:19 * jgarzik is tempted to turn on CPU mining for mainnet.  Seriously.  :)
+01:19:33 <jgarzik> Would be a useful ultraprune test
+01:20:14 <sipa> jgarzik: i've already mined a *block* with ultraprune :)
+01:20:17 <jgarzik> Exercise more code, even if the likelihood of solving a block is infinitesimal
+01:20:29 <sipa> (p2pool, but still)
+01:20:33 <jgarzik> heh
+01:21:21 <gmaxwell> I've had cpu mining enabled w/ ultraprune on mainnet at one point, though not at the moment. Obviously I'm mining with it on testnet.
+01:22:18 <jgarzik> stored orphan tx 9066f46261 (mapsz 10000)
+01:22:57 <jgarzik> lotsa orphans, compared to 0.7.1:
+01:22:59 <jgarzik> stored orphan tx 8b3cd52c7b (mapsz 103)
+01:23:04 <jgarzik> uptimes vaguely similar
+01:23:41 <slush> ok, here it is http://blockorigin.pfoe.be/top.php
+01:23:58 <sipa> jgarzik: yes, rebroadcasts of fully spent transactions end up as orphans in HEAD
+01:24:05 <gmaxwell> jgarzik: this is because recently mined and consumed txn that get rebroadcast (why?) are 'orphans'.
+01:24:48 <jgarzik> sipa: boy it just shit itself
+01:24:50 <jgarzik> [jgarzik@us2 ~]$ grep -c 'ERROR: mempool transaction missing input' /spare/bitcoin/data/debug.log
+01:24:50 <jgarzik> 6216
+01:25:04 <jgarzik> in less than 60 seconds, since CPU mining enabled
+01:25:43 <gmaxwell> what version are you running?
+01:26:06 <gmaxwell> (bugs that could result in crud in the mempool were fixed recently)
+01:26:16 <jgarzik> gmaxwell: HEAD, as of a few minutes ago
+01:26:20 <jgarzik> CreateNewBlock(): total size 38755
+01:26:20 <jgarzik> Running BitcoinMiner with 112 transactions in block (37976 bytes)
+01:26:20 <jgarzik> CTxMemPool::accept() : accepted 7ac1f541cf (poolsz 3814)
+01:26:28 <jgarzik> love the compare/contrast :)
+01:26:35 <jgarzik> 122 vs. 3814 :)
+01:26:39 <jgarzik> *112
+01:28:31 <sipa> jgarzik: sure those mempool tx missing input error are from recent HEAD?
+01:29:01 <jgarzik> sipa: hmmm
+01:29:23 <jgarzik> From git://github.com/bitcoin/bitcoin
+01:29:23 <jgarzik>    5c37be2..622da5d  master     -> origin/master
+01:29:23 <jgarzik> Updating 5c37be2..622da5d
+01:29:29 <jgarzik> perhaps it was older than I thought
+01:29:59 <jgarzik> sipa: circa Nov 27
+01:32:18 <sipa> 5c37be2 didn't include that fix
+01:35:47 <jgarzik> sipa: sorry for the noise.  too many public nodes.  the $other one is running HEAD.  just updated that one to HEAD as well.
+01:37:08 <sipa> np
+01:40:00 <sipa> slush, kinlo: interesting site
+01:44:29 <kinlo> sipa: ?
+01:45:16 <kinlo> oh right
+01:45:21 <kinlo> :)
+01:53:35 <sipa> reddit down?
+01:54:22 <sipa> wait... my DNS is down
+02:53:51 <Luke-Jr> I guess we're teaching people English with the GitHub Issue tracker now…
+02:57:39 <sipa> Luke-Jr: post a list to translate.google.com ?
+02:57:44 <sipa> *link
+02:59:47 <Luke-Jr> sipa: tempting
+03:31:10 <SomeoneWeird> is there a good C++ btc lib?
+03:36:53 <vazakl> libbitcoin
+03:51:15 <SomeoneWeird> isn't libbitcoin py?
+03:51:20 <SomeoneWeird> http://bitcoinmedia.com/libbitcoin-first-steps/
+03:51:44 <SomeoneWeird> at least, it definitely LOOKS like python :p
+03:57:05 <jgarzik> If you want a python lib, you want /bitcoin/ of https://github.com/jgarzik/pynode/
+03:57:19 <jgarzik> (for the public record; I know SomeoneWeird asked about C++)
+03:57:46 <SomeoneWeird> :)
+03:57:47 <jgarzik> SomeoneWeird: for C++ I thought there was libcoin and libbitcoin
+03:57:55 <jgarzik> where libbitcoin is -not- python
+03:58:04 <SomeoneWeird> hrm
+03:58:14 <SomeoneWeird> it says it has a C++ api yet I can't find in docs for it
+03:58:52 <jgarzik> SomeoneWeird: https://github.com/libcoin/libcoin   (NOTE: _not_ a recommendation, just a link; I think the author is MIA)
+03:59:11 <jgarzik> and you can always use my C lib </plug>
+03:59:54 <SomeoneWeird> link to that? :)
+04:00:43 <jgarzik> SomeoneWeird: https://github.com/jgarzik/picocoin/
+04:13:18 <vazakl> picocoin? looks cool
+04:13:23 <vazakl> haven't heard about that till now
+04:49:41 <etotheipi_> anyone else find this tx concerning?  http://blockchain.info/tx/9106ac6859097079d39127aaac86208ac2a2b9bade92c3ae109192b7bc340872
+04:50:05 <etotheipi_> the guy is doing an excellent job spamming...
+04:50:40 <etotheipi_> and for some reason wants to link all those addresses to an inappropriate "Public Note"
+04:52:53 <gmaxwell> etotheipi_: sounds like something to take to #blockchain.info, not #bitcoin-dev. :P
+04:54:09 <etotheipi_> just making others aware, Bitcoin Foundation and Bitcointalk Forums are on that list, too
+04:56:47 <noagendamarket> lol
+05:02:53 <Luke-Jr> etotheipi_: so blockchain.info should just delete the note
+05:52:01 <bcb> how can I verify a message in a text file with a bitcoin address?
+05:53:17 <bcb> bitcoind <btcaddress> <sig> message.txt
+05:54:38 <gmaxwell> bitcoind <btcaddress> <sig> `cat message.txt`
+05:56:43 <bcb> gmaxwell negative
+05:57:52 <bcb> "message.txt"
+05:57:56 <bcb> 'message.txt'
+05:58:09 <bcb> * 'cat message.txt'
+05:58:15 <bcb> * "cat message.txt"
+06:00:44 <gmaxwell> ` is not '
+06:00:51 <gmaxwell> and are you on windows? that won't work on windows.
+06:01:01 <gmaxwell> on windows you're out of luck. put the content on the commandline.
+06:01:38 <Luke-Jr> or use the GUI…
+06:02:16 <bcb> linux
+06:02:32 <gmaxwell> Luke-Jr: the gui doesn't let you use a file does it?
+06:02:43 <gmaxwell> bcb: then what I said, exactly, will work.
+06:02:53 <Luke-Jr> gmaxwell: no, but it lets you reasonably put a lot of text content in the verification
+06:02:57 <gmaxwell> but what I said with random changes, will not.
+06:03:40 <Luke-Jr> gmaxwell: does POSIX `` properly quote? :o
+06:03:53 <bcb> `cat message.txt` returns error: {"code":-1,"message":"verifymessage <bitcoinaddress> <signature> <message>\nVerify a signed message"}
+06:04:23 <Luke-Jr> bcb: try: bitcoind <bcaddress> "<sig>" "$(<message.txt)"
+06:05:01 <bcb> luke-jr worked - thx
+06:05:25 * Luke-Jr ponders which part made the difference :P
+06:05:55 <Luke-Jr> gmaxwell: hah, we both missed the verifymessage command bit :P
+06:06:34 <bcb> no i used verifymessage
+06:06:41 <bcb> `message.txt`
+06:06:44 <bcb> didn't work ??
+06:09:07 <Luke-Jr> bcb: with `` you need the cat command
+06:09:28 <bcb> `cat message.txt` didn't work
+06:10:43 <gmaxwell> bcb: does your message have spaces in it?
+06:10:58 <bcb> yes
+06:11:21 <bcb> and line breaks
+06:12:20 <gmaxwell> may need to do something like
+06:12:31 <gmaxwell> \"`cat message.txt`\"
+06:14:45 <bcb> nope
+06:14:54 <bcb> np the other way worked - just curious
+06:15:02 <bcb> could I cat to an env?
+06:15:30 <SomeoneWeird> ?
+06:16:39 <bcb> someoneweird you get my PM
+06:46:19 <jgarzik> evorhees, on reddit: "Further, SD increased the minimum bets to .01 btc, so it's not like "dust" or spam transactions are even occurring at all."  http://www.reddit.com/r/Bitcoin/comments/14i9e7/your_stance_toward_satoshidice/
+06:46:30 <jgarzik> That seems to conflict with the claim that losing bets get sent dust.
+06:56:48 * jgarzik trolls sipa and gmaxwell for upvotes ;p   http://www.reddit.com/r/Bitcoin/comments/14i9e7/your_stance_toward_satoshidice/c7dkrmh
+07:16:28 <bcb> how do I open a wallet.dat file on v0.7.1-beta on windows
+07:16:39 <bcb> a different wallet.dat
+07:16:55 <sipa> for now: put
+07:17:16 <sipa> it in the place of your existing one
+07:17:28 <bcb> yes
+07:17:34 <sipa> jgarzik: willdo; can you do the same?
+07:19:25 <jgarzik> done, I just see the one from you
+07:20:00 <bcb> how did I locate wich file the client is currently accessing
+07:20:04 <bcb> on windoze
+07:20:59 <MC1984> process explorer
+07:23:24 <bcb> * which wallet.dat file the client is accessing
+07:23:52 <sipa> ;;google bitcoin data directory
+07:23:53 <gribble> Data directory - Bitcoin: <https://en.bitcoin.it/wiki/Data_directory>; Securing your wallet - Bitcoin: <https://en.bitcoin.it/wiki/Securing_your_wallet>; Running Bitcoin - Bitcoin: <https://en.bitcoin.it/wiki/Running_Bitcoin>
+07:24:10 <sipa> bcb: ^
+07:25:26 <bcb> sipa ty
+07:26:05 <jgarzik> sipa: hah.  -benchmark is turning into an important psychological hack ;p  "How fast does my hardware go, on this software?" is a question geeks love to answer.  https://bitcointalk.org/index.php?topic=129861.0
+07:26:27 <jgarzik> myself included... I need to try that branch ;p
+07:32:44 <jgarzik> chain-verf: spend block @ 160000
+07:32:45 <jgarzik>  5820 jgarzik   20   0 1280m 1.2g 2200 R 98.6 30.4   1448:32 memcheck-amd64-
+07:33:06 <denisx> no freebsd or osx build for me ;(
+11:30:17 <denisx> jgarzik: you started cpu miner nov 2010, what was used before? what did satoshi use?
+11:37:39 <slush1> denisx: satoshi client had cpu miner inside
+11:38:45 <denisx> slush1: oh yeah, I forgot
+11:44:00 <denisx> snowing here in berlin
+12:19:44 <sipa> denisx: that built-in miner even still exists, and it is far faster than the version in satoshi's original code
+12:20:29 <denisx> sipa: yes, I simply forgot it
+12:20:29 <sipa> TD: Hal confirmed he indeed already did the optimization
+12:20:36 <TD> ah
+12:21:09 <sipa> jgarzik: none of the reported speeds even include -benchmark output
+15:30:25 <zeks2> Can someone help me to setup bitcoin mining pool?:) I can pay if needed?
+16:13:28 <etotheipi_> gmaxwell, sipa: what's the chance that in a hard fork we could update the TxIn serialization/format to include the 8-byte input values?
+16:17:32 <etotheipi_> ever since I had that one person send me a 90kB tx that had 4 MB of supporting tx...and trying to help out the HW wallet guys, it's unnecessarily bloat-y to not have txIns standalone
+16:20:38 <sipa> etotheipi_: what's the point of having the value if you don't have the txout?
+16:20:46 <sipa> *txout script
+16:23:06 <etotheipi_> sipa: for offline verification
+16:23:23 <sipa> and more generally... the reason to have supporting transactions is so they can be relayed to be included in blocks
+16:23:32 <sipa> nothing except the full transactions will do
+16:23:44 <etotheipi_> if the value is part of the serialization, the offline system can confirm everything it needs to know that the tx is either exactly what it thinks it is, or invalid
+16:23:49 <Diablo-D3> >90kb tx
+16:23:51 <etotheipi_> but not malicious
+16:23:54 <Diablo-D3> >4mb supporting tx
+16:24:00 <Diablo-D3> it wasnt me was it?
+16:24:08 <etotheipi_> Diablo-D3: it was 483 inputs
+16:24:16 <Diablo-D3> miiiiight have been me
+16:24:24 <etotheipi_> I recommended the guy try to split it up, but it was still a pain
+16:24:25 <sipa> etotheipi_:but you can claim any value there
+16:24:26 <Diablo-D3> some asshole sent me 10btc in 0.001 increments
+16:24:28 <Diablo-D3> with fees off.
+16:24:42 <sipa> etotheipi_: if you're offline there is no way to verify those values match the true values of those txouts
+16:24:42 <Diablo-D3> it took the network 28 hours to include them all in blocks
+16:24:44 <etotheipi_> sipa: if it's part of the serialization
+16:25:03 <etotheipi_> then the tx will be invalid if the wrong value is signed
+16:25:04 <Diablo-D3> for months I had to pay fees out my ass
+16:25:22 <Diablo-D3> because it basically posioned my entire wallet with useless ammounts
+16:25:29 <sipa> etotheipi_: yes, so? you can only verify that if you have a UTXO set anyway
+16:25:37 <sipa> etotheipi_: with or without amounts in the txin
+16:26:05 <etotheipi_> sipa: in this situation the online computer makes the tx
+16:26:15 <etotheipi_> saves it to a USB key and takes it to the offline computer
+16:26:39 <etotheipi_> the offline computer parses it and says "this transaction is to send 33 BTC to address X.  Is this correct?"
+16:26:49 <Diablo-D3> etotheipi_: I dont see the point
+16:27:07 <etotheipi_> the problem with sending just the tx itself, is there's no way for the offline system to know how much fee is part of the tx
+16:27:15 <etotheipi_> that's the only thing it can't confirm
+16:27:16 <sipa> etotheipi_: to sign it, you need the txout scripts too, no?
+16:27:20 <sipa> not just the amounts
+16:27:31 <etotheipi_> sipa: the txout scripts were already injected into the tx by the online computer
+16:27:41 <etotheipi_> the tx is exactly as it needs to be for signing
+16:27:47 <sipa> so why not the amounts?
+16:27:59 <etotheipi_> it's just a matter of the offline computer not being able to be tricked into signing something else
+16:28:08 <etotheipi_> becuase the txout scripts are part of the signature
+16:28:18 <etotheipi_> if the wrong txout scipt is supplied, the resulting tx is invalid
+16:28:24 <sipa> ah
+16:28:35 <sipa> so what you want is the signaturehash to include the txout value?
+16:28:44 <etotheipi_> yes
+16:28:46 <sipa> not necessarily change the transaction format itself
+16:28:53 <etotheipi_> oooh, that's a good point
+16:29:03 <etotheipi_> I guess it wouldn't need to go into the serialization
+16:29:31 <etotheipi_> as usual, I saw that if you added it to the TxIn structure, it would be solved, but you're right
+16:29:47 <sipa> i think you just convinced me there is a use case (but i doubt it is the reason) for the prevout script to be included i nthe signaturehash
+16:30:40 <etotheipi_> sipa: the lack of this txout value is the sole reason I need to transfer the tx-to-be-signed, AND every tx supplying inputs to that tx
+16:30:55 <etotheipi_> so that the offline system can confirm the values of each input
+16:31:02 <sipa> yes, i see
+16:31:04 <etotheipi_> and match them against the OutPoints in the tx to be signed
+16:31:09 <sipa> never thought about thatr
+16:31:34 <etotheipi_> you do when you design an app to do offline transactions :)
+16:32:37 <etotheipi_> this has become a real pain for the guys working on the HW signing device
+16:32:49 <etotheipi_> because they now have to deal with [potentially] MB, instead of kB
+16:33:48 <sipa> as to whether it's reasonable to make such a change in a potential hardfork... seems reasonable to me, but i have no clue when a hardfork would be viable at all
+16:33:59 <TD> i don't get it
+16:34:02 <etotheipi_> I wonder if this could be solved with just another SIGHASH_TYPE
+16:34:24 <TD> you want a hard fork just to avoid sending more data across a USB connection?
+16:34:32 <etotheipi_> TD: no...
+16:34:41 <etotheipi_> I just want it to be added the to the hardfork wishlist
+16:35:00 <etotheipi_> things that are reasonable to add IF a hard-fork change ever needs to be implemented
+16:35:02 <TD> why? i don't see any value to this
+16:35:11 <etotheipi_> but I wonder if the hashtype would solve this
+16:35:31 <sipa> sure a hastype would solve this, but adding a hashtype requires a hardfork
+16:36:02 <etotheipi_> sipa: whoops, duh
+16:36:06 <TD> what is the attack this is designed to solve?
+16:36:25 <TD> a virus sends a tx to the hardware device that spends more money than expected into fees?
+16:36:41 <etotheipi_> TD: yes
+16:36:46 <etotheipi_> they can dump your whole wallet into fees
+16:36:50 <etotheipi_> and if the attacker is good
+16:36:57 <etotheipi_> they can intercept your broadcast and mine it themselves
+16:37:04 <etotheipi_> thus getting your whole wallet
+16:37:10 <gavinandresen> ... or sell it to a miner
+16:37:18 <TD> i'd imagined that the hardware device would actually run the wallet itself
+16:37:28 <TD> you're just trying to use it as a secure display device and signing button, then?
+16:37:34 <etotheipi_> TD: yes
+16:37:44 <etotheipi_> this HW device slush is working on has like 256 kB memory
+16:37:57 <TD> so just have the app on the computer present every transaction that is relevant to the wallet when it's received. it can store the tx hash (or part of it) along with the values.
+16:37:59 <etotheipi_> they're trying to figure out signing without even holding the entire tx in memory
+16:38:09 <TD> well, i suggest they get better hardware?
+16:38:25 <sipa> in any case, this is not something that can change any time soon
+16:38:31 <etotheipi_> TD... that's why I'm not encouraging any real changes here... only that it's a reasonable upgrade if there was already to be a hardfork
+16:38:58 <TD> i disagree it's even an upgrade
+16:39:01 <sipa> so they'd need to deal with it anyway, right now
+16:39:03 <TD> it complicates things quite a lot.
+16:39:21 <sipa> it isn't hard to implement, imho
+16:39:37 <TD> it introduces a new way for transactions to be invalid (if the duplicated data doesn't match)
+16:39:48 <sipa> TD: not at all, transactions don't change
+16:39:54 <sipa> just the signature hash changes
+16:39:55 <etotheipi_> TD, if it's implemented as a new hashtype, then it's fine
+16:40:32 <etotheipi_> old hashtype,  sign with (TxOutScript),  new hashtype:  sign with (TxOutScript||TxOutValue4Bytes)
+16:40:47 <etotheipi_> errr. 8B
+16:41:19 <etotheipi_> the goal is that we WANT minimal devices to be able to store and protect private keys offline
+16:41:45 <etotheipi_> the more HW you need, and the more complex the system, the more vulnerable it will be
+16:41:54 <TD> ok, i guess you'd actually just sign the entire CTxOut structure
+16:42:03 <TD> a raspberry pi has half a gig of ram and costs $35
+16:42:23 <TD> so i don't find arguments based on hardware costs very persuasive. i think i mentioned to slush at the start he was going to have a hard time beating economies of scale
+16:42:33 <etotheipi_> TD: why should you need a whole computer to just run ECDSA signing
+16:42:39 * TD would start with re-purposed android phones
+16:42:52 <TD> well, you need a display, communication, a cpu, some RAM for it to work with and some storage
+16:42:54 <TD> sounds like a computer to me
+16:43:35 <etotheipi_> TD: I'm just saying that the complexity of passing around 483 supporting tx with your tx-to-be-signed is unnecessary, and also inelegant
+16:43:51 <etotheipi_> 4 MB to get a few 8-byte numbers
+16:44:08 <TD> well, as i said, if you assume some storage (and there must be some to hold the keys), then you can present the device with relevant transaction as they are received
+16:44:16 <sipa> well, if this argument was brought up when designing Bitcoin, i'd find it very convincing
+16:44:23 <TD> sure
+16:44:25 <TD> as it'd be a simple change
+16:44:30 <etotheipi_> agreed
+16:44:51 <TD> but doing any changes at all now is hard. just removing the 1mb limit will be hard and that's a very simple change, just replacing a constant with a little function
+16:44:52 <etotheipi_> so my only request was that it go on the hardfork wishlist
+16:45:04 <etotheipi_> and confirm that it's reasonable
+16:45:05 <gavinandresen> If I didn't already have a TODO list a mile long, I might start experimenting with new Script opcodes that decomposed OP_CHECKSIG (an idea sipa had a year or so ago)
+16:45:05 <sipa> etotheipi_: put it there
+16:45:22 <sipa> it's a wiki ffs
+16:46:07 <TD> yeah the bigness of CHECKSIG is a shame. not that i have any brilliant ideas of what to do with a decomposed version.
+16:46:17 <TD> most of the scripting language doesn't seem useful. nice that it's there though
+16:46:22 <gavinandresen> Relevant to this discussion because I think the hashtype flags are a hack-- if you had OP_PUSH opcodes that pushed the information that was hashed then you could do all sorts of nifty stuff
+16:46:36 <sipa> TD: https://gist.github.com/1262449
+16:46:55 <gavinandresen> ECC math opcodes would also be incredibly useful.
+16:47:47 <TD> for what?
+16:48:06 <gavinandresen> I actually sketched out some ideas (on paper) a week or two ago.  Bundle it all up in an OP_EVAL-like opcode that was a re-defined OP_NOP and you get a non-hard-forking brand-spanking-new scripting language
+16:48:32 <TD> i meant, what are the end-user applications that would become possible with the new capabilities
+16:48:38 <gavinandresen> ECC opcodes? I was thinking about how to tie a bitcoin payment to the disclosure of an encryption key
+16:49:04 <sipa> gavinandresen: if I'd rewrite Hal's code to be an exact copy of OpenSSL's ECDSA verification code, with the a*B+c*G operation replaced with a secp256k1-specific version (so it could be unit tested to be identical to OpenSSL's generic version)... would that make you trust it?
+16:49:08 <gavinandresen> .... so you could pay somebody to store data for you
+16:49:24 <TD> how does it work?
+16:49:38 <gavinandresen> sipa: a big-ass comment before all the ECC math explaining what it is doing and why it was faster would help me trust it.
+16:49:44 <TD> i mean, you can already pay people to store data
+16:49:56 <gavinandresen> sipa: but I still think that kind of low-level optimization would ideally be part of OpenSSL.
+16:50:43 <gavinandresen> TD:  the idea was Alice gives Sam some data to store, under a key.  Bob comes along later and wants to pay Sam for the data, but Bob and Sam don't trust each other....
+16:51:30 <TD> so the money only moves if the key is correct?
+16:51:42 <gavinandresen> Right.  Shared key, blah blah blah...
+16:52:15 <gavinandresen> Don't push me on the details, I got myself deep down a rabbit hole thinking about it.
+16:52:59 <gavinandresen> Anyway, Sam spending the funds would reveal his half of the key, letting Bob decrypt the data
+16:54:32 <jgarzik> chain-verf: spend block @ 170000
+16:54:32 <TD> yeah i'm not sure a bitcoin tx is the right place to do that, given that checking the decryption is "correct" can be rather complicated (you'd have to try and parse the output to ensure it's really a PDF or JPEG or whatever)
+16:54:32 <jgarzik>  5820 jgarzik   20   0 1553m 1.4g 2208 R 98.6 37.3   2005:38 memcheck-amd64-
+16:54:36 <jgarzik> still alive!
+16:54:58 <johngriffith23> The logs for this channel are flaking out.
+16:55:03 <TD> right. time to head out for the evening.
+16:56:41 <johngriffith23> http://bitcoinstats.com/irc/bitcoin-dev/logs/2012/12/08 Do you guys own this?
+16:57:22 <sipa> ha, everything is duplicated?
+16:57:31 <sipa> i don't know who manages those logs
+16:57:33 <gavinandresen> It was duplicated 3 or 4 times a couple of days ago
+16:58:26 <nanotube> it's whoever runs the logbot, and i don't recall who that is... maybe doublec?
+17:05:16 <phantomcircuit> gavinandresen, what part of the original codebase isn't a hack? :P
+17:07:06 <johngriffith23> We have retards who still can't get the synced with the network. Sigh...
+17:11:49 <jgarzik> amusing that MPOE-PR added himself to the end: http://polimedia.us/trilema/2012/the-bitcoin-drama-timeline/
+17:11:57 <jgarzik> but hey, honesty++
+17:23:27 <etotheipi_> I've brought this up before, but I don't remember the response:  is there any inclination for Bitcoin-Qt to support tx comments and address comments, separately?
+17:23:47 <etotheipi_> the reason I ask, is that the "label=" and "message=" fields in the URI spec seem to accommodate this perfectly
+17:24:09 <etotheipi_> and it fits perfectly into Armory (which separates out the two, already), but is otherwise just redundant and confusing right now
+17:25:21 <etotheipi_> ("label" would be stored with the address, and "message" would be stored with the tx... thus you'd see "label" when viewing your address book, or see "message" when viewing your tx history)
+17:25:54 <sipa> internally, transactions have comments
+17:25:59 <sipa> at least in the wx GUI
+17:26:13 <sipa> but i don't think the Qt GUI ever shows them
+17:27:24 <etotheipi_> hmm
+17:27:54 <etotheipi_> at the moment, I'm annoyed because I've had to "nerf" that feature by just concatenating "%s: %s" % (label,msg) into the label field
+17:27:57 <zeks2> Would someone setup for me on my server pushpool or bitcoind?
+17:28:31 <etotheipi_> ... because it sounded like "message" was just going to be ignored by Bitcoin-Qt
+17:29:04 <wumpus> sipa: how to set / get at them?
+17:29:57 <wumpus> can't remember ever seeing support for storing comments with transactions, even posted on the mailing list about it once, it would be pretty useful
+17:30:21 <sipa> no idea; check how sendtoaddress does it>
+17:33:21 <etotheipi_> sipa: how much effort do you think it would be to accommodate that?  i.e. saving and showing tx comments, and changing URI-handling to accommodate?
+17:33:39 * sipa looks at wumpus 
+17:35:51 <wumpus> I don't think it's too much work, do you plan on doing it?
+17:36:25 <sipa> i prefer not to touch GUI code if at all possible
+17:37:17 <wumpus> seems the comment is stored in "comment" in tx.mapValue
+17:38:38 <wumpus> it's possible to view that field in the gui in the transaction details
+17:40:21 <gmaxwell> sipa: there are some people in your test build thread posting long file sync / reindex times of 2-3 hours.  I wonder if they're really syncing from the network in those tests.
+17:45:21 <wumpus> etotheipi_: I've created an issue for it just in case: https://github.com/bitcoin/bitcoin/issues/2086, I cannot guarantee getting around to implementing it any time soon
+17:46:06 <fiesh> sipa: do you have any idea if the HD-wallet approach will be in 0.8?
+17:47:33 <sipa> fiesh: can't guarantee that
+17:48:06 <fiesh> sipa: ok, thanks
+18:04:57 <etotheipi_> wumpus: I would already be using it if it weren't for the Bitcoin-Qt behavior
+18:05:39 <wumpus> why? what prevents you from using it?
+18:05:45 <etotheipi_> instead, I've had to add extra complexity to my handling of the URIs, and removed the distinction between "label" and "field" entirely
+18:06:07 <etotheipi_> because if I use it the way that makes more sense for Armory, data is lost if the person clicking the link is using Bitcoin-Qt
+18:06:29 <wumpus> doesn't the BIP specify how the fields should be used?
+18:06:49 <etotheipi_> the message field is ignored, so Armory can't use that field if it wants that information to not be lost on Bitcoin-Qt users
+18:06:54 <etotheipi_> wumpus: not exactly
+18:07:32 <wumpus> the message is indeed a per-transaction message, the label is per-address
+18:08:07 <etotheipi_> yes, but Bitcoin-Qt doesn't even save the message field
+18:08:18 <etotheipi_> (at least that's what I remember from conversations in the past)
+18:08:28 <wumpus> I know, but that shouldn't prevent you from implementing it fully
+18:08:43 <wumpus> this is what the BIP says
+18:08:44 <wumpus> label: Label for that address (e.g. name of receiver) 
+18:08:52 <etotheipi_> wumpus: it means that I can't *use* the message field unless I know that the receiving user is an Armory user
+18:08:56 <wumpus> message: message that describes the transaction to the user (see examples below) 
+18:09:01 <wumpus> so it's pretty clear
+18:09:01 <etotheipi_> it is implemented though
+18:09:42 <etotheipi_> what armory would otherwise put into "label" and "message" fields, needs to be concatenated all into the "label" just so the data isn't lost when the clicking user is Bitcoin-Qt
+18:13:01 <etotheipi_> ...which also means that if the other person is using Armory, they don't get the benefit of the message field at all
+18:13:58 <wumpus> well, get someone to implement it for bitcoin-qt, it's not that we're against it, just very limited in development time right now
+18:14:20 <etotheipi_> wumpus: understood...
+18:14:39 <etotheipi_> the first step is making sure everyone agrees how it should be used and that it SHOULD be implemented
+18:16:48 <wumpus> yes, I think we agree about that
+18:37:09 <sipa> gavinandresen: somewhat more readable already?
+19:48:05 <davout> sipa: i have a couple questions regarding all the improvements you made with ultraprune since 0.7ish, have a minute ?
+19:49:29 <davout> basically, from what i understand, the performance downloading/verifying the chain is vastly improved by ultraprune (and probably some other stuff i'm unaware of)
+19:50:00 <davout> i'm wondering about the improvements in scalabillity with very large wallets
+19:50:14 <sipa> nothing changed wrt. wallets
+19:50:19 <davout> aw
+19:50:44 <davout> instawallet's wallet approaches 2gb and the client now takes almost an hour just to start up
+19:50:54 <sipa> wow :S
+19:51:24 <davout> yeah, as you say :)
+19:51:27 <sipa> the wallet code is problematic because it lacks many indexes and precomputed values, so it requires a linear scan over all transactions in it for many operations
+19:51:50 <davout> yea, i figured something like that would be part of the causes
+19:51:58 <sipa> thatś certainly something that needs improvement, but it's entirely independent from the block validation mechanism
+19:52:07 <davout> instawallet is getting slightly slower everyday
+19:52:14 <davout> ok i see
+19:52:28 <davout> i guess i'll have to put my bitcoind cloud idea into practice :)
+19:53:06 <davout> have multiple instances of bitcoind with much smaller wallets, and track, for each instawallet, the bitcoind it belongs to
+19:53:22 <sipa> that doesn't sound too hard
+19:53:29 <davout> but this solution is so ugly it makes me want to vomit
+19:53:31 <davout> :)
+19:53:48 <sipa> it certainly sounds unnecessary, but improving wallet performance has not bee a priority for me
+19:53:58 <davout> because first of all, i'll have to keep the obese wallet anyway for old wallets
+19:54:14 <davout> and secondly because managing cold-storage and backups are going to be a nightmare
+19:54:33 <davout> not even speaking of how funds will be sent
+19:55:09 <davout> but at least, what you tell me is very reassuring
+19:55:16 <davout> there is room for improvement :D
+19:56:04 <davout> anyway, thank you so much for all the work you've been doing on ultraprune et al.
+19:56:09 <davout> (and sorry for atlas XD)
+19:56:14 <sipa> ?
+19:56:20 <davout> nvm
+19:56:36 <sipa> sure... it's quite ridiculous that just to compute the balance of the wallet, we need to scan all transactions :S
+19:57:24 <ThomasV_> sipa: does that mean you're going to embrace the electrum model?
+19:58:02 <sipa> ThomasV_: if you mean clients that are not network nodes... hell no
+19:58:04 <ThomasV_> I mean, to have an address index
+19:58:43 <sipa> ThomasV_: by scanning all transactions i mean scanning all wallet transactions
+19:58:52 <sipa> not scanning the block chain
+19:59:03 <ThomasV_> oh ok
+19:59:12 <davout> lol
+20:01:57 <ThomasV_> instawallet uses a single bitcoind wallet?
+20:12:47 <davout> ThomasV_: yes
+20:28:54 <jgarzik> chain-verf: spend block @ 180000
+20:28:55 <jgarzik> 5820 jgarzik   20   0 1586m 1.5g 2208 R 98.6 38.1   2218:21 memcheck-amd64-
+20:29:00 <jgarzik> might survive to 210k
+20:32:48 * jgarzik watches sipa do all the hard work for halcode...
+20:32:55 <jgarzik> ...after which, I'll import into libccoin
+20:34:47 <sipa> haha
+20:35:21 <sipa> hal suggested another minor improvement, but i doubt it will give more than 1% speed gain
+20:38:44 <jgarzik> sipa: it is inevitable that the improvement will be implemented, then ;)
+20:39:45 <sipa> obviously!
+20:41:36 <amiller> etotheipi_, sipa, i'm still hoping to revisit our conversation from a couple weeks ago about different the different forms of utxo commitment
+20:42:16 <etotheipi_> amiller: I am too... at some point :)
+20:42:26 <sipa> poke m
+20:43:05 <etotheipi_> I'm just swamped with stuff, and enough Armory priorities to prevent me from branching off too widely right now
+20:43:49 <amiller> mostly i'm pinging because i think i got you to understand things from my point of view last time and i'm hoping to figure out the rights words to use to preserve that
+20:44:27 <etotheipi_> amiller: I think sipa and I determined that all 3 of us are solving three different (but related problems)
+20:44:56 <etotheipi_> I think sipa just wanted pruning, I wanted a UTXO set indexed by owner address, and you wanted lite-node-with-full-validation
+20:45:42 <amiller> that sounds right
+20:46:20 <amiller> in terms of overlapping features then, my lite-node-with-full-validation also included a UTXO-indexed-by-owner
+20:46:24 <etotheipi_> your lite-node-with-full-val was an interesting concept, and our last conversation made more sense when I understood what we were talking about
+20:46:35 <sipa> well, i want a fully validating node to be able to bootstrap with SPV trust while only needing to download UTXO data
+20:47:13 <etotheipi_> but it sounded like we were never going to agree on the underlying structure until implementations exist that could be compared directly
+20:47:38 <amiller> well if we have three different sets of goals then we won't be able to agree on how to compare candidate implementations
+20:47:41 <etotheipi_> (in which case, you're winning by having something that looks like an implementation...)
+20:47:43 <amiller> maybe we can express this with a feature matrix or something?
+20:47:56 <etotheipi_> amiller: each goal is a superset of the previous goal
+20:48:04 <etotheipi_> if I understood coorectly
+20:48:26 <etotheipi_> my address-indexed structure can't exist without also implementing the simply-pruned UTXO tree
+20:48:37 <jgarzik> I want to create a fully validating, block serving node that keeps nothing in memory (but does mmap data files)
+20:48:37 <sipa> sure it can
+20:48:57 <amiller> jgarzik, how about a full-validating node that requires nothing on disk OR on memory?
+20:49:00 <etotheipi_> and yours would include mine by default
+20:49:17 <etotheipi_> jgarzik: I hope you're ready to stick to linux/osx then
+20:49:38 <etotheipi_> I tried updating my blockchain utilities in Armory to use mmap, and it was a disaster on windows
+20:49:48 <etotheipi_> worked wonderfully on linux, though
+20:49:52 <jgarzik> ;p
+20:50:08 <etotheipi_> or maybe I was just doing it wrong...
+20:50:51 <sipa> lwhat was hard on windows?
+20:50:56 <etotheipi_> I hope I never have to interact with windows.h or LPCTSTR or LPWSTR objects ever again
+20:51:37 <jgarzik> I know mmap works on Windows.  Just don't know how _well_ it works.  Plenty of big apps do use mmap on Windows.
+20:51:40 <etotheipi_> sipa: "mmap" on windows (MapOfFileView) felt like a hack... it was extremely poorly documented, required all the windows.h stuff, and in the end it was ridiculously slow
+20:51:46 <jgarzik> big iron databases etc.
+20:52:24 <etotheipi_> and I was occasionally getting mysterious crashes... though I'm sure that can be fixed if you figure out the windows.h stuff
+20:53:58 <amiller> etotheipi_, okay well it can wait until later to figure out what kind of comparisons/evaluations to do, 'full-validation-lite-node' is i think what i needed, i'm confident i can use that in the future and be synchronized with you :p
+20:54:28 * amiller sets reminder at two week intervals
+20:54:42 <etotheipi_> amiller: I would really like to take this up at a time when I am able to start doing some kind of implementation
+20:55:02 <etotheipi_> but I'm afraid that might be a while, and the discussion shouldn't be skipped just because *I* am busy
+20:55:23 <sipa> i don't expect to have time for any of this soon either
+20:55:35 <amiller> me neither
+20:55:39 <etotheipi_> lol
+20:56:13 <sipa> so: meeting adjourned; implementations delayd until further notice?
+20:56:13 <etotheipi_> in terms of priorities -- I think Bitcoin needs at least a SPV-space-but-full-node-security solution
+20:56:27 <sipa> etotheipi_: that's trivial
+20:56:29 <etotheipi_> but we have a year plus before it needs to happen
+20:56:39 <etotheipi_> *needs*
+20:56:43 <sipa> the problem is not needing to download the full chain
+20:56:51 <amiller> meeting adjourned, but to clarify, implementations + specifications are both delayed until further notice
+20:57:12 <amiller> we may make progress at some later point if i'm available for implementation and the two of you are available for spec/objectives/validation negotiation
+20:57:25 <amiller> or if we can trick someone else into implementing this stuff
+20:57:42 <sipa> but just so you know: latest multi-threaded script validation code verifies the entire chain in 15 minutes here
+20:57:58 <etotheipi_> sipa: I don't understand...
+20:58:24 <etotheipi_> "that's trivial"...?  what is?
+20:58:49 <sipa> if i just delete blocks in the current implementation, we're there
+20:59:01 <sipa> it still needs to download and process the entire history
+20:59:10 <sipa> but it doesn't need to store it
+20:59:23 <etotheipi_> sipa: oh, when I said "space" I meant "download"
+20:59:34 <etotheipi_> or rather, implied, the amount of data needed to download
+20:59:40 <sipa> i consider downloading a small problem :)
+20:59:52 <etotheipi_> I thought you were just about to tell me you already had a trivial solution to replace the meta-chain idea
+20:59:53 <etotheipi_> :)
+21:00:20 <sipa> people download multi-gigabyte files all the time already
+21:00:54 <etotheipi_> sipa: but it's going to more than "multi-gigabyte" in a few years....  and I think this solution will be *needed* by then
+21:01:08 <etotheipi_> but for now the ecosystem is surviving with the stress of current req'ts of full nodes
+21:01:15 <sipa> depends on the economic landscape
+21:01:49 <etotheipi_> sipa: worst case, blockchain accumulates 144 MB per day...
+21:01:50 <sipa> if by then every consumer is on SPV, and the nrcessary full node infrastructure exists and sustains the network, there's not really a problem
+21:02:56 <sipa> still, i would certainly like to have fully validating nodes just bootstrap from utxo sets
+21:03:08 <etotheipi_> sipa: agreed
+21:03:34 <amiller> (or bootstrap just from a header)
+21:03:35 <etotheipi_> I think that's my license to push this off for a while... it's a problem worth solving... but it's not a real problem for a while
+21:04:01 <amiller> is there any sort of forecast metric you'd use to notice when it's going to become a problem
+21:04:26 <etotheipi_> amiller: probably blockchain size relative to standard hard-drive size and or download speeds
+21:04:28 <amiller> like if your prediction is a few years, what kind of thing would shorten that
+21:04:40 <amiller> ok
+21:04:48 <etotheipi_> unfortunately, one of my biggest donors just contacted me
+21:04:59 <etotheipi_> complaining that he *can't* run a full node anymore
+21:05:08 <etotheipi_> he's in some place in the world where internet is shitty\
+21:05:22 <etotheipi_> and it would cost like $100 in pre-paid internet cards to download it
+21:05:47 <etotheipi_> and then synchronizing every day would pretty much prevent him from ever using it
+21:06:20 <Luke-Jr> ouch
+21:07:00 <amiller> how much would it cost to mail a usb drive to him every day?
+21:07:10 <etotheipi_> haha
+21:09:15 <sipa> ;;bc,blocks
+21:09:15 <gribble> 211556
+21:09:53 <etotheipi_> although it would be reasonable to mail him a DVD with blk0001.dat and blk0002.dat
+21:10:18 <etotheipi_> that way each rebuild requires 4GB less
+21:10:26 <sipa> better start working on a compact blockchain format :)
+21:10:26 <amiller> a micro sd card full of daily blockchain patches would be cheap in the post :p
+21:10:39 <amiller> you could have three of them and circulate them
+21:11:12 <etotheipi_> amiller: it'd be like blockchain-netflix
+21:11:19 <etotheipi_> blockflix?
+21:11:29 <amiller> coinflix
+21:12:30 <amiller> i imagine any place that has really bad internet also has a flaky postal service but who knows
+21:22:24 <sipa> amiller: "excellent survey of drama and scams" sounds... really sad
+21:31:42 <nym> heya, i'm trying to integrate my django webapp, howdoyoubuybitcoins.com with bitcoin / webs of trust
+21:31:55 <nym> any suggested reads / codebases?
+22:00:05 <slush> "TD: a raspberry pi has half a gig of ram and costs $35"
+22:00:32 <slush> TD: If you can build bitcoin wallet from raspberry, then you are probably not the target audience
+22:00:59 <slush> there are other reasons than cost. Obviously you're not taking your PC every day to your office, although they're much cheaper than notebooks
+22:02:34 <slush> also, you can build standalone raspi+display and run standalone/SPV bitcoin client there, but you're obviously geek, not common user
+22:04:47 <amiller> nym, you may be interested in joining #bitcoin-wot and reading the info on http://bitcoin-otc.com/
+22:05:44 <sipa> slush: i think TD was simply saying that hardware like the Pi is enough, and not expensive
+22:06:03 <slush> sipa: by performance - yes. By format - definitely not
+22:06:28 <sipa> sure, but it also has a lot of things you don't need (like the ability to play 1080p video...)
+22:06:38 <slush> do TD really think that common user will keep raspberry in his pocket, to pay with it?
+22:06:55 <slush> of course. the platform we
+22:07:05 <slush> we're going to use is just a bit cheaper ARM processor
+22:18:44 <slush> btw Raspberry is, as a platform, pretty big fail.
+22:19:04 <sipa> how do you mean?
+22:19:12 <slush> I expected it's solid piece of hw, but I changed my mind after my experience with designing the wallet
+22:19:16 <sipa> it's a nice toy gor geek :p
+22:19:24 <sipa> *for
+22:19:51 <slush> SD card outside the credit card format - I already broke one card.
+22:20:01 <sipa> haha
+22:20:03 <slush> two serial ports on the same pinout
+22:20:08 <sipa> you get what you pay for, i guess :)
+22:20:20 <slush> I really didn't get that "two serial ports" feature
+22:20:36 <slush> missing USB client mode, because one of required pins was used for ethernet
+22:21:07 <jgarzik> chain-verf still at 180k blocks / 1.5G RAM
+22:21:17 * jgarzik thinks this test will stretch into next week
+22:21:42 <slush> "official" language for Rpi is python. wiringPi, "official" library for manipulating with hardware, has extremely buggy binding for python
+22:22:08 <slush> like we didn't get SPI interface working
+22:22:19 <slush> should I continue?
+22:22:32 <sipa> no need :p
+22:22:33 <slush> Yes, Rpi is nice geeky toy
+22:22:41 <slush> but not really usable for hardware hacking
+22:22:44 <sipa> i have one, but i haven't turned it on actually :S
+22:22:52 <slush> :)
+22:23:10 <slush> oh, I forgot, missing ADC
+22:23:15 <slush> that was facepalm
+22:26:52 <zeks2> What you guys think about BFL BitForce Single 'SC' , scam or no ?
+22:28:50 <jgarzik> impossible to know before March 2013. clear answer after March 2013.  the rest is offtopic for #bitcoindev.
+22:29:00 <jgarzik> please keep on #bitcoin
+22:29:52 <zeks2> ok sorry
+22:36:37 <sipa> jgarzik: what's that about MPOE-PR?
+22:37:25 <jgarzik> sipa: He added himself to the end of his own post, http://polimedia.us/trilema/2012/the-bitcoin-drama-timeline/
+22:37:32 <jgarzik> in response to reddit comments that he should
+22:38:36 <sipa> ah, he made that site?
+22:38:55 <sipa> i'm not following
+22:40:05 <sipa> who is MPOE-PR?
+22:40:45 <gmaxwell> Mircea Popescu
+22:41:21 <sipa> and he scammed people?
+22:42:19 <noagendamarket> pretty much
+22:58:55 <sipa> ;;bc,gen 1000000
+22:58:56 <gribble> use the 'genrate' command instead
+22:59:01 <sipa> ;;genrate 1000
+22:59:02 <gribble> The expected generation output, at 1000.0 Mhps, given difficulty of 3438908.96016, is 0.146242368181 BTC per day and 0.00609343200754 BTC per hour.
+23:01:16 <zeks2> and difficulty always grow up ?and stays same reward or ?
+23:01:50 <sipa> difficulty goes up/down along with mining power on the network
+23:02:02 <sipa> eward will be 25 BTC per block + fees, for the coming 4 years
+23:02:17 <sipa> and the rest of your questions will likely be answered without problems on #bitcoin
+23:04:36 <zeks2> ok
+23:08:56 <jgarzik> sipa: I haven't seen any claims that Mircea / MPOE scammed anybody.  He pasted the comment from Reddit verbatim, and the Reddit comment seems to accurately capture current sentiment ;p
+23:10:47 <davout> that sounds like something he'd do XD
+23:13:04 <jgarzik> the reddit comment (not written by mpoe): The only really amazing thing to me is that we haven’t seen this entry on the list:
+23:13:04 <jgarzik> “Shady ROMANIAN character opens up unregistered bitcoin options exchange (complete with HTML from 1993) on his personal website (which also hosts porn) and charges exorbitant fees just to join, while constantly accusing pretty much everyone else in the bitcoin community of being a scammer, and, along with his (possibly virtual) -PR lackey, acts like a loudmouthed douchebag … but apperantly scams no one.” (yet?)
+23:18:13 <gmaxwell> jgarzik: see https://bitcointalk.org/index.php?topic=121308.0 and related threads. MOPE was running a passthrough asset for gigamining. It's alleged the asset was unbacked. In any case its been delisted without reimbursing its holders. So at least theres your accusation.
+23:18:40 <gmaxwell> MP is ... really shady. I agree its remarkable that it hasn't gone pear shaped.

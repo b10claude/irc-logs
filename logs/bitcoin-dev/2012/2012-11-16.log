@@ -1,0 +1,610 @@
+00:09:30 <jgarzik> sipa: think about how small the requesting side of IBD is
+00:09:48 <jgarzik> sipa: and you're still looking at the kernel socket buffer (~128k) containing those requests
+00:10:42 <jgarzik> sipa: that's what the pullreq does -- decides not to read, when the send buffer is over some threshold (== kernel socket buffer full)
+00:11:24 <phantomcircuit> what's the purpose of the AddRef for CNode?
+00:15:53 <sipa> phantomcircuit: individual nodes are refcounted-locked, so there's no need for a lock on vNodes when processing a single node's io
+00:16:36 <phantomcircuit> wat
+00:18:41 <sipa> so threads can be busy working on one node, while another thread can modify the vNodes vector
+00:19:18 <sipa> without risking deleting that node while it's still being worked on
+00:22:08 <sipa> jgarzik: but why is the kernel buffer size (which is probably very application-specific) the optimal choice?
+00:22:19 <sipa> s/application/operating system/
+00:30:09 <phantomcircuit> fInbound
+00:30:20 <phantomcircuit> this seems to be a count of the number of inbound connections
+00:30:26 <sipa> where?
+00:30:29 <phantomcircuit> but it's not a static as i'd expect
+00:30:39 <phantomcircuit> each CNode in vNodes
+00:30:54 <phantomcircuit> it's incremented on each CNode when a connection inbound is accepted
+00:30:57 <sipa> fInBound is a bool, whether or not the connection to that node is inbound
+00:31:17 <phantomcircuit> oh right
+00:31:24 <phantomcircuit> sigh not reading codes right
+00:31:33 <phantomcircuit> should pay more attention :)
+00:32:40 <phantomcircuit> net.cpp:814 there seems to be a block of code that's in {} but where that isn't necessary
+00:32:43 <phantomcircuit> am i missing something
+00:34:05 <sipa> it encloses locking of cs_vNodes?
+00:34:23 <phantomcircuit> yeah
+00:34:37 <sipa> so it needs to be encloses?
+00:34:49 <sipa> or we'd keep the lock on  cs_vNodes forever
+00:35:02 <sipa> well, not forever, but longer than necessary
+00:35:20 <phantomcircuit> ah i see the lock gets released in the destructor
+00:35:23 <phantomcircuit> k got it
+00:35:35 <phantomcircuit> this is going to a process of me asking stupid questions
+00:50:30 <phantomcircuit> ok so 128 simultaneous block downloads is more than enough to peg bitcoind
+00:51:20 <phantomcircuit> but even totally cpu bound here it's only hitting 500 context switches/second
+00:51:46 <phantomcircuit> jgarzik, i doubt eliminated context switches will ahve much effect
+00:52:27 <jgarzik> phantomcircuit: not sure what you're referring to?
+00:52:44 <jgarzik> phantomcircuit: nothing is eliminating context switches...  some proposals might add some
+00:52:58 <phantomcircuit> the recv vs copy stuff
+00:54:32 <phantomcircuit> also i should note that with 120 concurrent HEAD (ie leveldb) nodes all on the same system with conventional hdds im already at block 16k
+00:57:28 <jgarzik> sipa: <shrug>  can add a "if (vSend.size() < 64k) FD_SET(read fd)" check if you'd like, though I don't see that it would make much difference.
+00:57:39 <jgarzik> sipa: socket buffer size is indeed OS-specific
+00:57:53 <jgarzik> sipa: >= 64k on all but ancient Windows
+00:58:03 <phantomcircuit> and changes on linux based on pressure
+00:58:35 <jgarzik> phantomcircuit: correct.  auto-tune
+00:59:41 <jgarzik> In general, if bitcoin is sending a lot of data to socket X, it does not have a big need to immediately read a lot of data from socket X.  And vice versa.
+00:59:46 <phantomcircuit> so with 128 connections absolutely hammering this 0.6.3 it's only getting to 500MiB resident memory
+01:01:55 <phantomcircuit> i can only assume 0.7.x would use even less
+01:02:31 <jgarzik> phantomcircuit: correct
+01:02:54 <phantomcircuit> so it seems to me that instead of trying to come up with a perfect solution for slot filling (hehe)
+01:03:04 <jgarzik> phantomcircuit: though certain commands can cause additional memory usage
+01:03:21 <phantomcircuit> instead a system which tries to keep a fuzzy count of how expensive connections are and then specify the maxconnections based on total "cost"
+01:03:29 <phantomcircuit> would be a better approach maybe
+01:04:07 <jgarzik> phantomcircuit: FWIW I'm not trying to solve your problem specifically.  And yes, that seems like a fair metric.
+01:05:06 <jgarzik> phantomcircuit: If you want to look at something, fill the memory pool.......
+01:05:13 <jgarzik> that's unbounded AFAIK
+01:05:45 <phantomcircuit> that's relatively easy to fix though :)
+01:05:49 <phantomcircuit> not as much fun
+01:06:01 <jgarzik> phantomcircuit: what's a good fix?  :)
+01:06:10 <jgarzik> How many is "too many"?  :)
+01:06:26 <phantomcircuit> limit the pool to the number that will fit in a block
+01:06:36 <phantomcircuit> throw away the least interesting transactions
+01:06:42 <phantomcircuit> obviously keeping ones that pay to self
+01:07:37 <phantomcircuit> ok so note to self
+01:07:58 <phantomcircuit> load average of 90 is enough to make the cfq scheduler start to screw up
+01:12:51 <phantomcircuit> ok well first step
+01:12:58 <phantomcircuit> reverse the banned and maxconnections check
+01:12:59 <phantomcircuit> heh
+01:16:28 <sipa> interesting: even with signature caching, ~ 1/2 of the time spent in CreateNewBlock is script validation
+01:18:21 <Luke-Jr> sipa: like the validity check, or is it doing verification when it builds the block too?
+01:18:44 <sipa> Luke-Jr: it does verification in both cases in current HEAD
+01:18:57 <Luke-Jr> ugly :<
+01:19:05 <sipa> at least one is redundant, but imho both are
+01:19:35 <sipa> i added some benchmarking code, and disabled script verification during creation (but not during validation):
+01:19:37 <Luke-Jr> sipa: I feel safer as a miner with the final check, though I suppose it's less important when BIP 23 proposals are merged
+01:19:59 <Luke-Jr> which I just rebased and addressed your/gavin's suggestions
+01:20:21 <sipa> CreateNewBlock(): 0.004052s creation time, 0.006538s check time
+01:20:34 <Luke-Jr> otoh, miners which don't mess with the block contents might skip proposing
+01:20:51 <sipa> for a 79kB block with 224 transactions
+01:23:25 <phantomcircuit> Sleep(10);
+01:23:27 <phantomcircuit> that's ms right
+01:23:38 <sipa> yes
+01:23:46 <sipa> very clear code
+01:23:56 <sipa> sleep(10): 10s; Sleep(10): 10ms
+01:24:01 <phantomcircuit> that's actually a long time
+01:24:12 <sipa> you have no patience
+01:24:21 <phantomcircuit> hehe
+01:25:06 <sipa> Luke-Jr: there is no way a transaction with a wrong script can enter the memory pool
+01:25:32 <sipa> Luke-Jr: there are cases where the mempool contains conflicting transactions, but that is checked in any way during block construction
+01:25:48 <sipa> the fact that its scripts are valid is a static boolean property of the transaction
+01:26:52 <Luke-Jr> sipa: perhaps.
+01:27:05 <Luke-Jr> sipa: but on the off-chance my memory flips a bit, I'd rather not lose $500 for it :P
+01:27:10 <sipa> ha
+01:27:13 <phantomcircuit> how does a blockchain re-org effect the memory pool?
+01:28:22 <sipa> phantomcircuit: disconnected transactions get considered for entering the mempool; reconnected transactions are removed
+01:31:08 <sipa> Luke-Jr: calculate the chance fora bitflip times the loss, and calculate how much the extra latency of createnewblock costs you in increased stale rates :)
+01:31:41 <sipa> 788 tx:
+01:31:43 <sipa> CreateNewBlock(): 0.012756s creation time, 0.055265s check time
+01:35:19 <phantomcircuit> 0-50k in 52 seconds
+01:37:05 <Luke-Jr> sipa: I don't wait on CreateNewBlock for block changes.
+01:37:19 <phantomcircuit> sipa, i believe reducing the sleep time from 10ms to 1ms will have a measurable impact over low latency connections
+01:37:32 <phantomcircuit> ie it wont matter for most people but for some people it will
+01:38:43 <sipa> Luke-Jr: ok, calculate the loss in *fees* because of the increased latency of CreateNewBlock, vs the cost*chance of a bitflip in the wrong place
+01:38:50 <sipa> Luke-Jr: i think it's still worth it :p
+01:39:03 <Luke-Jr> what fees?
+01:39:14 <gmaxwell> exactly.
+01:39:18 <phantomcircuit> actually my singular test showed a 7% speed up with 1ms sleep over a <1ms latency network
+01:39:48 <sipa> gmaxwell: exactly what?
+01:40:24 <stamit> exactly = giving you positive pats to think of him as a friend
+01:40:41 <gmaxwell> ah, you're arguing for not checking. meh.
+01:41:12 <Luke-Jr> sipa: anyhow, like I said, no argument from me when proposals are supported
+01:41:16 <phantomcircuit> is there already a map of the ip a node is connected with so i dont have to count multiple connections?
+01:41:18 <Luke-Jr> then you get the best of both
+01:41:20 <gmaxwell> sipa: that latency of GBT can be hidden by mining an empty block for the first call after a new block.
+01:41:51 <gmaxwell> sipa: all you lose is fees with very low odds and fees are currently non-existant.
+01:41:51 <sipa> gmaxwell: resulting in less fees
+01:42:29 <gmaxwell> You're probably right that a straight expected value analysis favors not checking.
+01:42:46 <gmaxwell> Though good thing we don't apply it generally, as there would be no rule enforcement. :P
+01:42:53 <phantomcircuit> he's technically right
+01:42:54 <sipa> haha
+01:42:57 <phantomcircuit> the best kind of right
+01:42:58 <Eliel> well, ideally, you shouldn't have any transactions to put in the block right after one is found :P
+01:43:02 <Luke-Jr> sipa: FWIW, I added the block check because we started to change the block assembly code.
+01:43:11 <Luke-Jr> sipa: the main idea is to avoid any new bugs from losing $
+01:43:34 <gmaxwell> The only time it really matters if GBT is fast is right after a new block on the network, any other time being slow and checking is prudent.
+01:43:36 <Luke-Jr> and that code is still in flux
+01:44:35 <sipa> Luke-Jr: assuming all transactions in the block come from the memory pool, I don't see how the crappiest block assembly code could result in an invalid block being accepted by a script-check-skipping validation step
+01:44:53 <gmaxwell> sipa: e.g. hit the maximum size and drop something.
+01:45:01 <gmaxwell> then you could end up with a failed dependency.
+01:45:06 <Luke-Jr> sipa: for example, putting a dependent transaction before one it depends on
+01:45:20 <sipa> Luke-Jr, gmaxwell: both your examples would be caught
+01:45:31 <sipa> i'm not arguing for removing the validation step
+01:45:34 <Luke-Jr> oh, script-check-skipping only
+01:45:41 <sipa> only for skipping the script validation in it
+01:45:42 <Luke-Jr> shrug
+01:45:57 <sipa> as that's what takes the majority of the tim
+01:45:57 <gmaxwell> yea, script check skipping only.. HM.
+01:46:22 <Luke-Jr> I'm not too worried about that.
+01:46:34 <gmaxwell> sipa: the bummer there is that you could have some bad memory (not just a cosmic ray) and attempt bad blocks the whole execution time.
+01:46:44 <Luke-Jr> …
+01:46:44 <gmaxwell> but I agree, not much of a bummer.
+01:47:05 <Luke-Jr> [01:14:47] <Luke-Jr> sipa: but on the off-chance my memory flips a bit, I'd rather not lose $500 for it :P
+01:47:06 <Luke-Jr> :p
+01:47:32 <stamit> ever heard of backups?
+01:47:37 <gmaxwell> Before relro it wasn't unheard of to have people with repeatable failures in gcc, etc. that were ram. Relro makes those less repeatable.
+01:47:50 * Luke-Jr facepalms
+01:48:10 <cjd> interesting
+01:48:13 <sipa> stamit: sure, keep mining on your block chain backup
+01:48:26 <sipa> godspeed to you and your miners
+01:48:42 <cjd> not sure I get how relro smooths it over but I never thought about bit flips during compilation
+01:49:12 <gmaxwell> sipa: I haven't looked back at the code tonight but how hard would it be to run the checkblock _After_ returning the result?
+01:49:28 <sipa> kinda hard
+01:49:34 <Luke-Jr> gmaxwell: pretty hard to send a JSON-RPC error at that point <.<
+01:49:44 <sipa> also, what's the point?
+01:50:22 <gmaxwell> Luke-Jr: who cares? it would spam the heck out of your logs. My sympathy for miners with bad ram who don't have log monitoring is much less than bad ram alone. But yea, if it's hard it's not worth it.
+01:50:51 <sipa> well, in any case: script validation during block construction can be safely disabled, imho
+01:51:19 <gmaxwell> considering the caching we do it's already partly disabled.
+01:51:26 * jgarzik wonders if there is any way to delete all the remote git[hub] branches not found in the local repo.
+01:51:37 <jgarzik> my jgarzik/bitcoin is getting craploaded
+01:51:41 <sipa> gmaxwell: you mean sig caching?
+01:51:46 <gmaxwell> Yes.
+01:52:02 <sipa> without sig caching, the createnewblock would take ages
+01:52:16 <sipa> *current
+01:52:36 <sipa> but *still*, the majority of the time seems to be spent in script validation
+01:53:44 <gmaxwell> I'm just saying the choice there is between incomplete validation and somewhat more incomplete validation. Also, if the concern is bitflips in the txn the only ones that would matter that we could currently cache are ones in the tx hashes themselves.
+01:53:59 <gmaxwell> checking the hashes against the memory pool again ought to be much faster than the scripts.
+01:55:31 <cjd> seems like anything handling money would use ECC ram anyway
+01:55:40 <gmaxwell> hahahah
+01:55:57 <sipa> cjd: sure, and dedicated hardware in locked cages
+01:56:02 <sipa> like linode provides
+01:56:05 <stamit> ah right, you want to check to see if the hashes are right and didn't get flipped by a cosmic ray
+01:56:06 <cjd> heh
+01:57:31 * sipa zZzZ
+01:57:41 <cjd> Maybe it's not realistic but if someone complained about bit flips I would tell them to use enterprise grade hardware...
+01:58:35 <gmaxwell> cjd: We need to endeavor to build systems which are robust against the real world, — which includes lossy users and lossy hardware. For something like mining I can buy a tradeoff that doesn't prefer double checking.
+01:58:55 <gmaxwell> cjd: but e.g. for transaction creation— which has little to no performance implications, it absolutely should double check.
+01:59:20 <cjd> indeed, for users you want to go the belt and suspenders route
+01:59:37 <cjd> mining pool ops theoretically know what they're doing
+02:00:03 <gmaxwell> Safty criticial systems often fill all their unused memory with jmps to the 'omg something went wrong, reboot and recover' code.. just in case the instruction pointer is corrupted.
+02:00:49 <cjd> mmm that's cute :)
+02:01:34 <gmaxwell> cjd: well it's not just that— if checkblock were somewhat faster then the expected loss from the delay would be lower than the expect loss from bitflips (which still happen on enterprise grade hardware, just less often)... but sadly it's not that fast.
+02:02:02 <cjd> reading over Illumos I saw a lot of "if this <thing that should never fail> fails, wait for <timeout> then try again"
+02:02:47 <gmaxwell> but the expected loss from only losing fees? well I think that bitflips might be worse than lost fees. So kinda a tossup. I don't want to encourage miners to do like luke does and mine empty blocks to hide bitcoin's latency.
+02:03:05 <gmaxwell> s/luke/luke and p2pool and god knows what else/
+02:03:40 <cjd> shouldn't ever happen in ecc ram, the only time I ever had ecc errors was running skype in kvm
+02:03:46 <gmaxwell> cjd: yea, the only problem with doing things like that is that it makes it harder to fully test the code.
+02:03:55 <cjd> indeed
+02:04:35 <gmaxwell> cjd: oh sure it does. your memory may be ecc but it's not like the whole cpu is double-computation and voting.
+02:04:55 <cjd> yeeap, was just about to say heh
+02:05:42 <cjd> could throw little 1's complements checksums on things, they're pretty fast
+02:07:20 <gmaxwell> Yea, we do that in big routers. add a one byte checksum to packet payload on ingress when the L1 CRC comes off.. and check it at egress. Catches crazy failures that other things don't catch even though every hop internally is ECC protected and memory is ecc protected.
+02:08:16 <cjd> you work on routers?
+02:08:19 <gmaxwell> and even with that, I've had router hardware with silent corruption. (bad flipflops driving memory in a buffer right before the check value was added!)
+02:08:40 <gmaxwell> Yes.
+02:09:00 <cjd> did you ever see my switching protocol?
+02:09:34 <gmaxwell> oh you're cjdns.
+02:09:43 * cjd hides
+02:10:03 <gmaxwell> I have, its a neat idea.
+02:10:08 <cjd> thanks
+02:10:37 <cjd> it works (amazingly enough).. the higher level stuff still has a few dropped crypto session bugs to work out
+02:19:04 <gmaxwell> cjd: have you looked at all into using your web of trust peering links as some method for clustering nodes to make it more sybil attack resistant. (as I understood your design, the DHT is mostly oblivious to the peering, so someone who just starts up a bunch of nodes behind one could attract a lot of the dht space and DOS attack)
+02:21:34 <cjd> yeap, the code is a warped DHT which prefers physically close connections (fewest hops)
+02:21:56 <cjd> so you can DoS your local area but far off nodes won't even consider you as a candidate to forward a packet to
+02:22:56 <cjd> That's not just security, it's because you really don't want to forward to china only because you don't know the final destination which might be just a few cities away
+02:27:27 <gmaxwell> Neat.
+02:30:15 * cjd waits for him to hit the limit
+02:32:30 <gmaxwell> cjd: sgornick☠  ?
+02:32:36 <gmaxwell> there we go.
+02:35:55 <cjd> oh I actually figured he'd hit a spam limit on one of the ops' irc client
+02:36:26 <cjd> anyway I suppose it's now no secret why I want to notarize things with really tiny proofs
+02:40:52 <gmaxwell> You could probably benefit from the merged identity mining stuff I've talked about before.
+02:44:28 <cjd> My first issue is the hash branch needs to be really tiny (obviously) and the second issue is I would be worried about having to make an agreement with a miner to get hashes signed.. on the other side of the coin, a lot of entries can fit in a hashtree so 1 per week will be fine at least as long as it doesn't get popular or some other tragity...
+02:45:23 <cjd> And of course I'd like to give something back since copying in base58 numbers is painful and the user can not make any sense of them to check that they are valid
+02:45:39 <cjd> valid == !mitm
+02:46:07 <gmaxwell> Does it really need to be that tiny? Presumably since they're costly to make you won't be flooded with them and you can remember them. (not that making them small is a bad idea)
+02:46:56 <gmaxwell> sgornick: are you the real sgornick? :P
+02:46:57 <cjd> lemme see if I can find my notes...
+02:47:11 <fdgdf> ;
+02:47:47 <gmaxwell> How insightful.
+02:51:33 <sgornick> <gmaxwell> sgornick: are you the real sgornick? :P  <--- Just authed.   There was an impersonator that came in on "sgornick^", but now I grouped that and a few others to my nick.
+02:53:22 <cjd> My original writeup was 148 bytes of content, a merkle branch and then a tx if it fits (if it doesn't fit in 1024 bytes then you have to ask for it by hash) then the merkle branch linking that back to the header merkle root and finally the block height (to speed up validation)
+02:54:52 <cjd> hmm I was figuring on the merkle nodes being 64 bytes but I guess they would only be 32 so there's some savings
+02:56:15 <cjd> "the response will
+02:56:15 <cjd> contain the Proof of Validity, abridged at the end of the Bitcoin transaction if necessary to
+02:56:16 <cjd> prevent the packet from growing larger than 1024 bytes"
+02:59:20 <D34TH> 1940
+03:02:26 <Luke-Jr> jgarzik: I notice you're going over pullreqs. I would especially appreciate if you have any suggestions on the connection-lost case of longpolling
+03:04:53 <jgarzik> Luke-Jr: getblocktemplate()'s str_type if-branch appears to access hashBestChain outside of locks?
+03:05:07 <jgarzik> Luke-Jr: will add a note in github so it's clear
+03:05:51 <Luke-Jr> jgarzik: it's inside cs_main
+03:05:54 <Luke-Jr> at that point
+03:06:17 <Luke-Jr> note this does not use the "unlocked" flag
+03:08:36 <jgarzik> ok
+03:12:50 <Luke-Jr> jgarzik: am I wrong? <.<
+03:13:22 * Luke-Jr was half expecting a "no, because <x>" response XD
+03:21:17 <amiller> hi cjd
+03:21:27 <amiller> i'm not sure what you're working on but i'm glad you're doing it :p
+03:21:57 <cjd> oh right, we met didn't we
+03:22:00 <Luke-Jr> lol
+03:22:09 <cjd> my memory is like that of a goldfish, I'm sorry
+03:22:50 <cjd> in simple terms it is as follows: http://en.wikipedia.org/wiki/Cjdns
+03:22:58 <cjd> as simple as can be written :S
+03:23:14 <amiller> no i know about #cjdns, i hope you'll stay on freenode rather than being on whatever that other server is
+03:23:25 <amiller> but it looks like you're writing a bitcoin client?
+03:23:33 <gmaxwell> god forbid dogfooding. :P
+03:23:53 <amiller> oh, is the other itself running over cjdns
+03:24:17 <cjd> there is one running on cjdns, I like it because the lag tells me how much I suck at programming
+03:24:42 <amiller> k
+03:24:56 <amiller> well that's legit i suppose :p
+03:25:08 <Luke-Jr> cjd: hmm, I seem to recall Bitcoin had some problems integrating with cjdns; are you planning to address that? :p
+03:25:37 <cjd> EFnet is where the flagship channel is but since the cjdns network irc was founded, not a lot of talk goes on there anymore
+03:25:56 <cjd> cjdns talks ipv6 through a TUN device, nothing too special there
+03:26:14 <cjd> if you can talk ipv6, you can talk with it
+03:26:17 * amiller idles #cjdns on freenode just in case
+03:26:27 <Luke-Jr> cjd: IIRC, the problem was that the IPv6-based address is just a shortcut for some longer-address resolution?
+03:26:34 <gmaxwell> That was the i2p issues.
+03:26:39 <Luke-Jr> ahj
+03:27:06 <cjd> well.. sort of but that's all internal... until it fails
+03:27:15 <cjd> you just see ipv6 addresses
+03:27:41 <gmaxwell> I think CJDNS's issue was that it uses a really enormous space, and it didn't really make sense to merge the address block absent more clear need. Other than accepting the addresses bitcoin doesn't need to do anything special for cjdns as it's not proxy based. (Ups and downs there...)
+03:28:19 <cjd> enormous space?
+03:28:52 <gmaxwell> cjd: doesn't cjdns use 100% of v6 link local or something like that?
+03:29:06 <cjd> oh yeah, every addr is a /128
+03:29:22 <cjd> thought for a second you meant memory :)
+03:29:50 <gmaxwell> I understood the reason with packing a pubkey in the address... but it makes cjdns a bit invasive to implement. E.g. it's not totally harmless if it goes nowhere.
+03:29:55 <amiller> you can probably pay a gpu-service to find partial hash collisions (we care a lot about partial hash collisions, fwiw) but i'm not sure what impact that has on the sybil resistance of cjdns
+03:30:32 <cjd> yeah, it's just double sha512 with point addition
+03:30:35 <amiller> e.g., the vanity address market
+03:31:14 <cjd> not double sha256 because I didn't want every miner turning their guns on it...
+03:31:34 <Diablo-D3> cjd: point addition?
+03:31:51 <amiller> cjd, yeah that'll stop 'em
+03:32:25 <cjd> Diablo-D3: it's the sha512 of the public key so you point add the pubkey and regular add the private key, it's the most efficient way to gen crypto keys fast
+03:32:45 <Diablo-D3> but... I can do that with a gpu
+03:34:02 <cjd> well you have to collide 128 bits to get someone's addr and even then you don't get to just jump in on their TCP streams, you get weird situations because there is key exchange and you don't have the same key
+03:34:38 <amiller> you can collide much less and still get placed near them in proximity
+03:35:23 <cjd> it doesn't really help that much to try to sybil the network, see above
+03:35:35 <cjd> (physical distance is more important than address distance)
+03:47:04 <phantomcircuit> sipa, https://github.com/pstratem/bitcoin/commit/746981ac453ecc843b980c2c149bc16bbe252791
+03:47:09 <phantomcircuit> so it's not a *great* start
+03:47:13 <phantomcircuit> but it kind of work
+03:47:33 <phantomcircuit> also has spelling mistakes and totally dump variable names
+04:16:58 <cjd> http://www.theregister.co.uk/2012/11/16/wordpress_to_accept_bitcoin/ <-- look what just rolled in on the rss feeder
+04:17:23 <phantomcircuit> cjd, you're several hours late
+04:17:25 <phantomcircuit> lol
+04:17:36 <cjd> hmm need a faster rss feeder
+04:24:30 <phantomcircuit> argh scrollback isn't working
+04:30:22 * jgarzik always misreads Hasimir as "Hashmir"
+04:30:29 <jgarzik> too much hash in bitcoin ;p
+04:32:26 <etotheipi_> slush: I apologize... your timing has been terrible, and my time this weekend is very limited
+04:32:39 <Hasimir> jgarzik, you're fixated
+04:33:23 <etotheipi_> slush: I'm on now for another 1-2 hours, and might be on in the morning (EST)
+04:33:47 <etotheipi_> slush: definitely not at 5:30am, though :)
+04:34:13 <etotheipi_> (that's GMT-5)
+05:33:34 <kreal> I remember a program similar to bitcoind that would output information about that network. What could this be?
+07:45:54 <Arnavion> I just started up a bitcoin-qt compiled from tip of tree, and it shows my wallet has 0 BTC in it
+07:46:10 <Arnavion> I recall this issue was mentioned here a few weeks ago. What was the fix?
+07:48:37 <kreal> hmm adding bitcoins to it ?
+07:48:57 <Arnavion> It's supposed to have ~1 BTC in it
+07:49:05 <Arnavion> The transactions do show up fine
+07:49:06 <kreal> copying in your saved wallet.dat in the directory?
+08:50:22 <thermoman> hi there
+08:50:36 <thermoman> 11/16/12 07:30:16 ThreadRPCServer method=move
+08:50:42 <thermoman> and then after this the client deadlocks
+08:50:48 <thermoman> i guess this is the known bug?
+08:50:51 <thermoman> 0.7.1
+09:00:56 <thermoman> when will 0.7.2 be made available?
+10:03:25 <thermoman> had to kill bitcoind, then recompiled with patch, restarted ... works fine now
+11:21:58 <sipa> ;;bc,halfreward
+11:21:59 <gribble> Estimated time of bitcoin block reward halving: Wed Nov 28 20:39:00 2012 | Time remaining: 1 week, 5 days, 17 hours, 30 minutes, and 0 seconds
+11:22:10 <senseless> wow, well before december
+11:22:33 <senseless> just in time for the asic manuf. to get a few 50/block rewards in before they ship ~
+11:22:56 <goodbtc> for testing purposes only
+11:27:41 <epscy> you think asics will ship before the reward halves?
+11:28:18 <sipa> i don't think so
+11:31:04 <epscy> me neither
+11:31:34 <epscy> it's a shame really, asics hitting before the halving would have been fun
+11:36:07 <xenland> Anyone care to speculate about value of Bitcoins upon pricing half? do you think its already altered its value or will it change its value after the halving
+11:37:16 <edcba> i think it will exchange at 1:100
+11:44:37 <epscy> xenland: I think there is a good thing that nothing will really change
+11:44:46 <epscy> at least not in the following few months
+11:45:39 <epscy> sorry good chance
+11:48:01 <epscy> if the price does move, i think we are equally likely to see a fall or an increase
+12:11:40 <_dr> xenland: it already has altered its value imho. it has been stable at around 6$ for months
+12:11:53 <senseless> price will slowly trend upward as more bitcoins go out of circulation
+12:12:00 <senseless> it wont be instant
+12:12:04 <_dr> then it went straight to 10-12$
+12:14:26 <epscy> senseless: not sure about that
+12:14:57 <epscy> i think most miners are hoarding a significant amount of the coin they get
+12:15:13 <epscy> so if you assume btc demand is stable
+12:15:20 <senseless> I'm not so sure about that
+12:15:26 <senseless> Judging from what i see on the forums
+12:15:43 <epscy> the question is what happens to the amount hoarded after the halving
+12:16:13 <epscy> senseless: well you may be right, it's difficult to prove either way
+12:17:27 <_dr> couldn't you use some sort of heuristic to guess the hoarded amount?
+12:17:35 <epscy> senseless: in a way it doesn't matter if the miners are hoarding or if whoever they sell to is hoarded
+12:17:42 <epscy> _dr: i was just thinking that
+12:17:59 <_dr> i mean, clearly coins that were sent from a pool address to a miner address and haven't been moved since can be assumed as hoarded
+12:18:10 <epscy> certainly if everyone who held btc tried to sell at once the price would crash
+12:18:40 <epscy> so there is some hoarding going on
+12:18:57 <epscy> _dr: i think days destroyed probably covers this
+12:19:10 <epscy> or is at least as good as we are likely to get
+12:19:38 <xenland> Interesting points
+12:58:30 <senseless> i think hoarding is different than keeping coins
+12:58:38 <senseless> By hoarding, i mean they never spend a dime
+12:58:51 <senseless> I'm sure there are people who leave their coins sit for a month or 2 before they buy something with them
+12:59:23 <senseless> I've got coins i'm holding now, but not for any particular reason. No reason to exchange them to USD, don't need to buy anything.. So..
+13:00:23 <senseless> I might buy some video cards with them once asics crash the price. This mosix vcl cluster platform sounds interesting.
+13:00:34 <sipa> jgarzik: nice pullreq-reducing tantrum :)
+13:02:05 <senseless> A hoarder might even buy additional coins just to take them out of circulation
+13:23:32 <edcba> wordpress will accept bitcoins ??
+15:52:17 <Arnavion> Just wanted to post that -salvagewallet worked for my problem yesterday (bitcoin-qt loaded transactions fine but showed 0 BTC balance)
+16:04:53 <thermoman> Arnavion: did you try berkeley db dump and reimport of wallet.dat before?
+16:05:16 <Arnavion> Uhh
+16:05:30 <Arnavion> No, I just tried -upgradewallet first
+16:05:44 <thermoman> oh, didn't know about -upgradewallet
+16:05:44 <Arnavion> I do have the wallet backed up if you want me to try
+16:06:00 <Arnavion> Well -upgradewallet didn't help
+16:06:33 <thermoman> try this:
+16:06:45 <thermoman> db4.8_dump wallet.dat > wallet.dump
+16:06:51 <thermoman> db4.8_load wallet.import < wallet.dump
+16:06:56 <thermoman> db4.8_dump wallet.import > wallet.dump2
+16:07:04 <thermoman> then check if both dumps are the same:
+16:07:09 <thermoman> md5sum wallet.dump*
+16:07:23 <thermoman> do *not* post contents from the dump files here!
+16:08:05 <thermoman> i once had problems with upgrading the client from an old version to 0.7 and was forced to dump and reimport the wallet.dat
+16:08:16 <thermoman> anything other i tried failed
+16:08:28 <Arnavion> Quick question before I do that: Where are the addresses in the address book stored?
+16:08:38 <sipa> wallet.dat
+16:08:38 <Arnavion> In wallet.dat?
+16:08:41 <Arnavion> Okay
+16:09:14 <thermoman> addr.dat is old (since 0.7) and can be safeley deleted
+16:09:25 <thermoman> it's now called peers.dat
+16:09:39 <Arnavion> Yeah, I lost those addresses
+16:09:46 <Arnavion> I also don't have db4.8_dump
+16:09:55 <sipa> losing addr.dat or peers.dat is not a problem
+16:10:03 <sipa> Arnavion: what os?
+16:10:14 <Arnavion> opensuse tumbleweed
+16:10:17 <Arnavion> 64-bit
+16:10:27 <sipa> no idea in that case
+16:10:31 <Arnavion> Checking my bdb package to see the binaries, one sec
+16:10:40 <thermoman> Arnavion: zypper se db4
+16:11:37 <thermoman> debian package name is db4.8-util
+16:11:41 <Arnavion> Ah okay, it's just db_dump etc.
+16:11:45 <Arnavion> without the 4.8
+16:11:56 <thermoman> what version is it?
+16:11:59 <Arnavion> 4.8
+16:12:02 <thermoman> ok
+16:12:25 <thermoman> after dump/import the wallet was some megabytes smaller as before
+16:12:37 <thermoman> in my case with the upgrade from 0.3.24 to 0.7
+16:13:09 <thermoman> sipa: did you see that we came across the "move = deadlock" issue this morning? :)
+16:13:44 <thermoman> saw this issue some days ago and asked an developer at our company if he uses "move"
+16:14:06 <thermoman> he said yes ... then this morning the deadlock struck us
+16:14:13 <Diablo-D3> move what?
+16:14:23 <thermoman> Diablo-D3: https://github.com/bitcoin/bitcoin/pull/2009
+16:14:31 <thermoman> Prevent RPC 'move' from deadlocking
+16:14:32 <Arnavion> Oh dear
+16:14:38 <Arnavion> I lost my wallet.dat backup
+16:14:47 <thermoman> "lost"?
+16:14:51 <Diablo-D3> thermoman: ouch
+16:15:03 <Arnavion> I might have forgotten to copy it over from the dying drive it was on
+16:15:08 <Arnavion> :oops:
+16:15:10 <thermoman> :)
+16:15:22 <thermoman> i hope you destroyed the failing disk
+16:15:24 <Diablo-D3> then you didnt lose your backup, you didnt have one to begin with
+16:15:31 <Arnavion> Yes
+16:15:34 <Arnavion> Well it's only 1 BTC
+16:15:38 <thermoman> haha ok
+16:15:42 <thermoman> lemme check
+16:16:08 <Arnavion> The salvaged wallet.dat does have identical md5 before and after the import
+16:16:10 <thermoman> got a wallet with a bigger number of BTC here
+16:16:12 <Arnavion> if that matters
+16:16:46 <helo> make copies of everything right now
+16:16:49 <thermoman> Arnavion: then wallet.dat was obvious not corrupt?
+16:16:55 <Arnavion> It wasn't
+16:17:08 <Arnavion> Just bitcoin-qt refused to recognize any balance in it
+16:17:21 <sipa> thermoman: yes, i saw it
+16:17:49 <sipa> Arnavion: blockchain up to date?
+16:17:53 <Arnavion> Yes
+16:17:56 <sipa> Arnavion: tried -rescan ?
+16:18:00 <Arnavion> No
+16:18:08 <Arnavion> Oh wait
+16:18:12 <Arnavion> Yeah, I tried -rescan
+16:18:39 <thermoman> bye guys
+16:18:43 <thermoman> SIGWEEKEND received
+16:18:46 <thermoman> :)
+16:18:55 <Arnavion> bitcoin-qt did show all the transactions for addresses in the wallet
+16:19:05 <Arnavion> Only the balance itself was 0.0 BTC
+16:19:24 <Arnavion> Hmm
+16:19:36 <Arnavion> In the datadir, there's a wallet.1353080170.bak
+16:19:46 <Arnavion> Is that made by -salvagewallet before it salvages the wallet?
+16:21:19 <Arnavion> Timestamps suggest yes
+16:21:47 <Arnavion> thermoman: The md5's before and after import for the old wallet also match
+16:23:10 <sipa> salvagewallet only restores what it can
+16:23:21 <sipa> there's no guarantee all keysbare restored
+16:23:47 <Arnavion> Well I still have the pre-salvage wallet.dat
+16:24:01 <sipa> what is wrong with that?
+16:24:16 <sipa> anyway, have to go
+16:24:24 <Arnavion> Balance: 0.00 BTC Unconfirmed: 0.00 BTC
+16:24:27 <Arnavion> is what's wrong with it
+16:25:45 <Arnavion> I'll start 0.7.1 with a clean datadir except for the wallet.dat to see what happens
+16:26:05 <Arnavion> I have to go to work for now
+17:01:36 <DrHaribo> bitcoind 0.7 changelog says: 'gettransaction' responds for non-wallet TXs now.
+17:01:48 <DrHaribo> but it still gives me: error: {"code":-5,"message":"Invalid or non-wallet transaction id"}
+17:02:19 <DrHaribo> any ideas?
+17:08:08 <sipa> DrHaribo: which version?
+17:08:30 <DrHaribo> "version" : 70100
+17:08:41 <sipa> oh
+17:08:48 <sipa> you need getrawtransaction
+17:08:58 <sipa> for non -wallet txs
+17:09:09 <DrHaribo> ok.. typo in the changelog I guess
+17:10:42 <DrHaribo> thx
+17:49:36 <BitDev> hi all
+17:49:46 <BitDev> can some one help me
+17:50:26 <BitDev> in protocol there are "Variable length integer" - how its work?
+17:50:55 <BitDev> how can i know with size i must to use?
+17:53:41 <BitDev> is there some one here?
+17:54:11 <Guest14917> sipa: hah :)
+17:56:41 <BitDev> sipa hi
+17:56:56 <BitDev> can you help me with this simple question?
+17:58:30 <jgarzik> bASIC says to me: "Hello, we are excited to let you know that your order and payment has been processed.  Your shipping invoice has been printed and will be ready to go when your bASIC has been assembled and released from test."
+18:22:44 <senseless> jgarzik: when did you get that?
+18:22:56 <jgarzik> senseless: today
+18:23:30 <senseless> email?
+18:23:35 <senseless> oh
+18:23:37 <senseless> i thought
+18:23:44 <senseless> What is your order number?
+18:23:53 <jgarzik> 123456
+18:23:57 <senseless> zzz
+18:25:00 <gmaxwell> I'd be worried if my order number were 123456.
+18:25:11 <gmaxwell> cause thats the combination on my luggage!
+18:34:27 <jgarzik> hehe
+18:37:23 <Luke-Jr> gavinandresen: are those stable NACKs firm, or open to discussion?
+18:53:14 <gmaxwell> heh: https://bitcointalk.org/index.php?topic=119761.msg1312948#msg1312948
+19:03:46 <azazar> hello everyone. i'm not sure, but it seems, that someone is making fake bitcoins. i've added an issue to issue tracker https://github.com/bitcoin/bitcoin/issues/2020 . is it possible to spend those?
+19:06:36 <Diablo-D3> azazar: its not possible to _make_ them
+19:08:13 <azazar> so why it's in the blockchain?
+19:08:22 <Diablo-D3> because thats the actual transaction.
+19:08:52 <Diablo-D3> azazar: actually, thats probably your change address
+19:09:03 <Diablo-D3> block explorer cant tell the difference
+19:09:11 <Diablo-D3> lol
+19:09:20 <Diablo-D3> luke-jr just commented on that issue saying exactly that
+19:10:09 <azazar> i see. thanks
+19:11:10 <Luke-Jr> azazar: a lot of misinformation claims Bitcoin just counts balances, but it does in fact work with logical coins behind the scenes :p
+19:11:30 <Luke-Jr> any given transaction must consume preexisting coins in their entirety
+19:11:47 <Icoin> hi guys can someone tell me where the bitcoin logo is located in the src ?
+19:12:12 <Luke-Jr> src/qt/res/icons/bitcoin.ico
+19:12:42 <Icoin> ty luke
+19:12:42 <Luke-Jr> there's also some under share/pixmaps/
+19:35:58 <const_antine> hi, i have a question
+19:35:59 <const_antine> my client has been off for months and now it has ~29k blocks to catch up on
+19:36:02 <const_antine> can i create a new address and use it for transactions? will official client be able to let me receive and send bitcoin from the new address?
+19:38:36 <gmaxwell> const_antine: sure, you may not see the payments in your client until its in sync, but there is no need to wait.
+19:43:35 <const_antine> can i purge the old address to forgo sync-n?
+19:44:24 <const_antine> ~/.bitcoin has some binary files
+19:45:14 <const_antine> i wonder if i could just remove that entire directory to reset the wallet
+19:46:35 <BlueMatt> woo delayed flight...anyone have further comments on bloom filter stuff?
+19:47:35 <const_antine> apparently not...
+19:58:49 <jgarzik> BlueMatt: let's BIP it and merge it!
+19:59:06 <BlueMatt> jgarzik: working on it :)
+20:03:00 <jgarzik> BlueMatt: bip draft url?
+20:03:39 <BlueMatt> sipa/gmaxwell: I actually see little advantage to having a flag for only unspent outputs instead of all (because you are requesting per-block instead of set of all txn, nodes need to load the block from disk anyway (and the checking is so cheap...)) if one of you feel strongly though, it can be done...
+20:03:54 <BlueMatt> jgarzik: TD wrote up this, though it needs updated for the minor changes made recently: https://en.bitcoin.it/wiki/BIP_0037
+20:04:11 <devrandom> hi BlueMatt
+20:04:24 <BlueMatt> hey devrandom
+20:04:59 <devrandom> what's the current status of multisig coins?  I seem to remember that there was a BIP, but not sure about miner adoption
+20:05:31 <BlueMatt> devrandom: pretty easy to get mined, still not much use (due to lack of easy tools to do so)
+20:06:49 <devrandom> "easy" as in > 25% adoption? i.e. less than an hour to mine on average?
+20:07:29 <BlueMatt> sure
+20:07:32 <jgarzik> BlueMatt: It would be nice to have a section that explicitly summarizes the behavior changes to _existing_ messages, like "inv"
+20:07:45 <jgarzik> BlueMatt: "inv" behavior changes etc. are tucked in with the description of new commands
+20:08:14 <BlueMatt> jgarzik: ack
+20:08:34 <jgarzik> tnx
+20:08:59 <devrandom> BlueMatt: great, thank you
+20:09:40 <Luke-Jr> devrandom: note that only some multisigs are considered "standard" tho
+20:09:50 <Luke-Jr> IIRC 2-of-2 and 2-of-3
+20:09:53 <Luke-Jr> and 3-of-3
+20:11:16 <t7> is a 0 fee tx gonna go through
+20:11:34 <Luke-Jr> t7: maybe someday. if it's "standard".
+20:11:49 <t7> that was a strange scam
+20:12:13 <t7> oh it got confirmed :3
+20:12:54 <BlueMatt> sipa: changed filteradd max size to 520 bytes, am going to update the bip to say "Nodes which receive a filteradd message without an existing filter associated with the connection should create a new filter that is, at a minimum, able to provide a fp rate of .1% when 1000 elements are in the filter)
+20:12:59 <BlueMatt> s/)/"/
+20:24:35 <BlueMatt> ;;later tell jgarzik wait...TD's version already has that under "Extensions to existing messages"...I assume you missed the header there?
+20:24:37 <gribble> The operation succeeded.
+20:30:31 <etotheipi_> sipa: debug.log is filling up again... 280 MB since we last talked about (3 days ago?)
+20:30:36 <etotheipi_> restart Bitcoin-Qt multiple times
+20:53:45 <devrandom> Luke-Jr: got it
+20:54:08 <Luke-Jr> devrandom: ?
+21:06:10 <goodbtc> development add-on for btc: http://new.livestream.com/accounts/398160/events/1594566/player_pop_up
+21:10:22 <devrandom> Luke-Jr: I was confirming that I read your message re multisig limits
+21:34:21 <etotheipi_> sipa, gmaxwell, Luke-Jr: there appears to be a bug in Bitcoin-Qt (as far as I can tell)... I am definitely responding to multi-tx inv's with multi-tx getdata requests...
+21:34:48 <etotheipi_> If I respond with getdata(A; B; C), I get three responses:  tx:C, tx:C, tx:C
+21:35:31 <etotheipi_> I have hex dumps if you want to see them
+21:37:53 <ibno> will transactions with a message included (message OP_DROP) be rejected?
+21:39:14 <etotheipi_> sipa: gmaxwell: Luke-Jr:   here's the output from Armory, http://pastebin.com/2kCYXN6Z
+21:40:37 <jgarzik> etotheipi_: odd!
+21:41:24 <etotheipi_> jgarzik: I'm checking to see if there's anything in my code that could be causing that... but so far I'm not seeing it
+21:41:39 <etotheipi_> the getdata hexdump clearly shows all three hashes
+21:43:11 <jgarzik> etotheipi_: FWIW, a useful tool to help rule out your own bugs is wireshark's bitcoin dumper.  google for 'wireshark bitcoin'
+21:43:19 <jgarzik> not sure if http://www.wireshark.org/lists/wireshark-bugs/201106/msg00154.html is merged upstream yet
+21:44:35 <etotheipi_> jgarzik: yeah I've used wireshark before.  but I don't spend very much time dealing with networking, so I never figured it out
+21:44:56 <etotheipi_> (err... it's been a long time since I tried setting it up)
+21:50:37 <jgarzik> I heart corporate life.  </sarcasm>  Taking the yearly, mandatory "preventing workplace harassment", "avoiding bribery" and "corporate ethics" online JavaScript courses.
+21:51:00 <goodbtc> link?
+22:01:49 <forsetifox> Anyone playing with Project Niantic?
+22:02:10 <etotheipi_> jgarzik: oh, I didn't realize you were taking about a bitcoin-specific patch to wireshark
+22:02:14 <etotheipi_> I'll check that out...
+22:03:14 <jgarzik> Yes, wireshark has been patched to dump bitcoin-specific data structures seen on the wire
+22:04:12 <etotheipi_> but probably have to compile it myself to get the patch working, eh?
+22:15:38 <sipa> etotheipi_: which version of bitcoind?
+22:15:40 <jgarzik> etotheipi_: probably yes
+22:19:52 <BlueMatt> jgarzik it never got merged because it had a few issues and the original writer appeared to disapear
+22:25:04 <phantomcircuit> https://github.com/pstratem/bitcoin/commit/746981ac453ecc843b980c2c149bc16bbe252791
+22:25:21 <phantomcircuit> so this doesn't implement any of the more sophisticated checks (liek resource count)
+22:25:32 <phantomcircuit> but it's at least a (poorly coded) framework
+22:25:47 <phantomcircuit> like my variable naming conventions?
+22:25:58 * cjd looks
+22:27:45 <cjd> CNode *worstNode=vNodes[0]; pointer splat on the wrong side of the space :P
+22:28:26 <cjd> std::map<CAddress, int> aaaaaaa; <-- would be okayish if it has a comment explaining wtf it is
+22:29:04 <phantomcircuit> isn't it obvious? im counting connections
+22:29:06 <phantomcircuit> by ip
+22:29:07 <phantomcircuit> lol
+22:30:21 <cjd> not obvious fast enough
+22:30:36 * cjd has a short attention span so things have to become obvious quickly
+22:30:55 <phantomcircuit> same i guess i should give it a real name
+22:30:57 <phantomcircuit> nahhh
+22:31:22 <phantomcircuit> i did this in the middle of the night after like two days of not being able to sleep
+22:31:30 <cjd> I'm partial to mapOfConnectionCountsByAddress
+22:31:32 <phantomcircuit> so the fact that it works at all is impressive to me
+22:31:42 <cjd> it's a lot to type so I use ctrl+[cv]
+22:32:12 <phantomcircuit> i used all aaaaaaaa because i can just double click on it to replace with copypasta
+22:32:13 <phantomcircuit> heh
+22:32:46 <cjd> that's actually clever
+22:32:58 <cjd> btw you can do templates in C   https://github.com/cjdelisle/cjdns/blob/master/util/Map.h
+22:33:16 <phantomcircuit> oh god it's a preprocessor hack
+22:33:17 * phantomcircuit runs
+22:33:22 <cjd> here it is in action https://github.com/cjdelisle/cjdns/blob/master/util/test/Map_test.c
+22:33:40 <cjd> how can you argue with:  struct Map_OfLongsByInteger* map = Map_OfLongsByInteger_new(alloc);
+22:34:35 <sipa> phantomcircuit: use CNetAddr::GetGroup() to determine what netrange the address is in
+22:35:26 <phantomcircuit> returns a vector of unsigned chars?
+22:35:29 <sipa> so you can make a map<vector<unsigned char>, int> mapConnectionsPerRange
+22:35:31 <sipa> indeed
+22:35:34 <phantomcircuit> that's kind of weird return value but ok
+22:35:47 <sipa> agree, but the number of significant bits in it is variable
+22:36:06 <phantomcircuit> and the variable just turned into
+22:36:07 <phantomcircuit> mapOfConnectionCountsByAddressGroup
+22:37:15 <phantomcircuit> sipa, i guess
+22:37:38 * cjd approves
+22:37:49 <sipa> i'm not sure i like always kicking the "worst" connection
+22:38:05 <sipa> determinism can make things predictable
+22:38:51 <phantomcircuit> also the value for .GetGroup i feel like should be cached instead of constantly recalculated
+22:39:02 <phantomcircuit> but that's a micro optimization so uh forget about it
+22:39:02 <cjd> /topic 17:24 < sipa> determinism can make things predictable
+22:39:15 <sipa> cjd: haha, i know, captain obvious
+22:39:19 <cjd> :)
+22:39:22 <sipa> i should have added "for an attacker"
+22:39:29 <cjd> ahh indeed
+22:39:47 <phantomcircuit> sipa, eh well you'll notice that i have at least one check in there that's labeled  //this is probably a waste of time
+22:39:54 <phantomcircuit> so there is certainly room for improvement
+22:40:14 <phantomcircuit> the problem with a non deterministic kicking algorithm is that an attacker can just keep trying and will eventually get lucky
+22:43:15 <phantomcircuit> lol
+22:43:17 <phantomcircuit> fyi
+22:43:27 <phantomcircuit> to scan the entire bitcoin network requires ~40k packets/second
+22:44:05 <phantomcircuit> it's a good thing ovh doesn't care because most hosting providers would make you leave if you were sending ~3k SYN packets/second to the same port
+22:53:12 <phantomcircuit> ok pulled from upstream and made changes
+23:07:13 <sipa> amiller: you don't want to know why i just tweeted 'hehe'
+23:08:12 <gmaxwell> but now I do.
+23:08:16 <phantomcircuit> ditto
+23:10:26 <sipa> haha
+23:10:57 <sipa> ok, i was once playing with my irssi config, and tried mapping e-accent-grave to "say hehe"
+23:11:20 <sipa> it didn't work at the time, and somewhat later i switched to qwerty, which doesn't have that key
+23:11:53 <sipa> apparently it does when using putty on an azerty keyboard though
+23:12:07 <sipa> and twitter is via bitlbee in an irssi window...

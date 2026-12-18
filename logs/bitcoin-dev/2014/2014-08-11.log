@@ -1,0 +1,716 @@
+01:12:06 <BlueMatt> ahmed_: yep, thats me
+01:30:02 <ahmed_> BlueMatt: any advicr/help on starting my own ppa
+01:33:03 <BlueMatt> ahmed_: why?
+01:35:10 <ahmed_> BlueMatt: mainly just incase you stop coming out with new versions and because I have a personal copy of bitcoind with sn empty testnet to save me redownloading always so a ppa makes it easier for me
+01:35:19 <ahmed_> When spinning up vms
+01:35:55 <BlueMatt> meh, up until the latest release the ~bitcoin ppa has been up-to-date within a day or so of release
+01:36:19 <BlueMatt> and its officially supported, so that should continue to be the case
+01:36:31 <ahmed_> BlueMatt: yeah thats just one of  the reasons tho like I said
+01:36:33 <BlueMatt> ofc if you really want your own, just copy contrib/debian to debian and use standard debian release tools
+01:36:51 <ahmed_> Okay thanks :)
+01:37:11 <BlueMatt> ofc if you're doing this because you want your own, I highly recommend against a ppa (using launchpad) and suggest you run your own
+01:37:21 <BlueMatt> or make your own .deb via debuild and then scp it around
+01:37:34 <BlueMatt> because that would be much more secure than trusting launchpad's build infrastructure
+01:37:42 <ahmed_> Ahh not too bad of an idea
+01:37:49 <ahmed_> Much easier too
+01:38:10 <ahmed_> Thanks :)
+01:45:44 <Luke-Jr> did we break boost compat? why is https://gist.github.com/janx/10465121 telling people to build their own boost? :/
+01:47:52 <BlueMatt> maybe its useless?
+01:47:57 <BlueMatt> have you asked janx?
+01:50:54 <Luke-Jr> dunno who janx is :P
+04:20:25 <iwilcox> Sorry to repeat, but is there an obvious explanation for why higher mem use caused by higher checkblocks/checklevel should persist past the initial check?
+04:20:34 <iwilcox> http://0bin.net/paste/TJFBbprrUO7rPV8Y#iDuZBJa2KCD9FckfPhONUD2TBcfccgK+aoCg3CsSAs0
+04:21:53 <iwilcox> cb=200 ran into bad_alloc @~450s so might not be representative.  I'm just thinking that if it's cached, I wouldn't be triggering bad_allocs because bitcoind would just throw something out.
+04:23:32 <iwilcox> Maybe if I just let cb=25 run for hours it'd eventually climb to RSS ~500k anyway.
+04:24:45 <iwilcox> That was with addrindex but Amphibian got very similar numbers without: http://pastebin.ubuntu.com/8013660/
+04:25:24 <gmaxwell> iwilcox: wrt throw something out, absolutely not.
+04:27:20 <gmaxwell> iwilcox: basically all 'general computer' software is written assuming that the computer has infinite memory/swap. There may be _some_ facility for handling a failed allocation, but those code paths often don't work right— worse on many operating systems the system overcommits, allocations will be successful even if there isn't enough memory— and then only when you try to write to some of that allocation will the OS tell you (by ...
+04:27:26 <gmaxwell> ... killing the process)
+04:28:06 <Luke-Jr> (or killing another unrelated process)
+04:28:36 <gmaxwell> (the reason for overcommit is because there are many cases where a process may reasonably allocate a bunch of additional memory that it doesn't need, never write to it, and drop it later.  The canonical example being the whole extra copy of the current process when you fork() only to throw it out a moment later when you exec())
+04:28:59 <iwilcox> Sure.  Makes sense, overoptimistic of me :)
+04:30:28 <gmaxwell> (personally— having spent too much time working on codecs and realtime systems— I like to write software where the memory usage is determinstic, allocated all up front— so no surprises. Unfortunately, thats not compatible with the "safe C++" style that uses dynamically allocated container objects everywhere)
+04:30:56 <iwilcox> So what's the determining factor for a bitcoind instance?
+04:31:27 <gmaxwell> iwilcox: determining what factor?
+04:31:43 <iwilcox> Memory use doesn't just grow, unbounded.
+04:33:13 <iwilcox> bitcoind is stable at ~0.5G, but presumably if there's no inbuilt cap on use then it depends on some aspect of the chain or mempool or something.
+04:33:33 <gmaxwell> There is no cap though nothing that grows over time uses much memory.
+04:34:51 <gmaxwell> most of the usage is death by 100 cuts. Every thread uses an 8mb for stack plus some amount of per-thread heap thats allocated to it. A lot of this isn't mapped in until its used, but if its used once it doesn't get released.  At startup checkblocks checks the database in a very sound way by undoing a bunch of recent blocks and redoing them (like a reorg), it does this in memory to avoid writing anything to disk, this creates a memory ...
+04:34:57 <gmaxwell> ... usage peak, for some reason not all of this gets released (there may be some fragmentation contributing to that).
+04:35:41 <gmaxwell> now that we don't have huge per-peer buffers there really isn't a reason for bitcoind to be using a bunch of ram, just no one has successfully tracked down the main depynessnesses.
+04:37:08 <gmaxwell> Malloc profiling only explains about half the allocations, and a lot of what it does explain is things like the per-thread overheads which can be reduced with some amount of work. The unexplained parts are unclear.
+04:38:51 <iwilcox> OK, probably no easy gains then.  I'm just looking at this from the PoV of "how long can this hardware keep running a node", generally.
+04:40:55 <iwilcox> sipa said on bitcointalk "The primary reason for -checkblocks ... is preventing accidental disk corruption of the block chain file, which could result in rejecting the best chain."
+04:41:19 <iwilcox> How would that happen?  How would the check prevent that?
+04:41:40 <iwilcox> Just wondering what I'd be trading off by less thorough/less deep checks.
+05:28:53 <wumpus> iwilcox: during the checkblocks two CCoinsViewCaches grow to enormous size
+05:29:56 <wumpus> iwilcox: one of those is released immediately after, but the other (pcoinsTip) persists for a while, until it is flushed at some point, probably in WriteChainState
+05:30:15 <iwilcox> What triggers that flush?
+05:30:43 <wumpus> if (pcoinsTip->GetCacheSize() > nCoinCacheSize || (!IsInitialBlockDownload() && GetTimeMicros() > nLastWrite + 600*1000000))
+05:30:56 <wumpus> src/main.cpp, line 1869
+05:31:54 <iwilcox> So at least every 10m?
+05:33:00 <wumpus> anyhow the initial growth is what causes memory usage, this could be becuase lots of little records are being allocated, so the memory space gets fragmented, which makes it harder to return to the OS
+05:34:02 <wumpus> one solution would be to limit the size of a CCoinsViewCache w/ a mru cache, for example
+05:35:39 <wumpus> but I noticed it too, the coinsviewcache is what causes the large memory usage, after loading the block index only ~80MiB of heap is used, during the check it's ~500MiB, and afterwards about ~250
+05:37:44 <wumpus> so you can save a lot of memory on a stable node by reducing the checkblocks size
+05:38:17 <wumpus> on a node that is reindexing the ccoinsviewcache will never hit that size due to the regular flush
+05:42:36 <wumpus> nCoinsCacheSize is 5000, which is supposed to be a limit, the actual size that those monsters grow to is 77711 and 157546
+05:46:09 <iwilcox> So what's the risk introduced by tuning checkblocks down?  I don't quite grasp what sipa is saying in that quotation above.
+05:46:37 <wumpus> the 77k one is pCoinsTip, it will get a BatchWrite() at some point, which possibly will generate a very large leveldb batch (I haven't verified this, though)
+05:46:58 <iwilcox> A previous instance crashes out, trashes only recent blocks but <checkblocks, ...?
+05:50:14 <wumpus> a previous instance may not have processed recent blocks yet or updated the database for them
+05:53:37 <fr0sty> hey guys,  i have a question about bitcoin mining, can anyone help me out?
+05:54:03 <iwilcox> Try #bitcoin-mining, but start by asking the actual question!
+05:54:13 <fr0sty> thanks!
+05:58:18 <wumpus> cfields: I didn't do that yet; I've been mostly focused on the ccoinsviewcaches issue, so I don't need that level of type detail yet
+06:01:37 <sipa> iwilcox, wumpus, gmaxwell: the memory intensive part of checkblocks (level 3 and 4) are only done as far as the coin cache size allows
+06:02:15 <sipa> which is limited in terms of how many txid entries, not in bytes (it uses some fixed conversion rate between them)
+06:02:26 <wumpus> sipa: well the stages before that seem plenty memory intentive as well
+06:02:35 <sipa> huh?
+06:02:47 <sipa> that shouldn't be
+06:02:53 <wumpus> please read back
+06:02:58 <sipa> they just load blocks from disk and throw them away
+06:02:59 <sipa> ok
+06:03:36 <wumpus> during the check there are two coinsview caches, one grows to 77k and  one to 157k
+06:03:45 <wumpus> (entries)
+06:03:56 <wumpus> this is about 500MiB of memory
+06:04:22 <sipa> yes, but that is all because of chrcklevel 3
+06:04:29 <sipa> ot should be
+06:05:05 <sipa> if you set -dbcache higher or lwer, checklevel 3 and 4 will be performed for more or less blocks
+06:05:26 <sipa> for as many transactions as fit in the coin cache limit
+06:06:18 <wumpus> I'll try with checklevel=2
+06:06:59 <sipa> level 1 and 2 are indepdent consistency checks for blocks
+06:07:12 <sipa> level 3 is a rollback of the chainstate in memory
+06:07:25 <wumpus> but my tests above were all at the default checklevel and checkblocks as well as dbcache size, so maybe one of those should be toned down a bit
+06:08:10 <sipa> no, the conversion between dbcache and number of ccoins entries is probably off
+06:08:26 <sipa> level3 rolls back until the coin cache is full
+06:08:51 <sipa> (and not more than -checkblocks says)
+06:09:25 <iwilcox> So level 3 is constrained but the level 2 checks always go back by <checkblocks>?
+06:09:31 <sipa> yes
+06:09:34 <wumpus> maybe it forgets that there are two coin caches being filled up?
+06:10:19 <sipa> wumpus: one is the 'master' coin cache pcoinsTip, which is backed by the database - reading things from it will cause the cache to grow
+06:10:38 <sipa> the other is one in which all modifications are made
+06:10:55 <wumpus> ok, indeed, with checklevel=2 the total heap usage stays at 77MiB after the blocks verification 
+06:11:15 <sipa> so the first has all original coins entries, the second has all the changed ones due to the rollback
+06:11:33 <sipa> iirc, the second one's size (in nunber of entries) is constrained
+06:11:44 <sipa> as it's always larger than the first one
+06:11:51 <wumpus> yes it's about twice as large
+06:12:24 <sipa> ideally, caches would account for their size accurately
+06:12:28 <iwilcox> The fact that there are so many levels and it's seen as worth doing at every start, tells me I'm still missing something about how easily this should be spotting problems.
+06:12:49 <iwilcox> "a previous instance may not have processed recent blocks yet or updated the database for them" — under what sort of circumstances?
+06:13:00 <sipa> a crash
+06:13:04 <wumpus> iwilcox: when it crashes!
+06:13:08 <wumpus> like in any database program
+06:13:57 <sipa> wumpus: the check shoukd probably be done on pcoinsTip->size + the size of the roll back cache
+06:14:08 <sipa> but that won'y change that much
+06:14:08 <wumpus> the fact that it runs is not a problem, but it should probably use less memory
+06:15:00 <sipa> we could do a flush on pcoinstip after the consistency check to make it release the memory ut used
+06:15:10 <iwilcox> What point could bitcoind crash at that had hundreds of blocks unprocessed?
+06:15:19 <wumpus> sipa: btw will the flush write all those touched records to disk?
+06:15:30 <sipa> but that's just temporary... it shouldn't change peak usage
+06:15:44 <sipa> wumpus: yes, which is why it needs to get dirtyness tracking
+06:15:57 <wumpus> then it builds a 77k leveldb batch :(
+06:15:58 <sipa> so undirty old records can judt be deleted rather than written
+06:16:14 <sipa> it *always* builds such a batch when flushing
+06:16:19 <wumpus> 77k entires that is... leveldb builds huge std::strings internally
+06:16:34 <sipa> not only after checkblocks
+06:16:37 <sipa> yes, i kbow
+06:16:52 <sipa> i've been planning to improve that cache behavior since forever
+06:17:07 <wumpus> but always that size?
+06:17:14 <sipa> yes
+06:17:18 <wumpus> nCoinCacheSize defaults to 5000, so I expected it to be more around that
+06:17:28 <sipa> ugh, wait
+06:17:52 <sipa> nCoinCacheSize defaults to some formula based off dbcache
+06:17:53 <wumpus> that's just the default in the source code though, it is updated in init
+06:17:57 <wumpus> yes
+06:18:05 <sipa> yes, ignore that static defauly
+06:19:34 <sipa> pcoinsTip should not grow in number of entries over nCoinCacheSize
+06:19:51 <sipa> and whenever it does reach that, the entire cache is flushed
+06:20:21 <sipa> which is silly, as the entries could be kept, but in a nondirty state that allows them to be removed from the cache without risk
+06:21:49 <wumpus> nCoinCacheSize is 171267
+06:22:02 <wumpus> okay, that explains something
+06:23:18 <wumpus> my rough computations says that the memory usage per coin is more like 2000 bytes than 300
+06:23:47 <wumpus> (based on the total extra memory usage during the check)
+06:24:09 <sipa> strange that it seems to work fine duting sync
+06:26:09 <sipa> oh it does use both cache sizes
+06:26:21 <wumpus> indeed, during the sync the behavior is ok
+06:26:28 <sipa> but limits them to "2 * nCoinsCacheSize + 32000"
+06:26:35 <wumpus> up until now I always did memory profiling while reindexing so I never  noticed this
+06:27:09 <sipa> let's just start by changing that to nCoinsCacheSize
+06:27:20 <wumpus> ok!
+06:30:57 <wumpus> profiling...
+06:32:13 <BlueMatt> hmm...making a shared library exposing a useful VerifyScript was easier than I thought
+06:33:46 <BlueMatt> ofc it weighs 10x what it should, but for minimal code-moving its not bad
+06:34:16 <wumpus> BlueMatt: yeah, usefulness is a much bigger concern here
+06:34:37 <BlueMatt> it exposes a VerifyScript that only takes byte arrays (and does deserialization itself)
+06:34:39 <BlueMatt> so its useful
+06:34:52 <wumpus> that's also how I imagined it
+06:35:06 <sipa> cool
+06:35:16 * BlueMatt plans to hack bitcoinj to use it tomorrow
+06:35:25 <BlueMatt> and then clean up the code moves and pull req
+06:35:40 <BlueMatt> https://github.com/TheBlueMatt/bitcoin/tree/libscript
+06:36:20 <wumpus> passing around only byte arrays on the interface avoids the discussion about what should be exposed on the interface
+06:36:30 <BlueMatt> indeed
+06:36:37 <sipa> but you need the spending transaction too
+06:36:37 <BlueMatt> its also more generically useful
+06:36:45 <sipa> you pass that in serialized form as well?
+06:36:47 <BlueMatt> yea, you pass in a serialized spending transaction
+06:36:48 <BlueMatt> yes
+06:37:03 <wumpus> and you can even use it trivially with python ctypes and such
+06:37:05 <BlueMatt> not idea, but probably better than any other alternative
+06:37:16 * BlueMatt -> out
+06:39:33 <wumpus> sipa: changing that single line changed peak memory usage from 500+ MiB to the normal 250MiB which it can grow to anyway
+06:40:50 <sipa> cool
+06:50:48 <wumpus> iwilcox, sipa: https://github.com/bitcoin/bitcoin/pull/4675
+06:52:22 <gmaxwell> wumpus: was it correctly freeing the memory after the verification was complete?
+06:52:52 <wumpus> gmaxwell: yes; the temporary ccoinsviewcache is completely freed, the pcoinsviewtip lingers around until the next regular flush
+06:53:07 <wumpus> (which is expected)
+06:53:33 <wumpus> it's not a memory leak
+06:54:11 <wumpus> sipa suggested adding a flush right after the verification, we might as well do that too
+06:54:26 <wumpus> although it shouldn't make a difference for peak memory usage
+06:55:36 <gmaxwell> right. I wasn't sure if you were addressing peak or sustained (maybe not a leak— e.g. peak could be high and it could keep the memory around but still use it again)
+06:56:19 <sipa> the reason for keeping it is assuming that the last blocks' outputs are likely to be consumed soon
+06:56:41 <wumpus> sipa: yes, agreed, it makes sense to keep it
+06:57:18 <wumpus> there is no problem with the verification 'priming' the cache
+06:57:50 <wumpus> so let's not add a flush
+06:58:02 <sipa> and with proper dirtyness tracking, all of them would be 'clean'
+06:58:34 <wumpus> indeed
+07:05:16 <HideousSquid> Heya all
+07:05:56 <HideousSquid> Have a question, anyone ever try to use the bitsafe device?
+07:06:11 <wumpus> #bitcoin please
+07:06:27 <HideousSquid> I'm deving software for it
+07:07:11 <HideousSquid> Was wondering if anyone was familiar with the header format of the input for the transaction packets
+07:08:06 <wumpus> that's more on-topic
+07:08:54 <HideousSquid> ;-) I can't seem to make sense of the 3 bytes that come after the address handle
+07:09:27 <HideousSquid> For example: 2323000a0000017f080112fa020101000000
+07:09:58 <HideousSquid> 2323 magic 000a command 0000017f payload size then payload begins...
+07:10:06 <HideousSquid> 0801 address handle
+07:10:26 <HideousSquid> 12fa02 <---- what the heck is this?
+07:11:18 <HideousSquid> 01 is is_ref=input then 01000000 is the output number
+07:11:38 <HideousSquid> (after that is the parent transaction etc. in standard hex)\
+07:12:32 <sipa> you'll have to talk to the hardware manufacturers about that
+07:12:46 <sipa> the transaction serialization itself isnontopic here
+07:12:55 <sipa> *is on topic hete
+07:16:26 <HideousS_> I'm building the hardware myself. Was interested if anyone had tried the software out before. It's the someone42 hardware wallet code
+08:12:50 <wumpus> I've added some instrumentation to the loop in VerifyDB with checklevel=3, I log the size of the caches along with the total amount of allocated heap memory (allocated-freed)
+08:12:53 <wumpus> 2014-08-11 07:30:04 caches: 0 0 (total 0, limit 171267): memory in use 77MiB
+08:13:05 <wumpus> 2014-08-11 07:39:29 caches: 113393 58197 (total 171590, limit 171267): memory in use 428MiB
+08:13:05 <wumpus>  
+08:13:07 <wumpus> at the end
+08:14:49 <wumpus> so a simple computation (428-77)*1048576/171590 would make me believe that the usage per cache entry is 2144 bytes
+08:15:16 <wumpus> (although it scaled sub-linearly, but not by much)
+08:15:54 <wumpus> I'll make a plot
+08:17:33 <gmaxwell> thats ... awful big, esp since utxo demonstratiably take nowhere near that much on disk.
+08:17:33 <wumpus> but this is quite far away from our estimate of 300 bytes per coin in init.cpp
+08:19:25 <jgarzik> Parting thought for the night:  would valgrind's heap profiler (massif) be useful?
+08:19:47 <wumpus> if you provide the default of dbcache=100 it's supposed to use about 50MiB for the coinsdb cache
+08:20:02 <wumpus> jgarzik: I'm using the gperftools heap profiler
+08:22:05 <wumpus> jgarzik: which only hooks the allocation functions, so it causes less slow-down than valgrinds tools, I'm not sure how it compares apart from that
+08:23:38 <wumpus> for every allocation it tracks where it was allocated, this is somewhat useful
+08:24:44 <wumpus> at least for looking at the bigger picture: it can't answer questions like 'why does this data structure use so much memory'
+08:26:01 <gmaxwell> I wish bitcoin were P2SH only, utxo could be constant size. :P
+08:26:03 <wumpus> or even what data structure takes the memory; for the VerifyDB loop it's clear that all the memory is allocated under DisconnectBlock, but we could have guessed that
+08:26:24 <wumpus> gmaxwell: heh indeed!
+08:31:13 <wumpus> the cache contains a map from uint256 to CCoins ... a CCoins is just a bool, a vector<CTxOut>, and two integers
+08:31:32 <wumpus> a CTxOUt is a 64-bit integer and a CScript
+08:33:38 <wumpus> and CScript is a vector<unsigned char> with some helper methods, no extra fields
+08:34:39 <jgarzik> how much map overhead?   IIRC it has internal leave in a tree due to btree sorting method?
+08:34:43 <wumpus> I wonder how much overhead is caused by us, and how much is just inherent to c++'s data structures and extra pointers and so
+08:34:44 <jgarzik> *leaves
+08:35:28 <wumpus> well we switched to a boost::unordered_map recently, which uses a hash table instead of a tree, so that should help
+08:36:07 <jgarzik> wumpus, is that a single array (the hash table) + linked list for buckets with >1 member?
+08:36:26 <wumpus> jgarzik:you'd suppose so - but  I don't know how it's implemented in boost
+09:24:09 <wumpus> I added very naive GetMemorySize() accounting to CCoinsViewCache, but it seems pretty close 2014-08-11 09:17:41 caches: 113398/164MiB 58277/167MiB (total 171675/332MiB, limit 171267): memory in use 431MiB
+09:24:56 <wumpus> so starting memory use is 77MiB, final memory use is 431MiB,  it counts the total size of the data structures as 332MiB
+09:26:06 <wumpus> for 171675 records there is only 22MiB unaccounted for, so part of boost::unordered_map or vector that we don't know of
+09:27:03 <gmaxwell> wumpus: but where is the actual size going? it's surely not the data.
+09:27:05 <wumpus> so the next thing would be to limit the CCoinsViewCache based on memory size instead of # entries
+09:28:05 <gmaxwell> might be better to first get rid of the n-fold overhead though. The cache has a large impact on performance.
+09:28:20 <wumpus> well it's possible to combine it with an increase of the default size
+09:28:29 <wumpus> so that overall behavior stays exactly the same
+09:28:44 <wumpus> but we don't lie about dbcache size anymore :P
+09:28:50 <wumpus> but sure, solving the overhead would be even better
+09:34:46 <sipa> wumpus: i have a branch which adds a GetMemoryUsage templated function for many of our data structures, and standard containers (including a constant for accounting for malloc overhead)
+09:34:59 <wumpus> oh, so I'm doing duplicate work again :/
+09:36:10 <sipa> don't have access to it right now; but i can polish it a bit tonight
+09:36:49 <wumpus> btw, why does it need a templated function?
+09:37:12 <sipa> to make it work automatically for containers
+09:37:29 <sipa> i
+09:37:54 <wumpus> ok, makes sense
+09:38:23 <sipa> it's similar to serialize.h; it has default implementations for many standard data structures, and allows implementing your own method for classes
+09:38:46 <hearn> why do we have CCoinsViewCache, again? leveldb has its own cache as does the kernel
+09:39:14 <gmaxwell> hearn: because leveldb alone is very slow.
+09:39:24 <sipa> hearn: which only has serialized data; not directly updatable c++ data structures
+09:39:53 <wumpus> hearn: try running with a very small -dbcache to find out
+09:39:54 <sipa> the idea is to batch many changes before issuing a write, to avoid deserializing and reserializing all the time
+09:40:07 <hearn> ah ok
+09:40:21 <hearn> right, serialization overhead is pretty big
+09:40:29 <sipa> it may be that if we changed the leveldb structure to be per-txout rather than per-tx, it would be different
+09:40:41 <sipa> as it would make the in-db entries immutable - just create and delete
+09:40:53 <hearn> or maybe used a serialization format for the database that's memcpyable, a la cap'n proto
+09:41:05 <hearn> from the perspective of leveldb it doesn't make much difference i think
+09:41:14 <hearn> an overwrite looks the same internally as a create/delete
+09:41:17 <sipa> there's a factor 10 at least in memory usage between in the in-memory form and the serialized form
+09:41:35 <hearn> yes because of the compression
+09:41:48 <sipa> mostly because of std:;vector overhead
+09:41:50 <wumpus> we don't use compression
+09:42:06 <wumpus> at least not the leveldb compression
+09:42:06 <gmaxwell> and the leveldb compression isn't helpful for us.
+09:42:33 <wumpus> I'm trying to figure out what exactly the overhead is
+09:42:40 <sipa> hearn: yes, but if it was only create-delete, there would be much less use for an in-memory updatable structure
+09:42:58 <hearn> wumpus: yeah i meant the special sipa hand-rolled compression
+09:43:05 <sipa> though it would still need deserialization at least
+10:11:20 <wumpus> it looks like the main source of overhead are the CTxOut structs themselves, they take up 32 bytes a piece
+10:14:00 <wumpus> the scriptPubKeys on average take about 12.4 bytes
+10:19:45 <wumpus> so the minimum size of a TxOut would be 8 bytes (nValue) plus the size of the script, ie ~20 bytes on average total, whereas now it takes 32 + 12.4=44 per txout + extra malloc overhead
+10:24:52 <hearn> wumpus: alignment padding too? also i wonder if we should store nValue as a varint. those top bytes will basically always be zero
+10:25:09 <hearn> unless the bitcoin economy becomes totally fucked and one output ends up owning half the wealth the entire economy :-)
+10:26:05 <wumpus> well on disk it is encoded as a sort of varint, in memory that's less practical
+10:28:41 <wumpus> and indeed the reason why a structure with a int64 and a vector would be 32 bytes must be alignment
+10:29:04 <wumpus> there are some gcc pragmas for affecting that
+10:29:19 <gmaxwell> wumpus: 44 bytes isn't a big deal. I still don't see how we're getting to 2000 bytes per cache entry.
+10:32:08 <wumpus> Dump: Total 170 MiB: uint256 3 MiB (112953 * 32.0), CCoins 4 MiB (112953 * 40.0), CTxOut 118 MiB (3881766 * 32.0), scriptPubKey 44 MiB (3881766 * 11.9)
+10:32:41 <wumpus> 3881766 times 44 is a lot
+10:38:20 <wumpus> ohh sizeof(CScript) is 24 (same as sizeof(std::vector<unsigned char>) )
+10:38:54 <wumpus> so on average the vector struct itself is larger than the data stored in it :p
+10:39:12 <wumpus> (which is allocated separately)
+10:39:14 <Luke-Jr> XD
+10:43:47 <wumpus> huh does this make sense - for pcoinsTip, after verification is complete, the average number of CTxOuts per CCoins is 68
+10:56:50 <wumpus> ehh 0811168291a1adc418509d42b37679fe006a3fc3d24b2f39b392e6c8abc2a39e 2328
+10:57:12 <wumpus> ugh, *2328* outputs
+10:58:05 <wumpus> so yes, the 68 is correct -- most transactions by number have 0/1/2 outputs, but quite a few have extremely large numbers of outputs, pulling up the average
+11:09:24 <wumpus> eh, pcoinsTip doesn't have transactions with 0 outputs
+11:10:26 <wumpus> (the temporary CCoinsViewDB in VerifyDB has, thus that one has a lower average txouts/tx)
+11:40:36 <wumpus> distribution of scriptpubsizes in the CCoinsViewCache: http://www.hastebin.com/ipagonafol.md   99.9%  of the outputs are sizes  0 (spent) and 25, so it makes sense to optimize for those, sizes >25 are extrememly uncommon as expected
+11:41:55 <sipa> that sounds like a medicin...
+11:42:01 <sipa> (ipagonafol)
+11:42:26 <gmaxwell> you'd think there would be some optimization for size zero vectors...
+11:43:02 <sipa> gmaxwell: there should be
+11:43:14 <sipa> they shouldn't use any dynamic memory
+11:43:30 <wumpus> well, size zero vectors probably don't allocate any memory, they 'only' take the 24 bytes overhead
+11:43:37 <sipa> yup
+11:43:40 <wumpus> (12 on 32-bit)
+11:43:47 <sipa> (note that vector.clear() does _not_ release memory though)
+11:44:17 <wumpus> right, that clears size() but not capacity()
+11:44:35 <sipa> you need vector.swap(std::vector<bla>()) for that...
+11:46:22 <wumpus> sipa: hmm CTxOut::SetNull() just uses clear()
+11:47:36 <sipa> CCoins::Cleanup() does release memory though
+11:48:36 <sipa> but that CTxOut::SetNull() could be improved
+11:48:49 <wumpus> yes, if the txout vector itself is empty it's swapped with an empty vector
+11:48:55 <gmaxwell> probably results in more memory usage when txouts get spent during the reorg test, no?
+11:48:59 <gmaxwell> ah. okay.
+11:49:42 <wumpus> I don't think it can ever result in more memory usage
+11:50:15 <gmaxwell> It might just be prudent to swallow the testing overhead and have a -lowmem=1 option that ruthlessly reduces memory usage at the expense of performance.
+11:50:39 <gmaxwell> wumpus: I meant more compared to what I would have anticipated (just the vector overhead)
+11:51:05 <sipa> wumpus: basically that means that spending an output does not release any memory until that tx is entirely spent
+11:51:40 <sipa> wumpus: i don't think there is any reason not to release the script vector in CTxOut::SetNull
+11:52:00 <gmaxwell> oh it isn't releasing it. cool.
+11:52:11 <gmaxwell> that will probably have a nice impact.
+11:57:05 <lewellyn> blarg.
+11:57:12 <lewellyn> https://github.com/bitcoin/bitcoin/blob/master/src/addrman.h#L304 is upsetting my gcc. :(
+11:57:33 <sipa> lewellyn: why?
+11:58:05 <lewellyn> it thinks there's a const_iterator and i can't figure out why.
+11:58:17 <lewellyn> error: conversion from 'std::_Tree<std::_Tset_traits<int, std::less<int>, std::allocator<int>, false> >::const_iterator' to non-scalar type 'std::set<int>::iterator {aka std::_Tree<std::_Tset_traits<int, std::less<int>, std::allocator<int>, false> >::iterator}' requested
+11:58:58 <lewellyn> i assume i'm not the first one to be compiling this on not-x86 and/or not-linux :P
+11:59:06 <lewellyn> (and yes, that's a gcc error)
+11:59:24 <sipa> non-linux happens all the time
+11:59:34 <lewellyn> figured so much. and i assumed arm, as well.
+11:59:39 <wumpus> you're trying to convert a const_iterator to an iterator
+11:59:45 <wumpus> yes, ARM happens a lot
+11:59:49 <lewellyn> wumpus: i didn't touch that file :P
+12:00:01 <lewellyn> i can't figure out where the const_iterator is.
+12:00:33 <lewellyn> er. iterator.
+12:00:36 <lewellyn> whatever. it's late :D
+12:00:37 <wumpus> probably you're using XX::iterator on field in  a method marked const
+12:00:44 <sipa> no
+12:01:02 <sipa> it's a vector of sets
+12:01:16 <sipa> the vector iterator type wraps a set iterator type i suppose
+12:01:38 <gmaxwell> lewellyn: gcc version?
+12:02:29 <lewellyn> 4.6.3
+12:06:48 <gmaxwell> not hideously old, though older than what I use on arm.
+12:08:08 <lewellyn> yeah. apparently i get a newer gcc if i target a later os release than i want to target. :(
+12:08:32 <lewellyn> i might end up sleeping on it and figuring out how to handle it.
+13:02:32 <michagogo> We should be about 27 hours away from hitting 7 days since https://bugs.launchpad.net/ubuntu/+source/bitcoin/+bug/1314616/comments/5
+13:03:27 <michagogo> Tomorrow night I should be able to poke Chris Halse Rogers (RAOF) or Chris Arges (arges) and finally get 0.3.24 removed from Ubuntu Precise 12.04 LTS
+13:06:32 <wumpus> wasn't that impossible for some reason?
+13:07:02 <wumpus> or do you mean replaced with a dummy package?
+13:07:41 <michagogo> wumpus: yes, I do mean that
+13:07:54 <wumpus> ok!
+13:09:08 <michagogo> wumpus: https://i175917225.restricted.launchpadlibrarian.net/175917225/b75b8604-df93-11e3-968c-002481e91f22.txt?token=8aa196fa08c3bd1f11b392cf0bc1e72d
+13:25:06 <gmaxwell> sipa: So I either made secp256k1 verification 1.6% faster, or introduced a cryptographic weakness that the tests are unable to detect. (considering that I'm not feeling well and haven't slept, the latter is probably more likely)
+13:26:14 <sipa> gmaxwell: code?
+13:27:40 <gmaxwell> sipa: knowing that modular inversions are slow, I was thinking about batching the inversions in verification. But before I got that far, I thought— oh one of these is just the conversion from the jacobian to get the x for comparison to r, so why not instead multiply r by pr.z^2 and compare that way?
+13:27:53 <gmaxwell> seemed like too easy an optimiztion to work.
+13:29:33 <sipa> ha!
+13:30:42 <sipa> i don't see why that would be a problem
+13:30:55 <gmaxwell> yea nor did I, tests pass.
+13:31:02 <gmaxwell> I just monkey patched it in to see if it would work.
+13:31:56 <gmaxwell> first invert could still benefit from batching.
+13:32:01 <sipa> yup
+13:32:13 <sipa> and may well make it acceptable to use a naive inversion implementation
+13:32:19 <sipa> (which doesn't need gmp)
+13:32:38 <gmaxwell> right, this was most of why I was even thinking about this.
+13:33:31 <gmaxwell> as a principle in general any place in _verification_ where there is a division its best to try to work backwards so you can multiply instead. :)
+13:42:15 <gmaxwell> sipa: in any case you're welcome to my monkey patch code,  though I'll send a proper pull later once I've slept and can figure out how I ought to properly be coercing this num into a field element. http://0bin.net/paste/7xAu-+EeN-1Rk5AA#T32S3NGUWJ3y9Ku39x4WCl1cPKnkb+IoVclT7ua0XtW
+13:42:49 <sipa> you need to convert to a 32-byte array using set_bin and get_bin
+13:42:54 <sipa> intermediary
+13:44:44 <gmaxwell> sipa: thats what the aformentioned monkey patch is doing, which seemed kinda hideous. So perhaps I need to add a convert function or deseralize the signature differently.
+13:51:26 <sipa> r is already constrained to be in [1,n-1], so modulo n  r*s == zG + rQ should be equivalent to r == (z/s)G + (r/s)Q
+13:58:40 <gmaxwell> hah
+13:59:13 <sipa> ?
+13:59:51 <sipa> wait; r == [(z/s)G + (r/s)Q].x
+14:00:32 <sipa> you can't multiply both sides by s
+14:01:09 <gmaxwell> yea, alas, that was my ha but seems we can't totally eliminate the inversions.
+14:01:35 <sipa> why did the tests work?
+14:01:44 <gmaxwell> sipa: ah you've misunderstood what I did! :)
+14:02:39 <sipa> ah, no
+14:02:44 <gmaxwell> There are two inversions in the verification. S is inverted, and there is an inversion used in the conversion of the sum back to affine.
+14:03:05 <gmaxwell> I got rid of the latter one.
+14:03:08 <sipa> oh!
+14:04:16 <gmaxwell> since to convert back you do Z^-1^2 * pr.x == r  and instead I compute  r*Z^2 == pr.x.
+14:04:21 <sipa> so we need a secp256k1_gej_compare_x
+14:04:32 <sipa> which takes a gej and a field element
+14:11:07 <sipa> gmaxwell: oh, no, it doesn't neatly fit within the field element code, as it's a comparison modulo the curve order...
+14:11:23 <sipa> which you already noticed of course
+14:45:42 <HideousS_> Hey all, I tried to send the output of my signing device into the network (sendrawtransaction) but it spewed an error 64: non-canonical (code -26)
+14:46:06 <HideousS_> The decoderawtransaction doesn't show any obvious errors
+14:46:34 <sipa> your signature isn't following the canonical encoding
+14:46:40 <HideousS_> (I'm coding the routines to use the signing device)
+14:46:49 <sipa> see https://github.com/bitcoin/bips/blob/master/bip-0062.mediawiki#DER_encoding
+14:47:32 <HideousS_> Ok, let me check. I'm familiar with the coding...I may have dropped a bit
+14:47:39 <HideousS_> Thanks!
+14:50:03 <gmaxwell> HideousSquid: if you're building your own signer, do be careful that your nonce is cryptographically random or created according to RFC6979.
+14:50:25 <gmaxwell> several times people have leaked their private keys with errors there.
+14:50:47 <HideousSquid> Thanks. I'm doing a hardware device. I'm adding an atsha204 for the RNG
+14:51:20 <HideousSquid> Thanks for the advice
+14:55:37 <HideousSquid> Bah, the DER address is correct, size of the think is correct (8b/48/41)... anything else that error refers to? Or is there an error table somewhere?
+14:56:18 <HideousSquid> s/think/thing/
+14:58:09 <sipa> can you paste the full hex signature?
+14:58:24 <HideousSquid> sure
+14:58:41 <HideousSquid> 04B083E60A048BEED23542B736E7EB10980139EB97095BABE1E025D1BB5F32CD82F1C4D59173BEA2BAA56D8C6367F57AF2ECCF89A22F8C1DB82BCE8179EFD7C32A
+14:59:10 <HideousSquid> Checks out the ripe160 and full to the base58 address
+14:59:16 <sipa> that's a public key, not a signature5
+14:59:22 <sipa> and please use compressed keys
+14:59:25 <HideousSquid> Whoops, hold a sec
+15:00:52 <HideousSquid> Sorry which one is the compressed? I'm generating raw transactions. You mean the ripe160?
+15:01:01 <sipa> ...
+15:01:26 <sipa> compressed public keys: 0x02 + 32-byte X coordinate  or  0x03 + 32-byte Y coordinate
+15:01:43 <sipa> instead of the normal ones, which are 0x04 + 32-byte X coordinate + 32-byte Y coordinate
+15:01:52 <sipa> it's a waste of space to use uncompressed ones
+15:02:16 <sipa> the 0x02 or 0x03 identifies the odd/evenness of the Y coordinate
+15:02:27 <HideousSquid> Doesn't a raw transaction need uncompressed?
+15:02:31 <sipa> no
+15:02:56 <gmaxwell> HideousSquid: pub[0]=2+(pub[64]&1);pub_len=33;  but uh. please be careful, it sounds like you're new to this stuff and it can be very easy to forever lose coins while messing with directly authoring your own transactions. Are you doing this on testnet?
+15:03:30 <HideousSquid> No, but it's low amounts
+15:03:44 <sipa> well, your loss
+15:03:48 <sipa> but really, seriously
+15:03:57 <sipa> do this on testnet until it works
+15:04:13 <HideousSquid> ok!
+15:04:42 <sipa> now, can you paste me a signature?
+15:05:44 <HideousSquid> 02B083E60A048BEED23542B736E7EB10980139EB97095BABE1E025D1BB5F32CD82
+15:06:14 <sipa> that is not a valid DER encoded signature
+15:06:48 <sipa> that looks like a compressed public key, though
+15:07:29 <HideousSquid> Um, I just lopped off the 04 added the 02 and tacked on the first 32 bytes
+15:07:52 <sipa> well, you also need to change your addresses
+15:08:02 <sipa> as they are computed from the hash of the public key, and public key changed
+15:08:05 <sipa> but yes
+15:08:14 <sipa> now, can you please show me a signatutre?
+15:09:26 <HideousSquid> the scriptSig I generated?
+15:09:29 <sipa> yes
+15:09:50 <HideousSquid> 48304502206E1EA5AB66DC7B78A8382A6817571D415D6F89545E8618E33A8853B00489B52A02210086147574095D270F3F5690F8ABDFF38B8F95CC5F76F72B86728B3C4CC6DAF64C01
+15:11:49 <sipa> looks good at first glace
+15:11:56 <HideousSquid> hmmmm
+15:12:20 <HideousSquid> I had this cononical thing before but damn if I forgot what it was
+15:13:29 <HideousSquid> May I paste you the full transaction? It's not too long
+15:14:01 <sipa> i don't have time to look at it further
+15:14:15 <HideousSquid> Ok, thanks for the help
+15:15:39 <gmaxwell> HideousSquid: go yank out the canonical testing code from bitcoin and test it on your data.
+15:15:56 <HideousSquid> Will have to do that
+15:16:18 <gmaxwell> (since, presumably, you've missed something in the written description)
+15:17:12 <HideousSquid> I dug through the code before but it only glancingly mentions this error
+15:18:09 <gmaxwell> HideousSquid: there is a very extensive description of the tests performed on signatures. https://github.com/bitcoin/bitcoin/blob/master/src/script.cpp#L245
+15:18:40 <HideousSquid> Got it.
+15:18:56 <sipa> also, when submitting it to bitcoind, the actual error is logged to debug.log
+15:19:59 <gmaxwell> your r-type above is 04
+15:20:14 <sipa> ugh, indeed
+15:21:24 <gmaxwell> (actoually 0x45, whatever that is— can't read hex in the morning it seems)
+15:21:43 <sipa> eh no
+15:21:44 <HideousSquid> No hex before coffee!
+15:21:53 <sipa> his r type is 0x02, which is correct
+15:21:57 <sipa> 0x45 is the total len
+15:22:02 <sipa> which is also correct
+15:39:08 <gmaxwell> sipa: I know I was trying to eliminate inversions, but in your WNAF code did you ever try putting A's precomputation into affine so you could use the mixed projection addition, by using a batch inversion for the conversion? would only require a single inversion for the whole table.
+15:39:48 <sipa> gmaxwell: i believe peter dettman tried that
+15:40:19 <gmaxwell> (and even with the extra multiples for the batching I seem to recall that would save two multiplies and a squaring per point.)
+15:40:23 <gmaxwell> oh darn.
+15:40:27 <gmaxwell> sorry, obviously I haven't been following closely.
+15:41:00 <gmaxwell> hm. wonder why that wasn't faster.
+15:41:54 <sipa> because inversions are really slow
+15:42:41 <sipa> like several microseconds
+15:43:36 <Billdr> I want to clear up reddit's understanding of wallet.dat. I want to make sure I understand what's happening there first. Is there an easy way to see the functions that touch that file?
+15:44:08 <gmaxwell> what are you tryint go clear up?
+15:44:30 <gmaxwell> and ... wallet.cpp but its not organized in a way where 'the file' is a useful boundary.
+15:44:42 <Billdr> There was some confusion on why you'd want to do a continuous backup as opposed to a one time.
+15:44:48 <wumpus> wallet.cpp and walletdb.cpp
+15:45:15 <Billdr> Also, I'd like to illustrate some of the advantages over a deterministic wallet.
+15:45:21 <gmaxwell> Billdr: I don't know that there is much to be confused about, they keypool behavior is well documented.
+15:45:37 <Billdr> Thanks wumpus.
+15:45:54 <wumpus> Billdr: a deterministic wallet is superior in most regards
+15:46:14 <gmaxwell> Billdr: The advantages over a determinstic wallet are key management primarly...  an old backup falling into bad hands doesn't cause you to lose funds.  Also you generally have important metadata you need to be backing up in any case.
+15:46:46 <gmaxwell> Really ideally users would have some kind of hybrid which is determinstic mostly, but can rotate keys at well defined intervals and never leaves them hanging with respect to backups.
+15:47:24 <wumpus> right, the only problem with (naive) determinstic wallets is that stealing one  key is enough  to gain access to all your future funds, being able to generate all keys is  both a blessing and a curse
+15:47:39 <wumpus> but is makes backups saner and safer
+15:48:30 <gmaxwell> I suppose there are some implementation specific things: almost all current determinstic wallets are using the homomorphic derrivation, which is unsafe to export single private keys from.
+15:48:35 <wumpus> with bitcoind's current key management it is very hard to make a backup strategy that is guaranteed to never let you lose keys
+15:48:35 <Billdr> Gmaxwell: thanks. I'll try to research that in detail.
+15:49:05 <wumpus> ie, if you make a daily backup, you should set the keypool size to the maximum number of keys that you'll ever use in a day, and you need to know that upfront
+15:49:28 <gmaxwell> wumpus: yea, but it's not inherent non-determinism. E.g. you could have a wallet as a bag of determinstic master keys, with the next one precomputed, and it only rotates to start using the next one backup after you've told it to change.
+15:49:29 <Billdr> A continuous backup would cover that, no?
+15:49:42 <wumpus> I've heard of various cases where people underestimated their number of transactions
+15:49:51 <wumpus> it's a number they set once, then forgot about
+15:50:00 <gmaxwell> Billdr: sure.
+15:50:09 <wumpus> and as the keypool is automatically refilled, there is no warning when that happens
+15:51:09 <Billdr> Pairs associated with a balance always stay, I assume.
+15:51:12 <wumpus> gmaxwell: sure, I'm talking about the current implementation in bitcoind, which will likely not change in the near future; combining determinism with rotating keys (aftera backup) would make a lot of sense
+15:51:49 <gmaxwell> wumpus: I only bring it up to prevent smarter things from leaving the shared dialog. :)
+15:53:19 <wumpus> Billdr: right - a continuous backup strategy would be the only way to be sure, or "backup after every 50th transaction"
+15:54:02 <wumpus> Billdr: but it's harder to get right, as you always need to have access to your backup, it won't work with manual off-site backups for example
+15:54:30 <Billdr> And of my backup tool has 5 versions of the wallet.dat I would lose keys every 250 transactions?
+15:54:49 <gmaxwell> Billdr: old keys are kept forever.
+15:55:09 <hearn> gmaxwell: bitcoinj's HD implementation stores multiple chains in the wallet and can do key rotation (automatically respends funds arriving at old chains to new chains)
+15:55:29 <wumpus> Billdr: huh? no, if you backup every N times you need a new key (so either do a transaction OR generate a new receiving address) where N is smaller than your keypool size, you'll be safe
+15:55:39 <gmaxwell> hearn: I am aware! Hopefully it'll actually get exposed...
+15:56:02 <hearn> i think it'll probably be automatically invoked when users do things like encrypt their wallet
+15:56:16 <hearn> it's not really obvious to me that key rotation should be exposed to the user directly
+15:56:48 <wumpus> well you may want to rotate the key before every backup, as gmaxwell just said, so that the new key is on the backup
+15:57:25 <hearn> mmm. maybe. with the way bitcoin currently works a key rotation is not free. you have to pay a fee to spend money incoming on old chains to the new chains
+15:57:43 <hearn> if we adjusted the fee rules so a one-deep tx chain inherited the priority of its parent a spend-then-immediately-respend-once pattern could be free
+15:58:11 <gmaxwell> hearn: Thats true for a 'panic button' grade move,  vs creating a new one and prefering to just spend off the old ones as you get a chance to do it for free.
+15:58:53 <gmaxwell> I don't see why general functioning CFPF code couldn't also work for priority.
+15:59:13 <gmaxwell> Though I don't know that it would really help that much for this, ultimately making more transactions has a cost.
+15:59:32 <hearn> yeah, for rotations that are just general hygenie i guess we don't have to actually move money off old keyse
+15:59:40 <hearn> i hadn't thought about non-panic-button rotations before
+15:59:46 <hearn> it would be easy to implement though
+15:59:54 <gmaxwell> for a 'my wallet is potentially compromised!' its worth a cost. Otherwise just doing something mostly passive as policy is.. right, it's hygenic.
+16:00:22 <hearn> *hygiene
+16:00:27 <hearn> (i hate english sometimes)
+16:00:34 <gmaxwell> the software would also know the ages of the keys that have value on them, so you can ask what your exposure is and decide to hit a panic button.
+16:01:12 <hearn> right.
+16:01:34 <hearn> for triggering it off backup that can be hidden from the user entirely, as long as they don't lose their most recent backup but still have older backups
+16:01:45 <hearn> not sure. i guess i'll mention this in the docs and let wallet authors decide
+16:02:19 <gmaxwell> Yes, it could be background but in terms of user exposed you might want a setting which is "allow backups older than X to become invalid"
+16:02:45 <gmaxwell> e.g. X = 1 year.
+16:03:57 <gmaxwell> sipa: ah, the Co-z patch does the batch inversion on the precompute.
+16:04:34 <gmaxwell> gah is there a way to get github to give more context?
+16:05:29 <wumpus> gmaxwell:  no :-(
+16:05:43 <wumpus> I've requested that feature a few times
+16:05:49 <wumpus> your only choice is to show the entire file
+16:06:18 <hearn> for a code hosting site, github's diff viewer truly sucks
+16:06:21 <gmaxwell> I keep misreading patches due to insufficient context.
+16:09:35 <jrick> there are "expander" buttons in the line numbers at the top and bottom of each section of the patch
+16:10:01 <wumpus> jrick: wow, that must be new
+16:10:01 <michagogo> wumpus: uh, yes there is
+16:10:04 <michagogo> as jrick said
+16:10:11 <michagogo> I don't think it's very new...
+16:10:27 <wumpus> well I'm sure it is, or github support didn't know of it themselves
+16:10:33 <michagogo> maybe
+16:10:39 <michagogo> (also, how new?)
+16:37:04 <Billdr> Sorry, was called away. Thanks for the assistance. I'll probably run my post through here before I put it up.
+17:55:15 <hearn> nice visualisation: http://www.royalforkblog.com/2014/08/11/graphical-address-generator/
+17:55:22 <hearn> although deriving private key from passphrase, ick
+17:56:44 <Emcy> nice
+18:00:34 <Emcy> if thats goona do the rounds
+18:00:52 <Emcy> it needs a big scary red warning not to use its output for anything real
+18:01:30 <TD-Linux> it's got a small warning at the top. the passphrase makes it reproducible with your own code
+18:12:15 <Emcy> why is it in a horiz scroller iframe thing
+18:12:17 <Emcy> thats annoying
+19:44:37 <pouta> Hi!
+19:45:50 <pouta> I have a question regarding the block creation and how transactions are used in a block.
+19:47:55 <pouta> is anyone here?
+19:50:05 <super3> pouta: hello
+19:50:16 <pouta> Hi!
+19:50:23 <super3> don't ask to ask, just ask
+19:52:22 <pouta> we are now moving on to bloom tables for a faster block porpagation right?
+19:52:26 <pouta> propagation*
+19:53:48 <pouta> im talking about BIP37
+19:54:28 <pouta> brb, 5 mins
+19:54:49 <helo> pouta: i may be under-informed, but bloom filters are used so SPV nodes can tell full nodes what they are interested in while preserving some privacy
+19:55:42 <Emcy> hes talking about gavins thing
+20:01:43 <pouta> I'm talking about this https://github.com/bitcoin/bips/blob/master/bip-0037.mediawiki
+20:02:38 <pouta> I think the true problem comes with miners choosing to create a smaller block in order to have less change of having it prphaned
+20:02:56 <pouta> orphaned*
+20:05:32 <pouta> but a simple solution comes to mind, If nodes have know the transactions that are not confirmed why not let nodes reach a consesus about what transactions should be included in the next block. That way all miners would try to mine the same block leaving them with equal chance to get them orphaned.
+20:06:13 <helo> i don't think there's really any way for nodes to be put in charge of that
+20:06:46 <pouta> right now there isnt
+20:07:05 <pouta> My question is if it can be done , why not?
+20:07:24 <helo> well, the idea behind multiple miners is a diverse set of transactions that make it into blocks
+20:07:28 <helo> to avoid centralized control
+20:08:10 <helo> if everyone has to agree what is going into blocks, or if there are some odd restrictions/agreement mechanisms, it might create an avenue for censorship/control
+20:09:28 <pouta> Yes it would, but now we have to trust our nodes, or at least 51% of them right?
+20:10:01 <pouta> if that 51% decides that transaction x, y and z should all be in the next block why would that be bad?
+20:12:58 <pouta> Also where can I make this question to a broader audience?
+20:17:17 <helo> consider the "let nodes reach a consensus about what transactions should be included in the next block." part. it isn't easy to just wave your hands and reach a decentralized consensus. that's the hard problem that bitcoin solves to make it useful.
+20:18:49 <pouta> I'm not saying it is easy
+20:19:20 <pouta> if we hardcode some rules in witch the node will decide witch transactions to use and all the nodes use the same version
+20:19:21 <helo> the proof of work block-by-block approach that bitcoin uses is what allows consensus to be reached. there isn't another known method.
+20:19:51 <pouta> Sorry if I explained in a bad way
+20:19:58 <pouta> What I'm trying to say is
+20:20:21 <helo> bitcoin basically already does what you mention, as far as i can tell. aside from "all the nodes use the same version", as that isn't in practice possible.
+20:20:23 <pouta> right now the miners ask nodes for unconfirmed transations right?
+20:21:31 <helo> right. many/most unconfirmed transactions are forwarded around the network to most nodes before they are seen in a block.
+20:21:37 <pouta> yes
+20:21:56 <pouta> so, the miners get to choose witch transations they should include in a block
+20:22:27 <pouta> Mining involves a lot of money so ofcourse miners want to make the most profit out of it
+20:22:50 <pouta> that lead to miners putting less transactions in each block
+20:22:59 <pouta> in order to make it propagate faster
+20:23:54 <pouta> my solution is instead of them choosing witch to include we should let nodes decide since they dont get any benefit from bigger or smaller blocks.
+20:24:12 <pouta> and ofcourse miners still verify them and all that
+20:28:14 <helo> i don't see how that could work. it would be like employees choosing how much they get paid instead of the company's owners/administration. a massive "tragedy of the commons" problem is created.
+20:30:04 <pouta> why is that?
+20:30:30 <pouta> nodes dont get any money from mining, they have 0 interest to block certain transactions
+20:30:33 <helo> nodes want to pay low fees, miners want them to pay high fees. if nodes get to choose, the miners will starve.
+20:30:53 <pouta> and as of right now we have to trust nodes allready, at least a majority of them
+20:31:14 <pouta> why nodes want to pay low fees=
+20:31:16 <pouta> ?
+20:31:19 <pouta> i didnt know that
+20:32:01 <helo> nope. we trust that the majority of the mining power is not under the control of one entity, or that there is some diversity in the source of blocks.
+20:33:04 <pouta> really? TIL
+20:33:35 <pouta> can you tell me why nodes would gain in starving miners?
+20:33:40 <helo> pouta: nodes are users that want to send bitcoin. miners are nodes that want to mine bitcoin.
+20:33:41 <pouta> what*
+20:34:38 <gmaxwell> pouta: this doesn't belone in this channel, you'll get better help in #bitcoin
+20:35:14 <pouta> I'm not trying to get answers about bitcoin
+20:35:22 <pouta> I can search online just fine
+20:35:24 <helo> (listen to gmaxwell)
+20:35:43 <pouta> I'm here because you guys surelly know the protocol better then me
+20:35:51 <helo> so does #bitcoin
+20:35:56 <pouta> Yes
+20:36:22 <pouta> but you guys can tell me why that would not work
+20:37:32 <gmaxwell> pouta: because it's confused about exactly what the challenges bitcoin is solving are... you'll very likely get helpful answers in #bitcoin
+20:39:08 <pouta> I joined here because I though #bitcoin is more about general discustion about the protocol
+20:39:37 <pouta> and this channel more about developing for the protocol and/or sugest new Ideas in a informal way
+20:39:56 <gmaxwell> pouta: Please go to #bitcoin-dev?
+20:40:00 <gmaxwell> er #bitcoin
+20:40:14 <pouta> sure thing, no problem
+20:43:23 <patxanxa> You guys should update the topic. It still has mtgox in it
+20:44:17 <gmaxwell> patxanxa: it's there to stop people from asking about mtgox's failure, it wasn't there while mtgox was in service IIRC.
+20:44:39 <patxanxa> Oh, ok
+20:44:43 <patxanxa> Thanks
+20:48:56 <cfields> gmaxwell: around?
+20:49:12 <cfields> gmaxwell: i've poked at several ways of check for valid boost symbol visibility
+20:49:28 <cfields> i'm afraid any route will cause too many false negatives for various reasons
+20:50:03 <gmaxwell> cfields: can't you just extract some of the code that fails or are there many different layers of failsauce?
+20:50:04 <cfields> re #4663 for context ;)
+20:50:44 <cfields> gmaxwell: you can't glean failure from linkage, it has to be run
+20:50:48 <cfields> or symbols have to be dumped
+20:51:58 <gmaxwell> oh crud
+20:52:07 <cfields> unless there's some trick i don't know about, which is very possible
+20:54:10 <cfields> gmaxwell: problem is that without symbol visibilty forced on, we don't end up with a typeinfo for boost::thread_interrupted (and others) in our binary. So when boost throws it, we miss the catch since the type isn't recognized
+20:54:54 <cfields> so the only way i can come up with to test it is to compile, then nm -Cg foo | grep thread_interrupted
+20:55:11 <gmaxwell> why not try to compile some code that explicitly tries to catch it?
+20:55:28 <cfields> and given how much toolchains can vary, i don't trust that to be portable
+20:56:25 <gmaxwell> It's not like -fvisibility=hidden itself is a standard. But if you're not comfortable that you can make it work reliably, then lets not. Thanks for trying.
+20:56:27 <cfields> because the typeinfo's wouldn't match up, due to differences in visibility
+20:56:35 <cfields> that's exactly why pull-tester builds, but crashes
+20:56:45 <abrkn> gmaxwell: we're still running the patch on justcoin to avoid spending zero conf fee. is it ever safe to stop using that?
+20:57:16 <cfields> gmaxwell: it's not standard, but all major compilers seem to support it in some way
+20:57:18 <abrkn> gmaxwell: we run out of inputs so often we've resorted to adding X extra outputs back to ourselves of 0.01 BTC just to have more inputs
+20:57:46 <cfields> gmaxwell: don't get me wrong, i still want it enabled. My argument is that we should just check for boost version rather than trying to test boost functionality
+20:58:02 <cfields> the first seems less reliable and more hackish, but either way, something's still hard-coded
+20:58:15 <gmaxwell> sound reasonable to me. (generally its worse to test versions, but if you can't test…)
+20:59:22 <cfields> agreed. i don't like it, but imo it's worth doing.
+21:00:08 <cfields> gmaxwell: it's worth considering that it's pretty unlikely that anyone will run into this situation. unless i'm severely underestimating the number of people building on ancient OSs.
+21:00:26 <gmaxwell> ultimately we'll draw a line in the sand and not support things below some threshold (it's a testing liability if nothing else)
+21:00:54 <gmaxwell> there really are a lot of people who use bitcoin on old debian systems. Turns out people don't like upgrading servers. :)
+21:01:15 <cfields> well, using is fine. are they building that way?
+21:01:29 <cfields> our releases link statically, so if they're using release binaries, it's a non-issue as well
+21:02:05 * hearn sends some coins to open whisper systems for their new cloud sync tool
+21:02:37 <cfields> gmaxwell: anyway, seems we're in agreement. I'll hook it up that way and update the PR
+21:07:02 <abrkn> has anyone run a test of how many addresses a bitcoind can have in its wallet? up to 60K...
+21:07:10 <iwilcox> gmaxwell: By "old" do you mean the current aging "stable" release?
+21:09:04 <gmaxwell> iwilcox: yes, because they believe their alternatives are "unstable"
+21:09:31 <iwilcox> Actually mostly they believe they'll get easy security updates :)
+21:45:15 <cfields> sipa: around?
+22:03:16 <JohnKenney> you don't know software is stable until it's proved itself over years
+22:03:28 <JohnKenney> that's why people run debian
+22:05:31 <JohnKenney> rhel is similar
+22:06:14 <Luke-Jr> gmaxwell: Debian does have a "testing" alternative ;)
+22:06:46 <JohnKenney> that long term support is nice for servers too
+22:09:08 <JohnKenney> current stable version of debian isn't even that old, it's only from last year
+22:09:23 <JohnKenney> people will still be running the old one
+22:29:00 <sipa> cfields: now i am
+22:46:05 <cfields> sipa: i briefly discussed with wumpus, still looking for someone to do a headers-first compatible comparison tool?
+22:46:23 <sipa> cfields: i was planning on working on that myself very soon
+22:46:28 <sipa> but i wouldn't mind help :)
+22:46:33 <cfields> ah, ok
+22:47:04 <cfields> sipa: well, my python is terrible (i assume it'll be python?). I was just volunteering if no one else was, and if it was actually holding things back
+22:47:25 <sipa> well it will be in whatever language it gets written in
+22:47:50 <sipa> my preference is python because of good existing bitcoin p2p network implementations already
+22:48:07 <sipa> and an explicit wish to avoid the codebase being tested
+22:48:36 <BlueMatt> sipa: awwww, I was gonna start that
+22:48:38 <cfields> right. and not having to compile it is a big plus
+22:49:08 <sipa> BlueMatt: so, we'll have BlueMatt, cfields, jtimon, me? :p
+22:49:19 <gmaxwell> more tests are better
+22:49:22 <sipa> yup
+22:49:28 <cfields> heh, if there are others, count me out :)
+22:49:31 <gmaxwell> can't really release it until it passes _something_ plausable.
+22:49:33 <sipa> let's all write one, and let them fight to the death
+22:49:44 <BlueMatt> well, someone needs to write the framework first, then one set of tests
+22:49:47 <cfields> i can write just enough python to get the job done.. poorly
+22:50:33 <gmaxwell> I wish the deseralize was only used for network traffic, then it would be easy to add a self-fuzzing mode to it.
+22:51:04 <sipa> most basic layer is something that can maintain a hash->block mapping (perhaps a separate hash->header one), and do inv advertizements on command, and wait for the peer to reach a stable state
+22:51:30 <sipa> then you need some layer to probably construct blocks easily, and make many interesting weird mutations to it (some of which are only possible after serialization)
+22:51:34 <BlueMatt> the bitcoinj based one is like an hour of work away from that
+22:51:51 <BlueMatt> same
+22:51:58 <cfields> gmaxwell: i have a standalone templated serialize/deserializer that i wrote a while ago, but i assume that'd be too scary to replace with an alternate implementation all at once
+22:52:14 <gmaxwell> we really should have multiple test harnesses in any case, it's too easy to have blindspots.
+22:52:36 <sipa> BlueMatt: to be honest, i just hate java
+22:52:49 <sipa> BlueMatt: but i have no actual technical reasons to avoid bitcoinj
+22:53:02 <cfields> +1. Please no java for crucial test. That makes automation much harder
+22:53:14 <BlueMatt> sipa: yes, I didnt think it would get picked up
+22:53:15 <sipa> (though i think the tool shouldn't do any validation itself, just play scenarios)
+22:53:18 <BlueMatt> cfields: huh?
+22:53:36 <sipa> well we don't even know how to build the jar from the command line :)
+22:53:37 <BlueMatt> sipa: well, the current one doesnt, really
+22:53:48 <cfields> what sipa said :)
+22:53:49 <BlueMatt> sure we do, you can javac some stuff and eventually get it there
+22:53:57 <gmaxwell> I don't!
+22:54:00 <hearn> why does the existing pull tester not work with headers first?
+22:54:00 <sipa> neither do i
+22:54:01 <BlueMatt> you could probably figure it out in an hour
+22:54:24 <sipa> hearn: it relies on having the peer fetch blocks out of order and reconstruct the chain
+22:54:24 <hearn> sipa: did you miss the email i sent documenting how to do that?
+22:54:48 <hearn> sipa: to build a new jar for the pull tester, you install java, maven, and then run one command. i can't make it any simpler than that.
+22:55:13 <sipa> hearn: which headers-first doesn't do - it would receive the headers out of order, but then fetch and verify the blocks in order
+22:55:16 <hearn> where by "install maven" i mean "unzip it"
+22:55:35 <sipa> hearn: well, i still find java scary/bloated/unnecessary, but as i said - no technical reasons, just feeling
+22:55:42 <hearn> as opposed to what? python?
+22:55:51 <hearn> basically any modern language has a big runtime
+22:55:55 <sipa> as opposed to any language i know
+22:56:01 <sipa> perhaps vb.net is worse
+22:56:23 <sipa> but let't not discuss this; it's like asking why people dislike a painting
+22:56:44 <hearn> well, if it's going to influence implementation decisions around testing infrastructure, it's not exactly irrelevant
+22:57:00 <sipa> which is why i don't think we should discuss it
+22:57:11 <sipa> anyone is free to implement a tester in whatever he's confortable with
+22:57:12 * BlueMatt gets popcorn
+22:57:17 <BlueMatt> how I love religious debates
+22:57:26 <sipa> i'm trying to avoid one
+22:57:40 <gmaxwell> We're happy to use things that work. It doesn't work right now, Matt has expressed interest in scrapping it and redoing it.
+22:58:15 <cfields> hearn: mind forwarding along those build instructions?
+22:58:26 <hearn> cfields: subscribe to bitcoin-development, or check the archives
+22:59:08 <sipa> sent on august 5, title "[Bitcoin-development] How to create a pull tester JAR"
+22:59:15 <cfields> hearn: ah, thanks
+23:01:07 <sipa> so to test any new comparison tool (extension of an old one, a from scratch-one), we should be able to run it against historically broken old bitcoind versions
+23:01:24 <sipa> (and non-broken ones)
+23:08:48 <hearn> BlueMatt: btw, re: earlier, the pull tester now has a dedicated jar built automatically, so the previous procedure is obsolete (whatever it was :-)
+23:09:14 <sipa> the previous procedure was "clone matt's git repo with prebuilt jars"
+23:09:47 <BlueMatt> the previous procedure was "tell intellij to build a jar"
+23:10:02 <gmaxwell> and there was something about a gui IDE and a bottle of tequila if you wanted to build it yourself, e.g. to add tests.
+23:10:25 <sipa> a jar of tequila, you mean?
+23:10:39 <hearn> BlueMatt: i've been using intellij for three years and i still don't know how to do that, actually :-)
+23:10:55 <BlueMatt> they're call "artifacts"
+23:11:31 <hearn> yeah, i messed about with that for a while and couldn't figure it out. anyway, all solved now.
+23:13:20 <gmaxwell> sipa: it might require a tequila factory.
+23:13:44 <hearn> haha
+23:13:46 <jrick> lol
+23:14:01 <hearn> that sounds like an advantage to me ..... where else would you get an excuse to acquire one of those :)

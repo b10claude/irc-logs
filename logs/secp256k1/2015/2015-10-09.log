@@ -1,0 +1,71 @@
+12:23 <jonasschnelli> Is secp256k1_context_t thread save?
+12:24 <sipa> read the fine header file :)
+12:24 <sipa> it has comments about that
+12:24 <jonasschnelli> sipa: Yes. Good advice. :) thanks
+12:25 <sipa> if you don't modify them (don't call randomize), you need no locking
+12:25 <sipa> if you do call randomize, it needs a write lock, and all other operations require a read lock
+12:26 <jonasschnelli> okay. Thanks!
+14:07 <jonasschnelli> valgrind reports source/destination overlap in secp256k1_gej_neg (only clang)
+14:08 <jonasschnelli> https://travis-ci.org/jonasschnelli/libbtc/jobs/84510520#L461
+16:19 <gmaxwell> jonasschnelli: Hm. sounds like a clang bug. There is no memcpy in secp256k1_gej_neg, just struct assignments, and I am reasonably sure there is no problem in assigning a struct member to itself via another pointer..
+16:20 <gmaxwell> thats ... kinda scarry!
+16:20 <sipa> gmaxwell: could be that due to inlining, the analysis is done on a specific instance where it is provably assigning to itself
+16:21 <gmaxwell> sipa: no.
+16:21 <gmaxwell> sipa: this is runtime checking, and clang is generating memcpys there when there are none in the code.
+16:21 <gmaxwell> jonasschnelli: http://valgrind.10908.n7.nabble.com/memcpy-x-x-n-is-not-OK-clang-llvm-vs-memcheck-td44514.html
+16:22 <sipa> oh!
+16:22 <jonasschnelli> hmm...
+16:24 <jonasschnelli> okay. Sounds reasonable. So it's a bug which is unfix till today?
+16:24 <jonasschnelli> https://llvm.org/bugs/show_bug.cgi?id=11763
+16:24 <gmaxwell> And thats mildly scarry because memcpy is not allowed to overlap, and glibc has even shipped versions where some kinds of overlap would cause doom.  Though the specific kind of overlap clang is generating is where it's a no-op... which I think is more likely to be safe.
+16:25 <sipa> is it possible that the compiler is using a memcpy for assignment because it knows it is safe?
+16:25 <gmaxwell> I think it's fine so long as glibc's memcopy is safe for the no-op case. But C doesn't require this, and I dunno if glibc ever promised it would be.
+16:25 <sipa> i don't think that's generally possible to prove though...
+16:25 <gmaxwell> sipa: kinda! thats what it's doing, except "knows" requires reasoning about libc's behavior; which isn't provided by the compiler.
+16:28 <gmaxwell> Usually the reason overlapping memcpy is not safe is because memcpy is free to run backwards or to use large (e.g. simd register) sized copy chunks.
+16:28 <gmaxwell> though both of those should be safe for the no-op case.
+21:27 <midnightmagic> "I don't think it's really worth warning about, considering I don't know of any real-world implementation where it doesn't work.  If you think it is worth warning about, though, we could change our code generation for the -faddress-sanitizer case."
+21:27 <midnightmagic> gah
+21:28 <midnightmagic> Patrick J. LoPresti is my new hero
+21:30 <midnightmagic> You know, this is *exactly* why the cowboy approach LLVM takes needs a reality check. With "performance", with "licencing". Brutal.
+21:31 <sipa> ?
+21:36 <andytoshi> sipa: that's a quote from the LLVM devs on the above bug report
+21:36 <andytoshi> Patrick J. LoPresti is rightly pointing out that they are generating code which has UB, and they're saying "idgaf works for me"
+21:50 <gmaxwell> andytoshi: It's not UB when a compiler does it.
+21:50 <gmaxwell> Except ... the fact that libc and the compiler aren't the same thing is not really something that the C standard was expecting.
+21:52 <gmaxwell> I think LLVM should just specify that it can only be used with libc memcopy that works in place like that. And make sure this is known and agreed to by any libc it works with, and is unit tested by all of them.  And at that point, it would be 99% okay.
+21:52 <gmaxwell> Cowboy mode of "seems fine to me" is ... a little horrifying, but certantly not the first time I've seen that from llvm.
+21:54 <gmaxwell> FWIW, ... things like this are why I do want some amount of init-time self testing.
+21:54 <gmaxwell> I do not think we should trust compilers as much as we do.
+21:54 <gmaxwell> :P
+21:54 <andytoshi> ok, you've finally convinced me of that :)
+21:55 <andytoshi> to be honest i've always thought this was overly paranoid..
+21:57 <gmaxwell> we should at least be fast about it...
+22:10 <kanzure> if testing everything takes too long, then you could choose different random sample of things to test each time
+22:11 <kanzure> or use fancy self-timing to limit init-time self testing to prioritize which tests get executed during initialization
+22:13 <gmaxwell> kanzure: non-determinstic behavior is a little ugly. And timing usually involves less-portable code.
+22:13 <gmaxwell> I'd rather just find a minimal set of tests that have the greatest test power.  Might just be as simple as signing and verifying, maybe with some carefully selected values.
+22:14 <kanzure> signing and verifying some self-referential hash of some kind :-)
+22:14 <kanzure> (although would distract readers from its actual purpose, oops)
+22:43 <gmaxwell> sipa: you've managed to overwrite your placeholder master branch at https://github.com/sipa/secp256k1/
+22:45 <sipa> ugh
+23:39 <gmaxwell> sipa: your new strict parser will accept a signature that a BIP66 strictder check rejects.
+23:42 <gmaxwell> len: 8 lax: 1 strict: 1 strictder: 0 lax_rt: 0 strict_rt: 0 openssl: 1 openssl_rt: 0 openssl_sv: 1
+23:42 <gmaxwell> openssl_sv means that R and S are <= 256 bits.
+23:49 <sipa> example?
+23:49 <sipa> can you show me the actual signature?
+23:50 <gmaxwell> sure!
+23:51 <sipa> also, i may have changed things that aren't pushed yet
+23:51 <gmaxwell> echo echo MAYCAZ8CAQA= | base64 -d  > x
+23:52 <sipa> two echos?
+23:52 <gmaxwell> skip the first.
+23:52 <gmaxwell> (sorry, was typing it in IRC then figured it better to actually test the command...)
+23:53 <sipa> it has a negative R
+23:53 <gmaxwell> Hm. So the BIP66 test catches that case.
+23:53 <sipa> what commit are you using?
+23:53 <sipa> of my parser
+23:54 <gmaxwell> a9e1d35f8726a635418a9adc2c31c9bc666eead4
+23:54 <sipa> oh, yes, of course it accepts it
+23:54 <sipa> it's valid DER!
+23:55 <gmaxwell> If it's intentional that strict is more permissive than BIP66, okay, I can weaken the 'strictder' invariant I'm using.
+23:55 <sipa> the signature in it is invalid

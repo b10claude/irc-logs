@@ -1,0 +1,78 @@
+00:00:59 <shesek> I'm afraid that I'm probably not the the right person for the job, but I will happily help with testing. :) but yes, sorry, I know that making these requests without offering any help implementing them is not very useful. bitcoin core has plenty of features that could be added if someone with the expertise and time prioritized them
+00:05:14 <shesek> and to make yet another not very useful request: it is somewhat annoying that `listtransactions` doesn't list the block height directly, but only the block hash and number of confirmations. it would typically mean that you'll need an extra rpc request per transaction to figure the height out (that's what electrum-personal-server does for example)
+00:05:23 <shesek> I hacked around it in a different way - I first check the tip, then fetch `listtransactions`, then make sure the tip hasn't moved in the meanwhile (and retry if it did), then calculate the block height is tip_height-confirmations+1. which isn't very ideal either :)
+00:38:44 <luke-jr> sipa: it might make sense to show the sum of fees pushing for unconfirmed transactions
+00:38:51 <luke-jr> ie, including descendants in it
+01:24:16 <kanzure> shesek: document in a ticket
+01:56:52 <bitcoin-git> [bitcoin] shesek opened pull request #19002: docs: Document that 'fee' is unavailable when there are non-wallet inputs (master...202005-docs-fee) https://github.com/bitcoin/bitcoin/pull/19002
+01:56:59 <shesek> kanzure, ^
+04:07:03 * luke-jr prods people to review #17946 <.<
+04:07:04 <gribble> https://github.com/bitcoin/bitcoin/issues/17946 | Fix GBT: Restore "!segwit" and "csv" to "rules" key by luke-jr · Pull Request #17946 · bitcoin/bitcoin · GitHub
+04:08:05 <luke-jr> (apparently this bug is causing segwit transactions to not get mined)
+04:59:40 <shesek> luke-jr, you helped convince me to avoid reporting a fee for incoming payments altogether, this is indeed pretty useless without taking parent and child fees into account as well. saved me a bunch work, thanks :p
+06:12:33 <hebasto> wumpus: kindly reminder -- is it time to upload rc2 to https://bitcoincore.org/bin/bitcoin-core-0.20.0/ ?
+07:08:43 <shesek> sipa, getmempoolentry is useful indeed, not sure why I haven't considered it (I do ideally need this for confirmed transactions too, but its not as important). thanks.
+07:09:37 <shesek> but now I'm no longer sure that I should be providing raw feerate info for incoming transactions. what would be a sensible way to display fee information that takes ancestors/descendants into account to a user? ideally I'm thinking of a metric that says "if the miner clears transactions paying X sat/vB, this transaction should get included"
+07:11:56 <shesek> taking ancestors into account seems easy enough - total fees divided by total vsize. but descendants are more tricky because you only need to take the ones that increase the combined feerate into account, right?
+07:12:42 <shesek> I guess that means recursively iterating over `spentby` and figuring it out?
+07:13:13 <sipa> shesek: if you want to make a guess for inclusion... run getblocktemplate
+07:14:17 <sipa> perhaps we could expose a way that uses the same algorithm, but without the block weight/sigops restrictions, to have an idea how far down every transaction gets included
+07:15:51 <shesek> I'm not trying to determine the feerate needed to get included in the next block, I'm trying to tell how low the feerate has to be in order for the transaction package to get included
+07:17:02 <sipa> yeah, i know
+07:17:31 <shesek> oh, sorry. I misunderstood you. how can I use getblocktemplate for that?
+07:18:08 <sipa> the current algorithm that GBT uses (but this is an implementation detail and subject to change) basically includes transactions in feerate order
+07:18:19 <sipa> (package feerate)
+07:18:56 <sipa> so you can see how far down in the GBT result you are, to see how many kB worth of block spaces goes to other transactions before it
+07:19:03 <sipa> of course, that is restricted to 1 block
+07:19:25 <sipa> but it's not too hard to modify things to have a (non-GBT) way to computing the same thing for more than just 1 block
+07:24:59 <shesek> so basically make larger and larger blocks until I see the transaction is able to get in? clever, but terribly inefficient :)
+07:26:09 <shesek> I guess there's no --bitcoin-unlimited parameter that would easily let me make blocks that are larger than the weight limit, right? :p
+07:27:16 <shesek> but it wouldn't be relevant for my purposes anyway, its aimed for personal use on a low-resource environment
+07:27:43 <sipa> not larger and larger; just once for a huge size, and keep track of the order 
+07:28:58 <shesek> assuming a very large mempool and a transaction that's paying a high fee rate relative to others, it could be quite wasteful. like, maybe it would've been enough to create a 10kb block, but you're creating a 50mb one instead anyway
+07:29:58 <shesek> so hmm, how about I simply use `ancestorfees/ancestorsize`? this would at least take low feerate ancestors into account, making the feerate less misleading. it still won't take cpfp into account, but still better than just the raw feerate
+07:31:46 <shesek> thanks for all the help and your time btw, its very appreciated
+09:07:55 <bitcoin-git> [bitcoin] kcalvinalvin opened pull request #19004: script: Replace const char* to std::string (master...replace-char-with-string) https://github.com/bitcoin/bitcoin/pull/19004
+09:35:43 <harding> I'm not sure knowing how deep a transaction is in the package-feerate sorted mempool is useful to normal users.  E.g., knowing that a transaction is 3 block candidates deep in the mempool doesn't mean it's likely to be mined three blocks from now---during active periods, it's likely to be mined much later than that as additional relayed transactions arrive paying next-block and second-to-next-block feerates.  If you want to give 
+09:35:43 <harding> useful information to the use, I think you want to (1) use getmempoolentry recursively to enumerate all of its descendents (this is limited to 25 by default), (2) find whichever one of those descendents has the highest package feerate (ancestorfees / ancestorsize), (3) loop over the estimatesmartfee estimates for the closest feerate match and report to the user something like "estimated to confirm within 30 blocks".
+09:40:10 <aj> harding: i think getblocktemplate is useful for the case where you have P at 1kB + 1000sat, A spending P:0 at 200B, 6000sat, and B spending P:1 at 200B, 800 sat -- gbt will include P+A at 5sat/byte, then B at 4sat/byte, even though B's ancestor fee rate is only 1.5sat/byte
+09:42:40 <harding> aj: which of those transactions is the one affecting the user's wallet?
+09:43:11 <harding> The one the user wants to know whether it needs to be fee bumped?
+09:43:19 <aj> harding: B
+09:49:21 <harding> Hmm.  That's a good point, but I think it means that both methods might suck for anything that's not in the next-block top of the mempool.  If P+A gets mined without B, then B drops much further down in the mempool.
+09:52:00 <aj> harding: no, 4sat/byte is B's fee rate on its own, it won't move lower
+09:52:11 <harding> Yeah, sorry.
+09:52:34 <aj> harding: otherwise, yeah
+10:53:13 <wumpus> PSA rc2 binaries up https://bitcoincore.org/bin/bitcoin-core-0.20.0/test.rc2/
+11:01:15 <wumpus> hebasto: yes, thanks for the reminder, didn't get around to it in the weekend
+11:03:58 <hebasto> \o/
+11:07:01 <hebasto> downloaded rc2 source archive looks nice :)
+12:25:15 <bitcoin-git> [bitcoin] kcalvinalvin opened pull request #19005: doc: Add documentation for 'checklevel' argument in 'verifychain' RPC… (master...add-documentation-for-verifychain) https://github.com/bitcoin/bitcoin/pull/19005
+13:12:08 <bitcoin-git> [bitcoin] MarcoFalke opened pull request #19006: http: Avoid crash when g_thread_http was never started (master...2005-httpNoCrash) https://github.com/bitcoin/bitcoin/pull/19006
+13:59:07 <jonasschnelli> ugh. #12783 introduced a nasty mac only GUI blocking issue
+13:59:10 <gribble> https://github.com/bitcoin/bitcoin/issues/12783 | macOS: disable AppNap during sync by krab · Pull Request #12783 · bitcoin/bitcoin · GitHub
+14:34:57 <bitcoin-git> [bitcoin] jonasschnelli opened pull request #19007: relax GUI locks: avoid unnecesarry calls to ::ChainstateActive().IsInitialBlockDownload (master...2020/05/fix_macguilock) https://github.com/bitcoin/bitcoin/pull/19007
+17:31:00 <bitcoin-git> [bitcoin] MarcoFalke opened pull request #19008: ci: tsan on focal (master...2005-ciTsanFocal) https://github.com/bitcoin/bitcoin/pull/19008
+17:39:06 <bitcoin-git> [bitcoin] h2o10 opened pull request #19009: Print "verifychain" progress every 1 step if user verifies whole blockchain. (master...patch-3) https://github.com/bitcoin/bitcoin/pull/19009
+18:58:38 <bitcoin-git> [bitcoin] jnewbery opened pull request #19010: net processing: Add support for getcfheaders (master...2020-05-cfheaders) https://github.com/bitcoin/bitcoin/pull/19010
+19:47:51 <pierre_rochard> For those interested, https://bitcoinacks.com is back up, feel free to send pull requests / feature ideas
+19:52:16 <michaelfolkson> Awesome. I'm assuming from the above you have the time to maintain it pierre_rochard going forward?
+19:53:35 <pierre_rochard> Yes for the foreseeable future, if that changes I'll notify here and hand it over if there are users.
+19:54:03 <michaelfolkson> Cool, that's great. Thanks
+20:03:21 <harding> pierre_rochard: thanks!
+20:14:35 <bitcoin-git> [bitcoin] jonasschnelli opened pull request #19011: Reduce cs_main lock accumulation during GUI startup (master...2020/05/guilocks) https://github.com/bitcoin/bitcoin/pull/19011
+20:14:52 <tryphe> is there any way to resolve these review comments? i guess i've selected the wrong review type but it looks ugly to see all of my comments expanded: https://github.com/bitcoin/bitcoin/pull/19004#pullrequestreview-413807305
+20:15:09 <tryphe> or maybe i can't and will have to select the right one in the future
+20:18:53 <jonasschnelli> tryphe: don't you have a "Resolve conversation" button?
+20:18:56 <sipa> tryphe: i marked them resolved for you
+20:19:11 <jonasschnelli> (or is that an admin thing?)
+20:19:23 <tryphe> sipa, thanks
+20:19:34 <tryphe> jonasschnelli, i had selected the first type of review, something like "general comments"
+20:19:48 <sipa> tryphe: not sure what you mean by review type
+20:19:49 <tryphe> i guess the resolve button is only available for the other 2 choices
+20:21:48 <tryphe> sipa, when you press "start a review" there's multiple choices, and i wasn't able to unexpand my comments from showing up in the default thread without you doing it
+20:22:26 <tryphe> will use the other ones in the future
+20:25:20 <tryphe> i guess maybe only the author and admins can resolve the conversation?
+20:25:55 <tryphe> author/PR author
+20:26:42 <sipa> huh, never seen that
+20:27:18 <tryphe> yeah i had figured i could resolve it, but honestly i don't do much review and didn't know which review type to select

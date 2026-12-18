@@ -1,0 +1,246 @@
+00:28:17 <GitHub196> [bitcoin] luke-jr opened pull request #7340: Replace univalue subtree with proper dependency on external UniValue (master...sys_univalue) https://github.com/bitcoin/bitcoin/pull/7340
+01:55:14 <kangx> hello.
+03:01:38 <michagogo> cfields: detached sigs on the way?
+03:01:54 <cfields> michagogo: signing this very second
+03:02:23 <cfields> there's a snag with one of the descriptors, but nothing to worry about for rc1 i think
+03:02:47 <michagogo> Cool, I'll see if I can kick off my script before I leave
+03:03:36 <cfields> michagogo: you'll have to hand-edit one of the descriptors
+03:03:44 <michagogo> Hm?
+03:03:58 <michagogo> How so?
+03:04:18 <cfields> i'll PR it in a sec, doing sanity checks on the build atm
+03:04:24 <michagogo> (They're hashed, right?
+03:04:26 <michagogo> )
+03:04:32 <cfields> need to remove libc6:i386 out of the osx signer
+03:05:38 <michagogo> Can you just push it to the 0.12 branch, and then I'll check that out instead of the tag?
+03:06:31 <cfields> still need to build from the tag, just change the descriptor locally for the sig attach
+03:07:00 <michagogo> But gitian keeps its own git repo and brings in the tag on its own
+03:07:21 <cfields> yes, but the descriptor is local
+03:07:59 <michagogo> So if that's the only change to the descriptors from the tag, the clone of the repo that I have outside gitian can be checked out to the branch
+03:08:10 <michagogo> Er, can have the branch checked out
+03:08:27 <michagogo> Since its ignored other than the descriptors
+03:08:54 <cfields> you can copy the descriptor to /tmp, it doesn't matter where it lives or what's checked out
+03:10:06 <michagogo> cfields: I know that. I'm saying, it's probably easiest if you just commit the fix to the 0.12 branch, since I assume that needs to be in rc2 anyway.
+03:10:27 <cfields> oh
+03:10:35 <cfields> <cfields> i'll PR it in a sec, doing sanity checks on the build atm
+03:10:36 <cfields> :)
+03:10:40 <michagogo> That way the fixed descriptor can easily be used by checking out 0.12 in the external copy of the repo
+03:11:21 <michagogo> Yeah, just saying that makes the hand-editing unneeded as soon as that's in
+03:11:46 <cfields> sure, gotcha
+03:21:43 <GitHub160> [bitcoin] theuni opened pull request #7342: release: remove libc6 dependency from the osx signing descriptor (master...gitian-quickfix) https://github.com/bitcoin/bitcoin/pull/7342
+03:23:22 <cfields> sigs pushed
+03:53:02 <Luke-Jr> jgarzik: can you 1.0.2 univalue?
+03:53:40 <Luke-Jr> although it might have a bug, so maybe we should figure that out first..
+03:54:46 <jgarzik> Luke-Jr, sure
+03:55:19 <Luke-Jr> jgarzik: any idea on how to determine the cause of https://travis-ci.org/bitcoin/bitcoin/jobs/102242679 ?
+03:55:23 <Luke-Jr> I can't reproduce it.. :/
+04:00:35 <cfields> Luke-Jr: it's a string being constructed from setNumStr(), i'd guess null pointer as input
+04:00:49 <Luke-Jr> hmm
+04:01:54 <Luke-Jr> if I hack the travis config to --enable-debug, think it'd give line numbers? <.<
+04:03:16 <cfields> Luke-Jr: you can track it back with that, sec
+04:04:31 <cfields> Luke-Jr: looks like it's internal to univalue, barring some race condition
+04:05:20 <Luke-Jr> :x
+04:05:33 <jgarzik> Luke-Jr, quickest debug solution is running it under gdb in a VM that mimics travis OS setup
+04:05:47 <jgarzik> Smart to have such a VM lying around anyway
+04:05:55 <Luke-Jr> that doesn't sound quick, considering Travis is closed source.. :/
+04:06:02 <cfields> UniValue::setInt(int64_t val) -> setNumStr()
+04:06:13 <jgarzik> the OS setup is easy to reproduce
+04:06:21 <cfields> looks like your crash is at univalue.cpp:129
+04:06:57 <jgarzik> setNumStr(oss.str());
+04:07:15 <cfields> Luke-Jr: throw an assert(!oss.empty()) in there
+04:07:59 <jgarzik> if css is empty, something is majorly broken with libstdc++
+04:08:07 * jgarzik kicks autocorrect
+04:08:14 <cfields> no clue how that would happen though
+04:08:58 <cfields> jgarzik: yea, threading/shutdown issue seems much more likely
+04:12:26 <Luke-Jr> ⁂ glibc detected ⁂ /home/travis/build/bitcoin/bitcoin/bitcoin-i686-pc-linux-gnu/src/bitcoin-cli: free(): invalid pointer: 0xb7774348 ⁂
+04:12:32 <Luke-Jr> really doesn't suggest a NULL ptr thing
+04:12:35 <Luke-Jr> IMO
+04:13:46 <cfields> Luke-Jr: yea
+04:21:35 <Luke-Jr> 1 hour download for old Ubuntu Server that Travis uses.. :/
+04:25:34 * Luke-Jr kicks DSL
+04:25:41 <Luke-Jr> at least I've confirmed Travis reproduces it..
+04:35:39 <cfields> Luke-Jr: looking more closely, i think it's probably at univalue.cpp:118
+04:35:58 <cfields> new guess is that the object is already destructed when that assign is attempted
+04:50:19 <cfields> Luke-Jr: bitcoin-cli.cpp:214 as an example. Isn't that returning a bound temporary?
+04:52:08 <Luke-Jr>     const UniValue& reply = valReply.get_obj(); ?
+04:52:30 <Luke-Jr> seems get_obj just throws or returns *this
+04:55:16 <cfields> Luke-Jr: yes, but it's a temporary bound to valReply, which goes out of scope when the function returns.
+04:55:36 <Luke-Jr> oh, right
+04:55:43 <Luke-Jr> didn't realise it was being returned
+04:55:55 <cfields> unless there's some funky RVO that makes that legal
+04:56:08 <Luke-Jr> doubt it
+04:56:41 <Luke-Jr> oh
+04:56:50 <Luke-Jr> it's probably because the return type is not a reference
+04:56:52 <Luke-Jr> so it makes a copy
+04:56:56 <Luke-Jr> ?
+04:57:13 <jgarzik> correct - return value is not a reference
+04:58:12 <jgarzik> FYI - get_obj() is legacy and should not be used
+04:58:33 <jgarzik> it's just a dumb type check with a nutty assignment style
+04:59:33 <jgarzik> i.e. the purpose is simply to throw an exception if the type check fails
+05:01:36 <cfields> erm, that still doesn't look right
+05:06:59 <cfields> http://en.cppreference.com/w/cpp/language/reference_initialization
+05:07:11 <cfields> see the first exception under "Lifetime of a temporary"
+05:11:43 <Luke-Jr> cfields: but it's not a temporary, it's scoped
+05:12:16 <Luke-Jr> reply and valReply are literally the same thing
+05:14:20 <Luke-Jr> lovely, ubuntu-12.04.5-server-amd64.iso doesn't work in KVM
+05:14:29 <Luke-Jr> (and probably not at all)
+05:21:27 <cfields> mm, ok
+05:34:18 <Luke-Jr> put bitcoin-cli through valgrind for that rpc-test and it sees no issues
+08:13:18 <jonasschnelli> Luke-Jr: re: removing univalue subtree:
+08:13:45 <jonasschnelli> I guess UniValue is not available over pkg managers, so people need to install the dependency by checking out the git repo and compile?
+12:46:37 <GitHub176> [bitcoin] laanwj pushed 2 new commits to master: https://github.com/bitcoin/bitcoin/compare/c079d79c9a9c...2be4bb51f37c
+12:46:38 <GitHub176> bitcoin/master 3503a78 Cory Fields: release: remove libc6 dependency from the osx signing descriptor...
+12:46:38 <GitHub176> bitcoin/master 2be4bb5 Wladimir J. van der Laan: Merge pull request #7342...
+12:46:48 <GitHub199> [bitcoin] laanwj closed pull request #7342: release: remove libc6 dependency from the osx signing descriptor (master...gitian-quickfix) https://github.com/bitcoin/bitcoin/pull/7342
+12:47:13 <GitHub96> [bitcoin] laanwj pushed 1 new commit to 0.12: https://github.com/bitcoin/bitcoin/commit/fbea2f64e23487636f2e490b6b0067c41545cd39
+12:47:13 <GitHub96> bitcoin/0.12 fbea2f6 Cory Fields: release: remove libc6 dependency from the osx signing descriptor...
+12:56:52 <GitHub64> [bitcoin] laanwj pushed 2 new commits to master: https://github.com/bitcoin/bitcoin/compare/2be4bb51f37c...e1060c56cca7
+12:56:52 <GitHub64> bitcoin/master fa989fb MarcoFalke: [qt] coincontrol workaround is still needed in qt5.4 (fixed in qt5.5)
+12:56:53 <GitHub64> bitcoin/master e1060c5 Wladimir J. van der Laan: Merge pull request #7334...
+12:57:02 <GitHub186> [bitcoin] laanwj closed pull request #7334: [qt] coincontrol workaround is still needed in qt5.4 (fixed in qt5.5) (master...Mf1601-qt55Workaround) https://github.com/bitcoin/bitcoin/pull/7334
+14:47:57 <sdaftuar> i was just looking over the release notes for 0.12 -- am i right in thinking we should highlight chainstate obfuscation and discuss downgrade issues that coudl result?
+14:48:46 <sdaftuar> (i'm not that familiar with the topic but vaguely recall people talking about it before)
+14:54:10 <Luke-Jr> jonasschnelli: or depends/ would presumably also work fine
+14:54:20 <Luke-Jr> sdaftuar: agree
+14:54:52 <jonasschnelli> Luke-Jr: you mean for univalue?
+14:55:09 <Luke-Jr> jonasschnelli: yes, or any other dependency
+14:55:24 <jonasschnelli> Yes. But it would be the first dependency that would require self-compiling.
+14:55:47 <Luke-Jr> only until package managers pick it up *shrug*
+14:56:00 <Luke-Jr> and only in the case of the user compiling in the first place :p
+15:16:20 <Luke-Jr> cfields: test_bitcoin: key.cpp:305: void ECC_Start(): Assertion `secp256k1_context_sign == __null' failed.
+15:16:22 <Luke-Jr> O.o
+15:40:30 <jgarzik> Luke-Jr, Bloq (my newco) will be submitting Fedora and Debian packages upstream for univalue
+15:40:41 <jgarzik> that's a long process though, maybe a year 
+15:40:52 <jgarzik> before it trickles down to a stable release
+15:40:58 <Luke-Jr> jgarzik: cool
+15:41:35 <jgarzik> It's not consensus critical so it makes sense as a package rather than subtree in the long term, IMO
+15:42:25 <Luke-Jr> yeah, and we have a package manager bundled anyway
+15:43:51 <Luke-Jr> in the meantime, here's a full stack trace with line numbers for the free bug http://codepad.org/bKXLXqia
+15:45:40 <jgarzik> Luke-Jr, this is for a tree that is up to date with jgarzik/univalue master?
+15:45:46 <Luke-Jr> no, this is 1.0.1
+15:49:26 <jgarzik> Luke-Jr, any chance with http://codepad.org/u89EfIeE ?
+15:49:31 <jgarzik> *change
+15:51:25 <Luke-Jr> I don't have an easy way to test changes in univalue right now, so it will be a bit to answer
+16:05:09 <jonasschnelli> I'm fine with keeping it at jgarzik/univalue ... I think we have moved it because we wanted to get a PR merged? not sure although.
+16:05:31 <jonasschnelli> jgarzik: nice that you try to get upstream packages!
+16:09:25 <jgarzik> jonasschnelli, basic open source upstreaming policy :)
+16:10:24 <Luke-Jr> #10 0xf7fca7ca in UniValue::setNumStr (this=0xffffd348, val_=…) at lib/univalue.cpp:118
+16:10:25 <Luke-Jr> 118         val = val_;
+16:11:22 <Luke-Jr> prior to this, val is:
+16:11:24 <Luke-Jr> (gdb) print val
+16:11:26 <Luke-Jr> $4 = {static npos = <optimized out>, _M_dataplus = {<std::allocator<char>> = {<__gnu_cxx::new_allocator<char>> = {<No data fields>}, <No data fields>}, 
+16:11:27 <Luke-Jr>     _M_p = 0x567d93d4 ""}}
+16:12:27 <jonasschnelli> ^^
+16:13:15 <Luke-Jr> in this case the error is:
+16:13:17 <Luke-Jr> ⁂ glibc detected ⁂ /home/ubuntu/bitcoin/src/bitcoin-cli: free(): invalid pointer: 0x567d93c8 ⁂
+16:32:01 <cfields> Luke-Jr: i see that pretty often, iirc it happens if something goes wrong during startup
+17:25:59 <cfields> Luke-Jr: mind doing a quick check on #7322 ?
+17:28:00 <Luke-Jr> testing
+17:30:04 <cfields> thanks
+17:34:59 <cfields> <sdaftuar> i was just looking over the release notes for 0.12 -- am i right in thinking we should highlight chainstate obfuscation and discuss downgrade issues that coudl result?
+17:35:04 <cfields> ^^ yes
+17:35:30 <cfields> i accidentally ran an obfuscated chainstate on an older version, didn't go well
+17:38:26 <Luke-Jr> it didn't just immediately fail? :x
+17:39:00 <cfields> Luke-Jr: of course, but to a casual user the "why" wouldn't be obvious
+17:39:05 <Luke-Jr> ah
+17:57:26 <cfields> Luke-Jr: aha, i didn't notice the beginning of that stacktrace. facepalm.
+17:59:44 <Luke-Jr> ?
+18:00:30 <cfields> Luke-Jr: it's gone off the rails already in main()
+18:01:55 <cfields> Luke-Jr: $1 says if you build univalue static, travis passes
+18:02:27 <Luke-Jr> cfields: that doesn't fix the problem :p
+18:02:36 <cfields> Luke-Jr: sure, just trying to narrow it down
+18:03:22 * Luke-Jr stabs Ubuntu for valgrind not working
+18:04:17 <cfields> Luke-Jr: btw, you can test on travis much quicker if you delete the other builders in your .travis file
+18:04:26 <cfields> i've resorted to that once or twice
+18:05:28 <Luke-Jr> I have it reproduced in a gitian VM :P
+18:05:41 <cfields> oh, great
+18:07:19 <Luke-Jr> making univalue static in bitcoin-cli results in bitcoind crashing instead
+18:07:26 <Luke-Jr> so you're probably right
+18:08:11 <cfields> init order issue?
+18:15:22 <cfields> Luke-Jr: maybe there's an issue with cmdline args being parsed via univalue at startup? do you know what the passed-in args are?
+18:18:29 <Luke-Jr> it doesn't seem to matter
+18:19:19 <cfields> any args cause a crash?
+18:20:28 <Luke-Jr> no, it needs at least rpcpassword and a method
+18:25:03 <Luke-Jr> cfields: http://paste.ubuntu.com/14497754/ fixes it. :|
+18:25:47 <cfields> wha?
+18:26:46 <cfields> so something's assuming that it has a string value without checking it, i suppose?
+18:27:30 <Luke-Jr> I was given this idea from https://gcc.gnu.org/bugzilla/show_bug.cgi?id=31368
+18:29:45 <Luke-Jr> using : val() is a crash again
+18:32:49 <GitHub11> [bitcoin] MarcoFalke opened pull request #7345: [0.12]  	Add backwards-compatibility issues (chainstate obfuscation) to release notes (0.12...Mf1601-docObfuscation) https://github.com/bitcoin/bitcoin/pull/7345
+18:37:16 <Luke-Jr> cfields: : val("") also crashes
+18:41:05 <cfields> Luke-Jr: can you build with -O0 and do a 'bt full' in gdb?
+18:41:09 <cfields> i'm really curious now :\
+18:42:08 <Luke-Jr> http://codepad.org/P3a2sD7h
+18:43:37 <Luke-Jr> cfields: moving the constructor definition to the lib rather than inline, also seems to work
+18:43:50 <cfields> Luke-Jr: yes, i was just about to suggest that
+18:44:09 <cfields> Luke-Jr: i'm afraid it has to do with compile differences or locales
+18:44:23 <Luke-Jr> ?
+18:45:13 <Luke-Jr> crash remains with --disable-glibc-back-compat FWIW
+18:45:45 <cfields> oh wait
+18:59:11 <Luke-Jr> ?
+19:00:17 <cfields> i'm re-reading the _GLIBCXX_DEBUG docs, trying to see if there are issues passing objects in/out of shared libs
+19:01:13 <cfields> Luke-Jr: can you verify that bitcoin-cli.cpp is built with those flags?
+19:01:27 <Luke-Jr> which flags?
+19:01:56 <btcdrak> meeting in #bitcoin-dev now
+19:33:33 <MarcoFalke> :( Looks like travis doesn't like the nightly builds. Can someone after the meeting check https://blog.travis-ci.com/2014-05-12-why-is-my-build-not-running/
+19:33:52 <MarcoFalke> nightly is running for 2:20 h. (2 h is the max, iirc)
+19:35:12 <GitHub142> [bitcoin] luke-jr opened pull request #7346: 0.12 release notes: Mining Policy Changes (0.12...0.12-release-notes-mining) https://github.com/bitcoin/bitcoin/pull/7346
+19:36:47 <Luke-Jr> cfields: what flags?
+20:13:05 <GitHub181> [bitcoin] morcos opened pull request #7347: Release notes about mining code changes (0.12...rnfixes2) https://github.com/bitcoin/bitcoin/pull/7347
+20:19:39 <Luke-Jr> morcos: what's this nonsense about removal of priority code?
+20:23:39 <Luke-Jr> I guess it predates your PR
+20:23:59 * Luke-Jr fixes in #7346
+20:24:19 <Luke-Jr> morcos: in any case, please rebase 7347 on top of that
+20:27:38 <morcos> Luke-Jr: I did not add that.  I reworded what already was in the release notes that were merged.  I think if you read my changes, you'll agree they did not change meaning.
+20:28:14 <Luke-Jr> morcos: yes, noticed that [20:23:38] <Luke-Jr> I guess it predates your PR
+20:28:26 <morcos> oh, sorry, skipped over that
+20:29:54 <Luke-Jr> sorry for having jumped to conclusions at first
+20:31:18 <morcos> Well as you know I think that is what we should do, but I wouldn't have suggested to put it in there without clearly pointing it out, as I know there is not complete consensus on it
+20:39:16 <Luke-Jr> sigh.. reddit.. downvoted for telling people not to use a literally random yum repository for Bitcoin Core ..
+20:42:56 <paveljanik> and the answer was do not trust the source, read it first? ;-)
+23:33:02 <PRab> I'm getting "cannot stat ‘base-trusty-amd64’: No such file or directory" when trying to run gbuild. Any ideas?
+23:33:25 <Luke-Jr> cfields: http://paste.ubuntu.com/14499832/ also fixes the problem
+23:33:34 <Luke-Jr> PRab: you need to build a trusty VM base
+23:34:21 <PRab> Luke-Jr: How? I don't see that mentioned in https://github.com/bitcoin/bitcoin/blob/master/doc/release-process.md#perform-gitian-builds
+23:34:47 <cfields> Luke-Jr: so it's being instantiated two different ways?
+23:35:07 <Luke-Jr> cfields: no, it seems to be a libstdc++ bug https://gcc.gnu.org/ml/libstdc++/2006-01/msg00162.html
+23:36:08 <cfields> Luke-Jr: we don't use a custom string type, though?
+23:36:35 <Luke-Jr> cfields: it doesn't seem to be restricted to only custom ones :/
+23:36:44 <Luke-Jr> at least in this old version
+23:36:58 <Luke-Jr> PRab: https://github.com/bitcoin/bitcoin/blob/master/doc/gitian-building.md#installing-gitian
+23:38:38 <Luke-Jr> cfields: maybe bitcoin-cli is so simple that it doesn't instantise std::string sufficiently on its own
+23:38:49 <cfields> Luke-Jr: i still suspect that it has to do with the STDCXX debug option on a shared lib, when compiled differently
+23:39:10 <PRab> Luke-Jr: Thanks. I didn't realize I would need to redo any of that. In the past I was able to get away with just following the release-process instructions. I'm guessing it used an older version of ubuntu before.
+23:39:10 <Luke-Jr> I don't understand what that means. I am compiling them the same afaik
+23:39:22 <Luke-Jr> PRab: yes
+23:40:02 <Luke-Jr> jgarzik: so it seems this issue is probably unrelated to univalue, so 1.0.2 tag seems good to go IMO?
+23:40:17 <cfields> Luke-Jr: apparently libstdc++ uses a single address to notate that a string is "empty", and avoids freeing it in that case. If the addresses end up being different, an empty string allocated on the bitcoin side would attempt to be freed by the lib
+23:41:05 <cfields> which would also explain why avoiding the assignment in the header would "fix" the issue
+23:41:08 <Luke-Jr> cfields: hmm
+23:41:26 <Luke-Jr> how is that single address determined? :x
+23:41:28 <cfields> Luke-Jr: you use -fPIC and our hardening opts to build the lib?
+23:42:06 <cfields> (and visibility)
+23:42:29 <Luke-Jr> probably not.. those shouldn't affect ABI though :|
+23:42:46 <cfields> PIC certainly does
+23:42:55 <cfields> though visibility would get ugly, since univalue doesn't handle it
+23:43:03 <Luke-Jr> well, libs are going to be PIC
+23:43:17 <JackH> hi now that we are in bitcoin-core-dev channel, can I suggest something to the core dev's openly
+23:43:19 <Luke-Jr> that last pastebin doesn't make sense with your theory, does it?
+23:44:12 <Luke-Jr> jgarzik: actually, maybe the std::string workaround ought to be in univalue.h?
+23:44:35 <cfields> Luke-Jr: i must admit that one makes no sense to me
+23:44:53 <cfields> unless it's just avoiding them being defined differently
+23:46:15 <cfields> Luke-Jr: i'm going to see if i can reproduce locally
+23:46:38 <Luke-Jr> cfields: want me to just open my VM to you over the net?
+23:46:49 <cfields> oh, sure. that'd be even easier :)
+23:47:13 <cfields> Luke-Jr: not doubting the fix, just trying to understand what's going on
+23:53:26 <Luke-Jr> cfields: I'm currently testing the idea of putting that line in the univalue.h fwi
+23:53:27 <Luke-Jr> fwiw
+23:54:42 <cfields> Luke-Jr: won't that cause nasty link problems?
+23:55:09 <Luke-Jr> I guess we'll find out <.<
+23:55:21 <Luke-Jr> might make the compile much slower though? :/
+23:55:34 <Luke-Jr> perhaps moving the constructors to the lib is the best option
+23:56:24 <Luke-Jr> certainly feels like this build is slower..
+23:57:41 <Luke-Jr> cfields: ok, back to vanilla univalue; all yours
+23:57:54 <Luke-Jr> in case you missed it, the rpc test passed with the template hack
+23:58:16 <cfields> hmm, ok
+23:58:58 <Luke-Jr> (Ctrl-A Esc to use pgup/pgdown keys to scroll in screen)
+23:59:09 <Luke-Jr> (note it freezes the screen until you hit Esc again)

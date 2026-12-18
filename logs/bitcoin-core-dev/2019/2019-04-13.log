@@ -1,0 +1,100 @@
+00:56:07 <kallewoof> jnewbery: haha, thanks! I really need to learn how to push my own PRs though. I realize it's my own fault, I just don't really know how to do it without sounding demanding.
+05:39:11 <fanquake> Have thrown some numbers up into #15751, the speedup is so significant it might be worth putting into 0.18 given another rc.
+05:39:12 <gribble> https://github.com/bitcoin/bitcoin/issues/15751 | Speed up deriveaddresses for large ranges by sipa · Pull Request #15751 · bitcoin/bitcoin · GitHub
+05:40:16 <gwillen> fanquake: it's worth noting that this never comes up unless you do something stupid
+05:40:23 <gwillen> I triggered it by putting in 10k for the lulz, basically
+05:40:30 <gwillen> I'm not aware of anybody ever running into this in actual use
+05:41:55 <fanquake> gwillen no generating 1'000'000s of addrs then o.0
+05:43:48 <gwillen> oh, my bad, I actually ran into _importmulti_ being slow with a huge range, and I am thinking of #15741, which is a different PR
+05:43:50 <gribble> https://github.com/bitcoin/bitcoin/issues/15741 | Batch write imported stuff in importmulti by achow101 · Pull Request #15741 · bitcoin/bitcoin · GitHub
+05:48:18 <gmaxwell> 10,000 isn't absurd in any case... esp since it doesn't auto expand as addresses are used.
+05:51:19 <gwillen> yeah that's fair
+05:51:38 <gwillen> that's sort of why I hit 10k in the first place (the fact that importmulti will give me a static pool and that's it)
+05:51:58 <gwillen> of course real descriptor wallets will obviate all of this in the Glorius Future
+06:55:19 <fanquake> The node used to generate those numbers has finally finished shutting down after a 2hr 3m wait.
+07:09:08 <gwillen> heh!
+11:14:27 <gwillen> achow101: can you provide insight into why the Updater and Signer roles in BIP 174 got combined into the single 'walletprocesspsbt' call in Core?
+11:15:35 <gwillen> it's becoming slightly annoying for some blockstream (Elements) stuff I'm working on, and I am wondering why it wasn't "walletfillpsbt" and "walletsignpsbt" separately
+14:17:23 <harding> If I use sendtoaddress to attempt to pay a bech32 address with a witness version >0, the RPC succeeds (surprising me).  However, the tx isn't added to the mempool and debug.log says "[default wallet] CommitTransaction(): Transaction cannot be broadcast immediately, scriptpubkey (code 64)".  If I try sending the same tx via sendrawtransaction, that fails with the same error code (which I expected).  Is it intentional that 
+14:17:23 <harding> sendtoaddress returns success despite other commands failing and the transaction not making it to the local node's mempool?  Tested on latest master.
+15:08:52 <sdaftuar> harding: that sounds right to me.  mempool policy rejecting such transactions is intentional; we don't want to start accepting version1 transactions until a future softfork is designed.
+15:09:19 <sdaftuar> because the first step to deploying a new softfork is to ensure that policy rules will protect (eg) miners running old software 
+15:10:01 <sdaftuar> wallet support also makes sense, so that we're not gated on the whole ecosystem upgrading to support sending to new address formats every time new features are deployed in new segwit versions
+15:11:28 <luke-jr> Miners should never be running old software.
+15:12:23 <sdaftuar> luke-jr: fine, users running old software
+15:12:49 <sdaftuar> if coordination of software changes were free, this would be much easier
+15:14:32 <luke-jr> mempool policies don't strictly need adjustment for non-miners
+15:14:41 <luke-jr> I mean, it's nice to have, but I don't think it's essential
+15:17:46 <sdaftuar> oh wait, my reasoning is for not being able to spend a v1 output, not for not being able to send to a v1 output
+15:20:27 <sdaftuar> the reason not to allow sending to a v1 output is the same i guess as not being able to send to any other anyone can spend output
+15:20:30 <sdaftuar> ?
+15:20:43 <sdaftuar> which i guess is just footgun protection
+15:21:20 <sipa> yeah
+15:22:12 <sipa> not being able to spend a v1 output is a script execution rule, designed for upgrada safety
+15:22:38 <sipa> i guess there is a separate standardness rule about sending to v1
+15:22:49 <harding> Yeah, that's what I assumed.  And testmempoolaccept and sendrawtransaction do prevent me from sending to a witness v1 address; it's just sendtoaddress (and, I'm guessing, sendmany) that succeed as calls unexpectedly.  They add the tx to the wallet, but it doesn't get added to the mempool.
+15:24:02 <sipa> that's a surprising inconsistency
+15:25:41 <sdaftuar> sipa: i'm surprised you are saying it's surprising -- i thought you wanted it to work that way for the reason i gave above?
+15:25:48 <sdaftuar> perhaps i misunderstood the deployment goals
+15:31:46 <sipa> sdaftuar: well the not-sending-to-v1-mempool rule should be consistent with the wallet, as they have similar goals
+15:32:58 <sipa> i think?
+15:33:37 <harding> Third-party software I've investigated (e.g. Electrum) that implement bech32 sending support currently require that the witness version be 0 so that they don't create policy-invalid transactions.
+15:33:42 <sdaftuar> sipa: if you put aside the issue that we have no user-friendly way to hand a transaction to someone else except via the p2p network, then i think making the wallet refuse to send creates deployment issues in the future
+15:34:07 <sdaftuar> so that when v1 comes out down the road, users will have to p2sh-wrap it in order to use
+15:34:19 <sdaftuar> which is sort of terrible?
+15:38:08 <sdaftuar> if other software projects are already disabling sending to v1 though, then i guess we're in trouble on that front regardless of what we do
+15:41:23 <sipa> sdaftuar: i'm trying to balance my gut feeling "permitting sendkng to v1 feels like such a footgun!" with the fact that we can't do this for p2sh embedded regardless
+15:41:54 <sipa> and there are plenty of other ways to construct an anyonecanspend address
+15:41:56 <harding> I take that back; I just re-checked the Electrum code.  It just contains a redundant check that the witness version is 0-16; I remembered that wrongly because it's a redundancy over the reference library code.  Sorry.
+15:42:49 <sipa> really the protection ought to be in code that creates addresses rather than the code sending to it
+15:58:35 <achow101> gwillen: to reduce the need to use an excessive number of RPC calls just do to make a transaction. it needed to be less than or equal to the number of step the *rawtransaction RPCs did otherwise people probably wouldn't use them
+15:59:21 <achow101> also the logic for updating and signing in core are almost exactly the same.
+15:59:48 <achow101> you can have walletprocesspsbt not sign, there's a parameter to set sign to false.
+16:16:47 <luke-jr> wait, people can't even *send* to unknown witness versions? that seems like a bug and defeats the whole point of Bech32's extensibility in that regard, no?
+16:18:13 <luke-jr> sure, it's anyonecanspend for now, but so is a version 0 witness transaction that's simply an OP_TRUE!
+16:29:41 <sipa> achow101, gwillen: in fact making it sign but not update would be kind of hard
+16:31:32 <harding> luke-jr: yes, that's the case.  https://github.com/bitcoin/bitcoin/blob/master/src/policy/policy.cpp#L62    I don't see any comments about this on the original implementation, https://github.com/bitcoin/bitcoin/pull/11167/files#diff-d22bc3e058f8982972e2eb381a1df668R79
+16:32:31 <achow101> luke-jr: it's nonstandard though. we don't allow sending to nonstandard because nonstandard isn't relayed
+16:33:22 <sipa> achow101: right, but arguably sending to it should be allowed, and allowing it should help upgrading when v1 is actually introduced
+16:33:42 <sipa> spending definitely needs to be nonstandard, but that's an independent check
+16:51:39 <luke-jr> yeah, I can't think of any reason not to allow it to be policy-accepted and even mined
+16:52:21 <luke-jr> otoh, accepting it into the wallet and policy-rejecting from mempool doesn't seem too terrible either
+16:52:32 <luke-jr> it would just sit unconfirmed until some future point where a softfork enables it
+16:52:52 <luke-jr> and IIRC the GUI displays a warning about it when you send
+17:00:22 <harding> luke-jr: just tested, there's no warning in the GUI.
+17:02:42 <luke-jr> hmm, there used to be a generic one for mempool rejecting it
+17:02:51 <harding> luke-jr: just a debug.log entry.  2019-04-13T16:59:27Z [default wallet] CommitTransaction(): Transaction cannot be broadcast immediately, scriptpubkey (code 64)
+17:13:02 <instagibbs> I remember asking for v1+ test in functional suite, guess the only checks that were a createraw/decoderaw round-trip
+17:14:35 <luke-jr> this level of hand-holding really belongs in GUI only and not in RPC
+17:45:51 <sipa> luke-jr: the first question is whether it shohld be relay policy
+17:46:31 <harding> I think that, if you want wallets and services to unconditionally accept bech32 addresses even if they use future witness versions, they need to be accepted into the mempool and mined by default.  Otherwise some griefer is going to initiate 0.0001 withdrawals from various services, get their transactions stuck, and then they're going to either refuse to send to bech32 addresses altogether or just >0 witness versions.
+17:54:55 <bitcoin-git> [bitcoin] crackercracked opened pull request #15812: not generate coverage report on test failures (master...fix-issue-15648-test-coverage-report) https://github.com/bitcoin/bitcoin/pull/15812
+18:46:51 <jnewbery> harding: to answer your original question (why does sendtoaddress return success, even if the tx is not added to the mempool?), that was changed here: #9302
+18:46:55 <gribble> https://github.com/bitcoin/bitcoin/issues/9302 | Return txid even if ATMP fails for new transaction by sipa · Pull Request #9302 · bitcoin/bitcoin · GitHub
+18:47:28 <jnewbery> wallet RPCs that use CommitTransaction() will return true even if AcceptToMemoryPool() fails
+18:47:37 <jnewbery> (that also includes GUI sends)
+18:48:29 <sipa> i guess we need to distinguish between permanent and temporary failure
+18:48:33 <jnewbery> The PR doesn't contain a description/motivation, but I believe the reason is that the transaction exists in the wallet, so the RPC should return the txid so the user can find it
+18:50:00 <jnewbery> sipa: yes. It'd be nice if all RPCs returned an object so fields could be added later. In this case a "accepted_to_mempool" boolean would be helpful, for example
+19:02:17 <harding> jnewbery: thanks.  From the discussion, it looks like the purpose was to allow the wallet to create chains of transactions beyond the default limits and then trickle those into the mempool later as their ancestors got confirmed.  The non-standard witness version error, OTOH, isn't something that's going to resolve itself, so I think the wallet should probably reject what the mempool rejects.  (Distinguishing between temp_fail and 
+19:02:17 <harding> perm_fail, if not more specific classes, seems like a good idea to me.)
+19:04:10 <luke-jr> temp_fail might not be a good fit for future witness versions though
+19:04:16 <luke-jr> since it's potentially a long term
+19:04:27 <luke-jr> condition
+19:04:37 <instagibbs> policy updates usually aren't activated while running the same software, right?
+19:06:17 <luke-jr> I guess it's a tristate too: "used to be okay, no longer is", "currently okay", "currently not okay, but will be in the future"
+19:07:52 <instagibbs> problem is here previously nothing non-sendable had an address to decode
+19:09:19 <harding> luke-jr: the main thing being distinguished in this discussion is unconfirmed tx chains longer than 25 (or larger than 100,000 vbytes), which is a temporary issue, versus future segwit versions which is a long-term issue (months, years, maybe never).  You're right that the second category isn't a perm_fail, but a trying_again_later_wont_help_fail.
+19:09:44 <harding> probably_wont_help*
+19:09:48 <instagibbs> it can also happen with a plain old CreateTransaction making a tx that isn't relay-valid
+19:09:51 <sipa> trying_again_with_the_same_software_wont_helo
+19:09:51 <instagibbs> ie bug
+19:10:05 <sipa> also invalid signature e.g. should fail that way
+19:11:13 <instagibbs> s/IsValidDestination/IsValidRelayDestination/ ? :)
+19:15:55 <sipa> how do i make a proposed meeti g topic?
+19:16:03 <instagibbs> moneyball, ^ :D 
+19:16:55 <harding> sipa: say: moneyball: #proposedmeetingtopic <topic>
+19:18:38 <sipa> moneyball: #proposedmeetingtopic Should send-to-non-v0-witness be standard (spending such outputs is nonstandard independently)
+19:20:23 <gmaxwell> thats what I was thinking
+19:23:29 <jnewbery> moneyball: #proposedmeetingtopic Bitcoin Core design documentation
+19:48:13 <moneyball> updated! https://gist.github.com/moneyball/071d608fdae217c2a6d7c35955881d8a

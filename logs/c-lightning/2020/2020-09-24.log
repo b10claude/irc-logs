@@ -1,0 +1,419 @@
+07:05 <jasan> dr-orlovsky: by the way, 'lightning-cli: Connecting to 'lightning-rpc': Connection refused' usually means your lightningd is not running
+07:05 <jasan> dr-orlovsky: I am able to connect to daki's node.
+08:14 <m-schmoock> anyone that wants to open stracktrace output with line number (file:NUM) in vim without editing the ':' to a ' +' can use the following function in ~/.bashrc
+08:14 <m-schmoock> function vim() {
+08:14 <m-schmoock>     if [[ "$1" =~ ^.*:[0-9]*$ ]]; then
+08:14 <m-schmoock>         set -- $(echo "$1" | awk '{ gsub(/:+/, " +" ); print; }')
+08:14 <m-schmoock>     fi
+08:14 <m-schmoock>     /usr/bin/vim $@
+08:14 <m-schmoock> }
+08:14 <m-schmoock> directly jumps to the location when using i.e.    vim common/daemon.c:38  
+08:14 <m-schmoock> ;)
+08:14 <jasan> m-schmoock: thanks! I will try it.
+08:15 <m-schmoock> can be enhanced by iterating and improving on the awk gsub I guess, but works in 99.9% the cases
+10:44 <dr-orlovsky> jasan: but I am able to establish other connections... Anyway, I will update docker instances with new master and will try again today
+10:46 <jasan> dr-orlovsky: OK, there is yet another node with IPv4 address as well as onion. You can try that one.
+10:48 <jasan> dr-orlovsky: See #4078 which became a postmortem chat
+10:48 <jasan> s/mortem/merge/
+10:51 <dr-orlovsky> :)
+12:24 <m-schmoock> cdecker: we have an issue with malformed SQL. See wallet/db_sqlite3_sqlgen.c  line 1056 and 1057 missing (space before the WHERE) i.e.  UPDATE outputs SET status=?, reserved_til=?WHERE prev_out_tx=? AND prev_out_index=?"
+12:24 <m-schmoock> same for wallet/db_postgres_sqlgen.c
+12:25 <m-schmoock> I found out by using the dblog.py plugin on some other testcases I work on, it crashes because of broken SQL statements
+12:26 <cdecker> Ok, the source for the query is wallet/wallet.c:417
+12:27 <m-schmoock> ah there it is
+12:27 <cdecker> Seems we have a bad string continuation
+12:27 <m-schmoock> is this serious?
+12:27 <m-schmoock> at least to me it looks like it could be serious
+12:27 <cdecker> Ouch, it's part of the release, last touched 2020-07-15
+12:27 <m-schmoock> fck
+12:27 <m-schmoock> sry :/
+12:27 <m-schmoock> ^^
+12:28 <m-schmoock> for some reason this is not covered by a test
+12:28 <cdecker> It seems it's getting called only through the reservation system
+12:28 <m-schmoock> and I found out by chance
+12:30 <cdecker> So far it seems like it's part of the `reserveinputs`, `fundpsbt` and `utxopsbt` RPC calls (the last two only if a reservation was specified)
+12:31 <m-schmoock> I found out by adding the dblog.py plugin to the tests/test_connection.py test_fail_unconfirmed testcases where it crashed because of this
+12:32 <m-schmoock> this testcase is not using the reservation api, right??
+12:33 <cdecker> And `sendpsbt` is also impacted
+12:33 <m-schmoock> also that is not used
+12:33 <m-schmoock> shall I fix it quickly or do you want to handle it personally
+12:33 <m-schmoock> ?
+12:34 <cdecker> Well tracing all the call paths might take some time, but this should have been triggered a number of times with all the calls involved
+12:34 <cdecker> Happy to let you fix it and I can add context to the PR :-)
+12:34 <cdecker> Since you found it credit should go to you for fixing it
+12:34 <m-schmoock> kk. lets get it done quick
+12:35 <cdecker> Pretty sure you know how to fix it ^^
+12:37 <m-schmoock> I wonder if it would be useful to somehow run the complete testsuite one time with the dblog plugin to make sure this will not happen
+12:38 <m-schmoock> but it needs a hack in the pyln test utils or something I guess
+12:38 <cdecker> Well, what I don't get is why this wasn't causing a crash. We bail on syntactic SQL statement errors usually
+12:39 <cdecker> Oh, wait I think I know why it didn't trigger
+12:39 <m-schmoock> yes, thats strange
+12:42 <cdecker> Hm, no, not what I thought, digging further
+12:46 <cdecker> Hm, I can't get my node to choke on this, you were using the dblog plugin you were saying?
+12:48 <m-schmoock> https://github.com/ElementsProject/lightning/pull/4090
+12:48 <m-schmoock> there I describe it
+12:49 <m-schmoock> your need this change i.e.:  https://pastebin.com/yUTHcHgF
+12:49 <m-schmoock> and then execute this particular testcase
+12:50 <cdecker> Gotcha
+12:50 <m-schmoock> thats why I wonder if it would be an option to have a testsuit run with the plugin enforced
+12:50 <m-schmoock> but maybe theres a better was
+12:51 <m-schmoock> *way
+12:55 <cdecker> Very interesting, the only explanation I have for it not failing more often is that the C API of sqlite3 parses it correctly (not combining the `?` placeholder with the `WHERE`), but then once we expand the query with the actual parameters it fails to parse in anything that consumes the expanded query
+12:56 <m-schmoock> hm
+12:57 <m-schmoock> really fishy... if we have this here... I wonder how many testcases fail if I have the dblog plugin into a full run ^^
+12:57 <m-schmoock> hopefully no more than this
+13:01 <cdecker> Yep, I think we found the cause: SQL query expansion results in an unparseable SQL query :-)
+13:02 <m-schmoock> so its just failing for the plugin ?
+13:02 <cdecker> No crashes until the plugin attempts to execute the statement, and thus fails to reply to the hook. If a plugin fails to reply we have to terminate, since it is not safe to continue 
+13:02 <cdecker> Yep, pretty much
+13:03 <m-schmoock> okay, so not really bad
+13:03 <m-schmoock> just ugly and luck
+13:03 <cdecker> Added a comment with these findings on the PR, impact is relatively small and the circumstances are pretty specific
+13:06 <cdecker> I'll run the tests with the dblog plugin, but since we kill some nodes during tests we may get unrelated errors doing so (when the dblog DB gets out of sync with the actual DB)
+13:06 <m-schmoock> yes I know, but thats easy to differentiate
+13:07 <cdecker> Indeed
+13:07 <m-schmoock> just catch for "Error while processing db_write"
+13:07 <m-schmoock> whats the best way to enable a plugin for all tests (except for the ones that already use that plugin) ?
+13:07 <jasan> m-schmoock, cdecker: see https://github.com/ElementsProject/lightning/pull/4091
+13:07 <m-schmoock> hehe
+13:08 <jasan> all hand painted, still wet
+13:09 <m-schmoock> uuuh
+13:09 <m-schmoock> quite some occurences
+13:09 <cdecker> Hehe, yeah that's a one-time fix, no idea how to automate this
+13:10 <jasan> cdecker: I think that after this change there will be no more errs because even when someone will copy&paste, it will be clear.
+13:10 <jasan> And next year I can do it again anyway... ;)
+13:10 <m-schmoock>  lol just what I thought
+13:11 <m-schmoock> cdecker: should I cherry pick jasan change ontop?
+13:11 <jasan> m-schmoock: there were just a couple of those real things, but thanks for noticing it!
+13:11 <cdecker> No, let's not do widespread rewrites just for the sake of it
+13:14 <cdecker> Ok, just reproduced the original issue, now checking all tests ^^
+13:14 <jasan> cdecker: There were many copy&pastes where a line was added and it missed the space. I think it is good to show good example to whoever will add lines in the future.
+13:15 <jasan> not many missed the space
+13:15 <jasan> but many c&p
+13:15 <cdecker> I know, but we need to add tooling to find them instead of doing this manually every blue moon
+13:16 <jasan> Sure. But before you have the tooling this is ready and for free.
+13:18 <cdecker> Yes, but this is (unnecessarily) touching almost ever single SQL statement
+13:19 <jasan> I see.
+13:19 <cdecker> I'd rather fix the broken ones selectively, verify that we addressed the issue and protect us from future ones
+13:20 <cdecker> The impact is small enough that we don't need to rush a fix out, so let's make sure we fix it once and for all
+13:20 <m-schmoock> yup
+13:39 <m-schmoock> cdecker: I use this https://pastebin.com/me3XgMKA
+13:40 <m-schmoock> and almost all tests fail :D
+13:44 <cdecker> I'm using this: https://gist.github.com/cdecker/f743d0dbbc4d6b71188fcd323a22685f
+13:45 <m-schmoock> thats a more organized way of doing it :D
+13:47 <cdecker> I had a couple of goals for this: a) dblog.py is not part of pyln-testing so we need to add it outside, b) we need to have the option to opt out, c) it is only applicable to sqltie3
+13:50 <m-schmoock> yes and yes. the code snippet of dblog.py can be included by ENV switch into the pytest utils
+13:51 <m-schmoock> hm
+13:51 <m-schmoock> nope
+13:51 <m-schmoock> must be a plugin
+13:52 <cdecker> I guess we bumped against the limitations of statement expansion here. A really clean solution would be to return the unexpanded query and a list of bindings, juts like we treat them internally
+13:53 <cdecker> That'd be also way safer and would also be easier to compress (hexdecode binary parameters, deduplicate statement structure, ...)
+13:53 <cdecker> And we'd get postgresql support back for db_write hook calls as well
+14:17 <cdecker> Ok, I think we got them all, just found one last issue
+14:21 <m-schmoock> cdecker: ack. do we patch traevis job to also run TEST_CHECK_DBSTMTS once or do we do it before release?
+14:22 <cdecker> Running on Travis with each change: https://github.com/ElementsProject/lightning/pull/4092
+14:25 <m-schmoock> I see. good
+14:26 <m-schmoock> lets wait for travis
+14:33 <cdecker> Mind if I rephrase the Changelog line a bit, now that we have a better understanding?
+14:33 <m-schmoock> yes sure
+14:33 <m-schmoock> already thought that
+14:34 <m-schmoock> runner 1 keeps failing for no apparent reason
+14:36 <cdecker> Yeah, that's the one which tries to run without python but we have some issues detecting we don't need some of the generated things
+14:46 <m-schmoock> cdecker: I did run locally. all good now. lets give rusty the final call, since it increases test load by another job
+14:47 <cdecker> Sounds good
+14:48 <m-schmoock> i will close the underlying PR ok?
+14:48 <cdecker> jasan: sorry for being so prescriptive before, I appreciate your initiative taking on the issue, didn't want to shut you down
+14:48 <cdecker> Nah, leave the PR open for now
+14:48 <m-schmoock> k
+14:48 <cdecker> We can merge them in order
+14:49 <m-schmoock> jasan: this is normal, we want as little change as required and testcases for all of it. Even thought the statements could be cleaner, since they dont fail (now provably) no reason to change them
+14:58 <m-schmoock> cdecker: you did not rephrase the commit Changelog in #4092 daad121  not sure which one we will pick. Also in #4090 there now not the change for db: Fix statement expansion bugs found through dblog mode
+14:59 <m-schmoock> d7e92abnot sure if you want to force push / rebase again. just for the note
+14:59 <m-schmoock> gotta go now. cu l8er
+14:59 <cdecker> I'll rebase 4092 on top of 4090 now
+16:22 <m-schmoock> cdecker: using TEST_CHECK_DBSTMTS=1 is a neat way to enable SQL debugging
+16:23 <m-schmoock> <3
+19:16 <dr-orlovsky> jasan: made a new build, works perfectly fine: signet channel to you is funded
+19:21 <HelloShitty> Hello peeps
+19:21 <HelloShitty> I'm reading github on how to configure the config file
+19:21 <HelloShitty> I'm a completelly new user to c-lightning implementation
+19:21 <HelloShitty> and in github says:
+19:22 <HelloShitty> To use a configuration file, create a file named config within your top-level lightning directory or network subdirectory (eg. ~/.lightning/config or ~/.lightning/bitcoin/config). See man -l doc/lightningd-config.5.
+19:22 <HelloShitty> I can't make this part to work: 2~
+19:22 <HelloShitty> ups, sorry
+19:22 <HelloShitty> See man -l doc/lightningd-config.5.
+19:23 <HelloShitty> this file doc/lightningd-config.5 doesn't exist inside the repository I downloaded from github
+19:23 <HelloShitty> ohh sorry
+19:23 <HelloShitty> forget
+19:23 <HelloShitty> I was mistyping it
+19:43 <HelloShitty> I have a question about the configuration lines fee-base and fee-per-satshi... What is the relationship between these two? Changing one, changes anything on the other? How does fee-base works on a transaction?
+19:45 <m-schmoock> HelloShitty: so many questions. Normally you dont have to touch routing fees
+19:45 <m-schmoock> the fee-base applies a fixed amount to forwarded HTLCs given in milli-satoshi
+19:46 <HelloShitty> ok, but fees-per-satoshi I can easily understand. But not the other or if they work together, how they work together
+19:46 <m-schmoock> the fee per million-satoshi (ppm) is a relative amount to the size of the forwarded payment 
+19:46 <m-schmoock> the base fee applies fixed plus the relative ppm amount
+19:47 <HelloShitty> ok, I think I get it
+19:47 <m-schmoock> see see ./doc/lightning-setchannelfee.7
+19:47 <m-schmoock> (I wrote it)
+19:47 <HelloShitty> I'm still reading lightningd-config.5
+19:47 <m-schmoock> or ./doc/lightning-setchannelfee.7.md if you use a text editor and not man
+19:47 <HelloShitty> but I'll read that one too for sure
+19:48 <m-schmoock> just if you want to learn about fees
+19:48 <HelloShitty> I'm using vim
+19:48 <HelloShitty> and as this is th first time I'm installing and working with c-lightning
+19:48 <HelloShitty> there are a few terms in the help files I need to get familiar with
+19:48 <HelloShitty> like that HTLC thing
+19:49 <HelloShitty> but for now, I'm only reading and get to know available options in lightningd-config.5
+19:50 <HelloShitty> m-schmoock: one quesiton about the first time we run lightning bin
+19:50 <HelloShitty> and that we also run the bootstrap node script
+19:50 <m-schmoock> the config, all you need to setup is something like this:
+19:50 <m-schmoock> [8$alias=<YOUR_FUNNY_NAME>
+19:50 <m-schmoock> network=bitcoin
+19:50 <m-schmoock> bitcoin-rpcuser=<YOUR_BITCOIND_RPC_USER>
+19:50 <m-schmoock> bitcoin-rpcpassword=<YOUR_BITCOIND_RPC_USER_PASS>
+19:50 <m-schmoock> bitcoin-datadir=/home/<YOUR_BITCOIND_HOME>/.bitcoin
+19:50 <HelloShitty> it has a peer lis inside
+19:50 <m-schmoock> bitcoin-rpcconnect=localhost
+19:50 <m-schmoock> bitcoin-rpcport=8332
+19:50 <m-schmoock> whops, without th [8$ 
+19:51 <HelloShitty> wait, I don't have default options in my btc node
+19:51 <m-schmoock> then change it accordingly
+19:51 <HelloShitty> yes
+19:51 <m-schmoock> you know how to generate a bitcoind rpc user?
+19:51 <HelloShitty> no not yet
+19:52 <HelloShitty> is it mandatory?
+19:52 <HelloShitty> I just started lightning yesterday and only issued a getinfo command
+19:52 <HelloShitty> I was reading about config file now
+19:52 <HelloShitty> It's too much info... lol. Need to take baby steps
+19:52 <m-schmoock> yes, this is mandatory I guess
+19:53 <HelloShitty> but allow me to do some basic questions that I might not easily find answers
+19:53 <HelloShitty> why lightning needs to know about bitcoin-datadir ?
+19:53 <HelloShitty> I mean, I started it with no options or config file and it ran
+19:54 <HelloShitty> didn't complaint about missing bitcoin datadir or such
+19:54 <m-schmoock> I think it does not not need, but it needs an RPC user for sure
+19:54 <HelloShitty> ah oki
+19:54 <HelloShitty> But, that also rises another question
+19:55 <HelloShitty> when I run lightning-cli getinfo, am I not already issuing an RPC command ?
+19:55 <HelloShitty> Isn't this an RPC command itself?
+19:55 <HelloShitty> I mean, this command will go to an RPC server, will be interpreted and then the result will be returned to lightning daemon which present the result in JSON format
+19:55 <m-schmoock> you can generate a RPC user by using this (from bitcoin core soources)  ./share/rpcauth/rpcauth.py
+19:55 <HelloShitty> or something like this, no?
+19:56 <m-schmoock> too many question in too little time :D
+19:56 <HelloShitty> indeed, I'm sorry
+19:56 <m-schmoock> lightning-cli getinfo issues an RPC command to lightnind not bitcoind
+19:57 <HelloShitty> yes, that's what I said
+19:57 <HelloShitty> I guess
+19:57 <m-schmoock> try to create an RPC test user, put it in ~/lightning/config as described above
+19:57 <m-schmoock> then restart lightnind and try getinfo
+19:57 <HelloShitty> the getinfo command worked wven without me creating an RPC user
+19:57 <HelloShitty> that's why I was asking about the need of an RPC user
+19:57 <HelloShitty> but let me try
+19:58 <m-schmoock> ig it shows you the bitcoind running and blockheight and such its working
+19:58 <HelloShitty> yes
+19:58 <HelloShitty> it did
+19:58 <HelloShitty> but I never created an RPC user
+19:59 <HelloShitty> I'll show you, in a bit, my config file. Let me just finish and save it
+19:59 <m-schmoock> not sure how it can run without RPC user :D it need to communicate to bitcoind somehow
+20:00 <HelloShitty> ok, gimme a minute and I'll show you the command output without creating any user
+20:00 <az0re> m-schmoock: From `lightning-cli help setchannelfee`: s/routed trhough the channel, an proportional fee of 1,000 satoshi/routed through the channel, a proportional fee of 1,000 satoshi/
+20:00 <HelloShitty> maybe it gives that output by default but not the output it should in case an RPC user existed
+20:01 <m-schmoock> az0re: thx :D make a PR ?
+20:01 <az0re> I would love to but GitHub will not allow me to sign up
+20:01 <m-schmoock> indeed a typo of mine
+20:02 <m-schmoock> lol?
+20:02 <az0re> (using Tor Browser)
+20:02 <m-schmoock> okay, thats insane
+20:02 <m-schmoock> you will have you reasons, so Im fine
+20:02 <az0re> It's Kafkaesque; the CAPTCHA fails on signup.  I get the green check mark, then clicking "Join" gives me a CAPTCHA error.
+20:02 <m-schmoock> -.-
+20:02 <m-schmoock> az0re: if you dont mind ill fix the typo then
+20:03 <m-schmoock> so, gotta go now. cu l8er gn8
+20:03 <az0re> When I try to submit a webform support request, they use the same CAPTCHA.  I can't submit the support form about the CAPTCHA failure because, get this, the CAPTCHA fails!
+20:03 <az0re> Yes, go ahead
+20:03 <az0re> Then, to top it off, when I email support@github.com, they decline my ticket and auto respond that they only accept support tickets via their web interface.
+20:04 <HelloShitty> m-schmoock: whhen I start lightningd I see this in the very first line:
+20:04 <HelloShitty> 2020-09-24T20:03:26.429Z INFO    plugin-bcli: bitcoin-cli initialized and connected to bitcoind.
+20:04 <az0re> That looks like it's working, thenm
+20:04 <az0re> then*
+20:04 <HelloShitty> :)
+20:05 <HelloShitty> So, do you still think I need to create an RPC user?
+20:05 <HelloShitty> getinfo command also works
+20:06 <az0re> You see the block height in getinfo?
+20:06 <az0re> Then it works
+20:06 <HelloShitty> blockheight": 649815,
+20:06 <az0re> But you should probably still set an RPC user/password
+20:06 <HelloShitty> ok
+20:06 <az0re> Yup
+20:07 <HelloShitty> now I tried with the config file
+20:07 <HelloShitty> but it says
+20:07 <HelloShitty> lightningd: /home/narayan/.lightning/bitcoin/config line 4: network: not permitted in network-specific configuration files
+20:07 <HelloShitty> I set it to network=bitcoin
+20:07 <az0re> Remove that
+20:07 <az0re> You're already in the bitcoin-specific config
+20:08 <az0re> ~/.lightning/bitcoin
+20:08 <HelloShitty> ahh, ok
+20:08 <HelloShitty> I understand the context of the message now
+20:13 <HelloShitty> az0re: does the config file accepts relative paths like ~/Downloads/bitcoin-20.1/bin/bitcoi-cli ?
+20:14 <HelloShitty> I tried to point it to my current bitcoin binaries folder and datadir, but it says datadir doesen't exist
+20:14 <HelloShitty> and tells me to test it with a command and an echo 'Hello World' at the end
+20:14 <HelloShitty> and this command works
+20:14 <t0mix> HelloShitty, you'll need to set rpcuser only if you run c-lightning under different user than bitcoind. otherwise, rpc cookie is used
+20:15 <HelloShitty> I never set an RPC user neither on bitcoind nor in c-lightning
+20:15 <t0mix> you don't need to.. as I said.
+20:15 <t0mix> you run both under same user, right?
+20:15 <HelloShitty> yes
+20:15 <HelloShitty> that's only me on this computer
+20:16 <HelloShitty> and both bitcoind and lightningd are runnig under the same Debian user
+20:16 <t0mix> sure, but you can run multiple c-lightning instances.. :)
+20:16 <HelloShitty> *user account
+20:16 <HelloShitty> ok
+20:16 <HelloShitty> But in this case, I'm running only one
+20:16 <HelloShitty> so, no RPC user needed, as I understand
+20:16 <t0mix> like, I'm using spark wallet, and for that I have dedicated user and c-ln instance
+20:17 <t0mix> yup, not needed
+20:17 <HelloShitty> but the problem is that paths in lightning config file are not being accepted
+20:17 <t0mix> can't you use absolute paths?
+20:17 <az0re> Why don't you just use absolute paths?
+20:18 <HelloShitty> not working even with absolute paths
+20:18 <HelloShitty> going to ouble check but I think paths are fine
+20:18 <t0mix> anyway, what are you trying to set? =D
+20:18 <HelloShitty> bitcoin-cli=/home/naarayan/Downloads/bitcoin-0.20.1/bin/bitcoin-cli
+20:18 <HelloShitty> crap
+20:18 <HelloShitty> I see an error now
+20:18 <HelloShitty> lol
+20:19 <t0mix> you don't need to specify bitcoin-cli .. or do you? =|
+20:19 <HelloShitty> ok, good
+20:19 <HelloShitty> I'm not using Debian repository version of bitcoin
+20:19 <HelloShitty> I'm using the one I clone from github which is different
+20:19 <HelloShitty> but I haven't uninstalled the repository one
+20:20 <HelloShitty> so, binaries of bitcoin in PATH are older
+20:20 <t0mix> I see.. then just uninstall and set your env
+20:20 <HelloShitty> than the ones from github clone repository
+20:20 <HelloShitty> yeah, I'll do that later, when I'm happy with 20.0.1
+20:20 <t0mix> btw, you have that one from repository still running? (I guess you do)
+20:20 <HelloShitty> no no
+20:21 <HelloShitty> I'm only running the one from github clone folder
+20:21 <HelloShitty> or better, let me check
+20:21 <t0mix> how is your c-lightning running? without bitcoin-cli? am I missing something? =D
+20:22 <HelloShitty> I have bitcoin-cli in that folder I pasted here
+20:22 <t0mix> when you execute "bitcoin-cli" without defining full path.. it works?
+20:22 <HelloShitty> ~/Downloads/bitcoin-20.1/bitcoin-cli
+20:23 <HelloShitty> yes, but that's DEbian repo version
+20:23 <HelloShitty> not the one from github clone
+20:23 <HelloShitty> that's why I set those in config file
+20:23 <t0mix> and config gave you error
+20:23 <HelloShitty> so that it sees the github clone folder versions instead of Debian repos
+20:24 <HelloShitty> I mistyped the folder path
+20:24 <t0mix> ah
+20:24 <HelloShitty> ./home/naarayan/.... instead of ./home/narayan/...
+20:24 <HelloShitty> now it started
+20:25 <HelloShitty> but I think I might still be running bitcoind from Debian repositories and bitcoin-cli from github folder
+20:25 <HelloShitty> That's what I need to check
+20:25 <t0mix> ps -ef|grep bitcoind
+20:26 <HelloShitty> now I'm running github version of the deamon for sure
+20:29 <HelloShitty> Now, when we start lightning deamon, we have the choice to run that bootstrap-node.sh script
+20:29 <HelloShitty> it has a list of peers inside
+20:29 <HelloShitty> Who are those peers?
+20:29 <HelloShitty> Are like peers considered stable and known? Why are those peers included in that script?
+20:33 <t0mix> I see the list, but no idea what is its purpose. to collect gossip data? 
+20:33 <t0mix> I'm sure rusty knows :D
+20:34 <HelloShitty> ok, well, questions keep popping up. Hope you don't mind to answer whenever you can and know
+20:35 <t0mix> very happy to answer.. I'm not a pr0 ninja turbo.. but one day.. ONE DAY!
+20:35 <HelloShitty> So, only running lightning deamon, is not of a big deal for itself, right?
+20:35 <HelloShitty> So, lightning needs to connect to other peers everytime we lauanch the deamon, yes?
+20:36 <HelloShitty> Or by just running the deamon without running that bootstrap script, already helps the network in some way?
+20:39 <t0mix> well, you need to build channels to make any difference to network. gossip data should be map of whole network (as far as I understand). .. so you only get the "map", which you can then use to find routes.
+20:39 <t0mix> (might be wrong on that one. I have surface scratching knowledge here.)
+20:41 <HelloShitty> So, what's abbout the nodes in 1ml.com site?
+20:42 <HelloShitty> I'm actually wathicng a video of someone installing c-lightning and setting it up with spark and etc
+20:42 <HelloShitty> and he shows this site where e can find nodes and other statistics about lightning network
+20:42 <t0mix> 1ml.com is data extracted from gossip_store and dressed in nice graphic
+20:43 <t0mix> you can use it
+20:43 <HelloShitty> Which makes me think that we need to connect to one of those nodes to be able to do anything. Am I wrong?
+20:43 <HelloShitty> I can I just setup a channel between you and me and eschange payments between us?
+20:43 <HelloShitty> exchange*
+20:43 <t0mix> yes, that's how it works
+20:43 <HelloShitty> 2nd sentence of mine? lol
+20:44 <t0mix> you can connect to my node, then fund the channel
+20:44 <HelloShitty> or the first?
+20:44 <HelloShitty> ah, that's what I thought
+20:49 <HelloShitty> now, I'm going to try to connect it via Tor
+20:49 <HelloShitty> bitcoin core is behind tor
+21:54 <HelloShitty> I tried to connect to a node in 1ml.com site
+21:54 <HelloShitty> bit it always says conenction refused
+21:54 <HelloShitty> Is it me missing something?
+21:56 <t0mix> have you tried more then 1 node?
+21:57 <t0mix> maybe the node lightning is down atm
+21:58 <HelloShitty> I tried ACINC
+21:58 <HelloShitty> ACINQ I mean
+21:58 <HelloShitty> Can try another one
+22:00 <HelloShitty> nope
+22:00 <HelloShitty> lightning-cli connect 030c3f19d742ca294a55c00376b3b355c3c90d61c6b6b39554dbc7ac19b141c14f
+22:00 <HelloShitty> {
+22:00 <HelloShitty> "code": 401,
+22:00 <HelloShitty> "message": "52.50.244.44:9735: Connection establishment: Connection refused. "
+22:00 <HelloShitty> }
+22:00 <HelloShitty> gonna try a few more
+22:01 <HelloShitty> My node is now behind tor
+22:01 <HelloShitty> not sure that's a game changer or not
+22:02 <HelloShitty> I am using non standard ports
+22:02 <HelloShitty> I'm not using 9735, for instance
+22:02 <az0re> What is your proxy config?
+22:02 <HelloShitty> but I think that cannot prevent me from connecting
+22:03 <HelloShitty> I have this:
+22:03 <HelloShitty> proxy=127.0.0.1:9050
+22:03 <HelloShitty> bind-addr=127.0.0.1:9735
+22:03 <HelloShitty> addr=statictor:127.0.0.1:9051
+22:03 <HelloShitty> always-use-proxy=true
+22:03 <HelloShitty> but changed 9050 for another port
+22:04 <HelloShitty> and also the 9735 is different
+22:04 <az0re> Why did you change 9050?
+22:04 <az0re> Is your tor listening on another port(s)?
+22:04 <HelloShitty> because I usually change default ports to something else
+22:04 <az0re> Also not sure about this: addr=statictor:127.0.0.1:9051
+22:04 <az0re> Isn't 9051 the control port?
+22:04 <HelloShitty> I took that from here: https://lightning.readthedocs.io/TOR.html
+22:04 <HelloShitty> yes
+22:05 <HelloShitty> 9051 is the control port for bitcoin core too
+22:05 <HelloShitty> not sure this should/must be the same or different
+22:06 <HelloShitty> I'm sorry, control port is also different
+22:06 <HelloShitty> but it's working with bitcoin core
+22:07 <HelloShitty> May I try to connect to your node or is that a security issue doing that with someone you don't know?
+22:07 <az0re> I use command line arguments, but here's mine: /home/user/lightning/lightningd/lightningd --network=bitcoin --mainnet --bind-addr=127.0.0.1:9735 --announce-addr=<onion address>:9735 --proxy=127.0.0.1:9050 --always-use-proxy true [...]
+22:08 <HelloShitty> hum, I see 2 I don't have
+22:08 <az0re> I guess there is some stuff you can do to tell tor to create a hidden service over the control port
+22:08 <HelloShitty> --mainnet
+22:08 <HelloShitty> and --announce-addr
+22:08 <HelloShitty> but isn't mainnet the same as saying --network=bitcoin ?
+22:08 <az0re> But I recommend just manually creating a hidden service and setting the announce address manually
+22:08 <az0re> No, there is bitcoin testnet
+22:09 <HelloShitty> So, how would I add --mainnet to my config file? Do you know?
+22:09 <az0re> Oh, I'm wrong
+22:10 <az0re> From the --help:
+22:10 <az0re> --mainnet                            Alias for --network=bitcoin
+22:10 <az0re> So it's redundant in my case
+22:10 <HelloShitty> ok
+22:10 <HelloShitty> You want to try to connect to my node? To see if you can?
+22:11 <az0re> Sure.  /msg me the details
+22:11 <HelloShitty> ok
+22:21 <t0mix> did you work it out?
+22:29 <az0re> Nope...
+22:31 <t0mix> az0re, any message in your logs?
+22:32 <t0mix> why connection was refused
+22:33 <az0re> Yes, but it includes his pubkey
+22:33 <az0re> Hang on, let me sanitize it
+22:35 <az0re> user@host:~$ lightning-cli connect <pubkey>
+22:35 <az0re> {
+22:35 <az0re>    "code": 401,
+22:35 <az0re>    "message": "Error connecting to [redacted].lseed.bitcoinstats.com: Tor server reply: host unreachable. [redacted].lseed.bitcoinstats.com:9735: Connection establishment: Connection refused. Error connecting to [redacted].lseed.darosior.ninja: Tor server reply: connection refused. [redacted].lseed.darosior.ninja:9735: Connection establishment: Connection refused. "
+22:35 <az0re> }
+22:36 <darosior> Ouch my seednode is down.
+22:38 <t0mix> az0re, that's the message you got when tried to connect to HelloShitty?
+22:39 <t0mix> if he is using non standard LN port, pubkey won't be enough.. probably
+22:43 <az0re> Yup exactly
+22:45 <t0mix> su just try "lightning-cli connect <pubkey>@<onion>:<port>
+22:53 <az0re> Yeah, next step
+22:53 <az0re> His node is offline now, though
+22:53 <az0re> Will try tomorrow
+23:43 <polydin> can anyone help with a simple call of multifundchannel ?
+23:43 <polydin> having trouble with the array declaration

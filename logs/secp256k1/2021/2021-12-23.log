@@ -1,0 +1,75 @@
+14:28 <real_or_random> sipa: could we (in theory) have secp256k1_gej_add_ge_nonuniform with a non-uniform addition law and get away with it for ecmult_gen?  
+14:36 <real_or_random> maybe because our ecmult_gen algorithm simply never adds a point to itself (as in the the musig-dn circuit)? I'm not sure. 
+14:43 <sipa> You'd need a special case for handling infinity in ecmult_gen, but other than that, I guess it could work?
+14:45 <real_or_random> you mean infinity where? as the result or as an intermediate result?
+14:49 <sipa> As the final result.
+14:50 <sipa> I think the current ecmult_gen code will never reach an intermediary infinity unless the final result is infinity.
+14:50 <sipa> And it won't reach doubling unless you can solve the ECDLP.
+14:52 <real_or_random> hm yeah I mean the scalar being zero is not hard to handle as a special case
+14:53 <sipa> Making it guaranteed to not hit doubling either would be nice.
+14:53 <sipa> Especially if it could be combined with multicomb.
+14:54 <real_or_random> oh there's multicomb, I always forget about it
+14:54 <sipa> I vaguely remember multicomb exploiting some positive/negative symmetry, so perhaps it actually always does that.
+14:54 <sipa> But I'd need to swap in the details.
+14:57 <real_or_random> our uniform secp256k1_gej_add_ge  has 7 mul and 5 sqr, the best uniform in EFD needs one fewer sqr
+14:57 <real_or_random> *best non-uniform
+14:57 <sipa> Plus a ton of cmovs etc.
+14:58 <real_or_random> right yeah, whether it's really better depends on the "fast" operations too
+14:58 <real_or_random> I'll leave a note in the multicomb PR or in a separate issue. probably nothing we consider before multicomb
+14:59 <sipa> Which reminds me. It requires rebasing. And documentation.
+14:59 <real_or_random> :D
+15:00 <sipa> I remember when I first made the change to have signing be actually constant-time, it took 90 us.
+15:01 <real_or_random> When I think about it, I feel I should do more high-level stuff (protocols, QA, ...). But then I get nerdsniped by performance improvements
+15:01 <sipa> Now it's 23 us on my desktop. I wonder how much of that is CPUs having become faster the past 7 years.
+15:01 <real_or_random> hehe
+15:02 <real_or_random> but to be honest, you and peter and all the others are anyway more skilled when it comes to performance, so I should really work on the protocols :P
+15:08 <real_or_random> by the way, the much lower hanging fruit is sha256 overrides...
+15:08 <sipa> Yes.
+15:08 <sipa> I also wonder how much of our time in tests is actually SHA256?
+15:08 <real_or_random> and offering a better ecdsa nonce function 
+15:09 <sipa> The test randomness uses the rfc6979 RNG function...
+15:09 <real_or_random> yeah, right, we could replace that one too
+15:10 <real_or_random> I'm just not inclined to spend a lot of time optimizing the tests... ^^
+15:13 <real_or_random> I guess we should really prioritize the overrides now. in particular now that we have schnorr sigs
+15:13 <real_or_random> where SHA256 is computed in libsecp, not in core...
+15:21 <sipa> I'm not sure it will actually make a tangible difference.
+15:25 <real_or_random> idk, maybe over an entire initial sync? :P yeah, but anyway, we should do it ^^
+15:25 <sipa> I believe that non-accelerated SHA256 is around 15 cycles/byte on modern x86_64, or 960 cycles per compression. For signing we do 3 hashes, or 5 compressions, so around 1.3 microseconds.
+15:25 <sipa> That's more than I had expected.
+15:26 <real_or_random> I pinged elichai2 in https://github.com/bitcoin-core/secp256k1/issues/702
+15:26 <sipa> For verification it's only 2 compressions I think.
+16:32 <sipa> Switching to a faster RNG for tests is a small but measurable speedup.
+16:32 <sipa> I had hoped for more.
+17:38 <real_or_random> how much is it?
+17:38 <sipa> from ~34.0s to ~32.9s
+17:38 <sipa> with iter=64
+17:39 <real_or_random> hm, yeah, is it then worth doing it?
+17:40 <sipa> that would be a reasonable question if i hadn't already done it :)
+17:40 <real_or_random> could also replace it with plain SHA256 then 
+17:40 <real_or_random> hm ok yeah ^^
+17:40 <sipa> Of course, it's not unreasonable to say it's not worth reviewer time.
+17:42 <sipa> I like triple negations and I cannot fail to not tell lies.
+17:43 <real_or_random> how will this affect the randomness tests? 
+17:43 <sipa> If it's a good RNG (which the paper at least claims...), so it shouldn't affect anything.
+17:44 <sipa> Well, non-cryptographic PRNG.
+17:44 <real_or_random> ok what was the purpose of the randomness tests? 
+17:44 <real_or_random> just check if we're not screwing up horribly?
+17:44 <sipa> Yeah, I guess.
+17:45 <real_or_random> well ok yeah, but then we move from rfc6769 to testing an internal function. which may be ok 
+17:45 <sipa> "Finally, our years-long maintained randomness tests actually have a purpose!"
+17:46 <real_or_random> by the way, an idea I recently had is to hash all the "computation" results in the tests and output the result. and then see if it matches across platforms in CI, maybe   adding one run per target
+17:46 <real_or_random> seed = commit hash ^^ or similar
+17:46 <sipa> we already output one final 16-byte value extracted from the internal RNG.
+17:46 <sipa> So if that matches, all inputs should be the same.
+17:47 <sipa> We could feed some outputs back into the RNG, I guess?
+17:47 <real_or_random> yeah, this is only about the inputs
+17:47 <sipa> Right, though some outputs may affect control flow of the test routines.
+17:47 <real_or_random> we could feed back outputs, which would be much more interesting
+17:48 <real_or_random> well all "outputs" should be deterministic. otherwise I don't consider it an output
+17:48 <real_or_random> so this may involve serializing fe elements to make sure they're the same across 32bit/64bit etc
+17:49 <real_or_random> but anyway, going through tests.c is a non-trivial amount of work 
+17:49 <sipa> yeah
+18:39 <real_or_random> we need to stop opening PRs, we can't keep up ^^  *just opened another one*
+19:55 <sipa> Reading up on multicomb again, I could believe there is a way to structure it so that it never doubles/cancels.
+19:55 <sipa> Maybe I should simulate it exhaustively for a small group.
+19:55 <sipa> I probably want demo python code anyway for it.

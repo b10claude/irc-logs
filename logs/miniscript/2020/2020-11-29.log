@@ -1,0 +1,169 @@
+01:45 <darosior> Hmm now i'm in doubt with regard to parsing. Why do we have a parse_descriptor() method in addition to FromStr impl ? Intuitively it seems that parse_descriptor() is ""higher level"" and FromStr is just about the tree, so i implemented the checksum check in parse_descriptor but maybe it should actually be part of the FromStr impl as well ?
+02:28 <andytoshi> iirc parse_descriptor was only there to return a key map
+02:29 <andytoshi> i think from_str should definitely handle checksums
+03:54 <sanket1729_> darosior: indeed. So, for that PR we can remove the check from Segwitv0, but we still need the check_witness function
+03:54 <sanket1729_> because it checks whether the actual constructed witness follows the rules
+03:55 <sanket1729_> for sane scripts, satisfier would always work, but for insane scripts, it can produce witness that is nonstandard which is why we need that function. 
+10:09 <afilini> dariosor: yeah I think it looks good the way you've done it
+10:10 <afilini> and I made a typo in your name, sorry darosior :/
+10:57 <darosior> afilini: ok, thanks!
+10:57 <darosior> Sure :)
+10:58 <darosior> sanket1729_: but as andytoshi pointed out (00:38), this would be detected at parse time ?
+13:49 <andytoshi> it might not be if you use parse_insane
+13:50 <andytoshi> sanket1729_: do you know offhand if there are standardness rules that apply to the witness script by itself?
+13:50 <andytoshi> that are not consensus rules?
+14:46 <darosior> andytoshi: iirc there is the script size that is part of policy
+14:49 <andytoshi> sigh why is bitcoin so weird
+14:50 <andytoshi> yeah, i see, it's on pieter's miniscript page, there's a 3600 byte limit
+14:50 <andytoshi> oh, i think though, "insane" does not mean "nonstandard"
+14:52 <andytoshi> yeah ok phew
+14:52 <andytoshi> darosior: ok, so sanket1729_'s comment on the PR is right ... we always (sane or insane) check global policy limits when parsing
+14:53 <andytoshi> i don't think there's anywhere in rust-miniscript where we allow non-standard things to slip by
+14:53 <darosior> andytoshi: so we should drop the checks at satisfaction time ?
+14:53 <andytoshi> yep     
+14:55 <andytoshi> an unrelated thing that i've been musing about ... if we have a script that you can satisfy, but only if you grind your signatures to be tiny, we do the right thing there right?
+14:55 <andytoshi> that is, when we're actually satisfying, we don't assume signatures are 73 bytes anymore, we use the actual signature size?
+14:56 <darosior> I think they always are 71 ?
+14:56 <darosior> At least i've assumed so
+14:57 <andytoshi> are you disputing my specific number, or the general crux of what i'm saying?
+14:57 <andytoshi> 71 sounds like a normal sig but i think our worst-case bounds all use 73
+14:57 <andytoshi> but i could be wrong
+14:58 <darosior> Oh no we account for 73
+14:58 <darosior> I was wrong
+14:58 <andytoshi> ok .. regardless, we do that when estimating bounds .. but when we're checking our satisfaction limits, we don't do this right?
+14:58 * darosior checks
+14:59 <darosior> We don't check each witness element size, so i don't think we account for a specific size for the sigs
+15:00 <darosior> Maybe for legacy Ctx..
+15:00 <darosior> We do check it for legacy and use 73 
+15:01 <andytoshi> o.o     
+15:01 <darosior> But that makes sense, doesn't it ?
+15:02 <andytoshi> no, if we're checking whether a satisfaction is valid we have an actual signature
+15:02 <andytoshi> so why would we make up a number
+15:02 <darosior> I think we check it at parse time, we don't have the satisfaction yet
+15:03 <darosior> So we account for the worse-case satisfaction given this script?
+15:03 <andytoshi> this isn't a global limit though
+15:04 <andytoshi> ok, it looks like the only relevant limits here are MAX_SCRIPTSIG_SIZE (legacy only) and MAX_STANDARD_P2WSH_STACK_ITEMS (which doesn't vary with signature length)
+15:04 <andytoshi> i don't expect either to be checked at parse time
+15:04 <andytoshi> because they are local properties
+15:05 <andytoshi> we also have MAX_SCRIPT_ELEMENT_SIZE and i'm curious when that _ever_ shows up in rust-miniscript..
+15:05 <andytoshi> oh right lol
+15:05 <andytoshi> in p2sh scripts are stack elements
+15:05 <andytoshi> jeez this is ridiculous
+15:05 <andytoshi> anyway
+15:06 <andytoshi> as expected ... neither of the two limits i mentioned are checked at parse time. they are both part of Context::check_local_policy_validity
+15:07 <darosior> I thought it was called at parse time, my bad.
+15:07 <darosior> It's called by the compiler though :)
+15:07 <andytoshi> yes :) the compiler will assume 73 bytes
+15:07 <andytoshi> and won't ever make policies that you need to grind sigs to satisfy 
+15:07 <andytoshi> which is probably the right thing :P
+15:08 <darosior> But it *could* be checked at parse time, right ?
+15:08 <darosior> And probably should then
+15:08 <andytoshi> what? MAX_SCRIPTSIG_SIZE?
+15:08 <andytoshi> no. it's a local property
+15:09 <darosior> Like MAX_ELEMENTS
+15:09 <andytoshi> so, we technically could, but i think this would be conceptually confuse]d
+15:09 <andytoshi> we refuse to parse scripts which are globally invalid
+15:10 <andytoshi> but we don't refuse to parse scripts which have locally invalid branches ... even if every branch is locally invalid for every possible satisfaction
+15:10 <andytoshi> we could do that. and then we would need 50 extra words to explain the parsing-time checks and we'd refuse to parse the 0 script
+15:11 <darosior> Yeah, right :)
+15:11 <andytoshi> (or maybe we wouldn't refuse to parse the 0 script? i guess it doesn't violate any limits .. that would be even more confusing)
+15:11 <andytoshi> the 0 script is interesting beceause all satisfactions are locally valid. and all satisfactions are locally invalid
+15:12 <andytoshi> and the above is true with "all" replaced by "no"
+15:12 <darosior> How so ?
+15:12 <andytoshi> vacuously
+15:14 <darosior> What is an example of a both locally valid and locally invalid satisfaction?
+15:14 <andytoshi> there is none. there are no satisfactions of 0
+15:15 <andytoshi> that doesn't contradict any of my claims
+15:15 <darosior> So you meant "all DIsatisfactions are locally valid" ?
+15:15 <darosior> Oh i get it
+15:15 <darosior> Because there are none, they are all valid ?
+15:16 <andytoshi> no, i didn't say anything about dissatisfactions
+15:17 <darosior> So because there is no satisfaction for 0, all satisfactions for 0 are locally valid ?
+15:17 <andytoshi> darosior: correct
+15:17 <darosior> :)
+15:19 <andytoshi> sanket1729_:  i also can't find anywhere we check MAX_SCRIPTSIG_SIZE when satisfying
+15:20 <andytoshi> i also really think we should rename all the check_local functions in Context to check_everywhere_local
+15:21 <andytoshi> and add global_ or everywhere_local_ to all the Context methods that don't have one of those already
+15:21 <andytoshi> and add actual local checks, which take a satisfaction in some format
+15:26 <andytoshi> i guess we'd add an associated type to Context representing a satisfaction. which for segwit stuff would be a Vec<Vec<u8>> and for legacy would be a Script
+15:26 <andytoshi> i can maybe do this today
+15:27 <andytoshi> but somehow my weekends are always way overbooked :)
+18:13 <sanket1729_> andytoshi: we check MAX_SCRIPTSIG size over here https://github.com/rust-bitcoin/rust-miniscript/blob/977a3671a35b3558eaba6f73f1093507176d3781/src/miniscript/mod.rs#L307
+18:15 <sanket1729_> andytoshi: right now our satisfier finds witness as Vec<Vec<u8>>(both in segwit and legacy)
+18:15 <sanket1729_> which we then convert to scriptsig and do the checks in check_witness
+18:16 <sanket1729_> > i can't find where in the code we refuse to lift scripts which are locally invalid ... i think we only check timelocks
+18:16 <sanket1729_> true. that is indeed a bug. I will address that today
+18:19 <sanket1729_> darosior: are we on the page for PR #196? Since the checks are satisfaction time(not script creation time), we need to check the stack size(segwit) and scriptsig_size(legacy)
+18:19 <andytoshi> oh oops i was on pr196 not master
+18:20 <darosior> sanket1729_: yep, will restore my original commit
+18:20 <darosior> And remove the SCRIPT_SIZE check, which is checked at parsing time right?
+18:20 <sanket1729_> I also agree with andytoshi maybe better names for these things would save us lot of mental reasonin
+18:20 <sanket1729_> darosior: yeah
+18:21 <andytoshi> 18:16 < sanket1729_> true. that is indeed a bug. I will address that today
+18:21 <andytoshi> thanks, though bear in mind that it is a sunday :)
+18:21 <sanket1729_> I have been away for 3 days now :) . 
+18:21 <andytoshi> ok :)
+18:22 <sanket1729_> even if out names for context checks are very long, we should rename them. 
+18:23 <darosior> Then i think we should also check for other satisfaction-related limits ?
+18:23 <darosior> Like each element size
+18:23 <sanket1729_> *end up being long
+18:23 <andytoshi> darosior: yeah, those should all be in check_witness
+18:23 <sanket1729_> darosior: miniscript never produces anything more than 73 bytes
+18:23 <sanket1729_> so, we don't really need to check it. 
+18:23 <andytoshi> i'm ok with the name check_witness though it could be called check_local to be consistent
+18:23 <andytoshi> oh yeah, element size specifically is unnecessary
+18:24 <darosior> Ok
+18:25 <sanket1729_> I looked over bitcoin core consensus.h and policy.h to find all checks. Right now, the only thing we don't check is whether during the execution the stack + altstack size could be than 1000 elemnts
+18:25 <andytoshi> nice
+18:26 <andytoshi> and interesting question whether we can hit that without exceeding the initial stack elem limit
+18:26 <andytoshi> i guess if you wrap a timelock that takes 0 stack elements and pushes a 1 onto the stack
+18:26 <sanket1729_> stack limi is only for segwit
+18:26 <andytoshi> ah
+18:26 <sanket1729_> I think we can for legacy
+18:27 <sanket1729_> but the opcodes is 200 only
+18:27 <sanket1729_> so maybe we can't
+18:27 <sanket1729_> But we would need that check for Taproot. 
+18:27 <andytoshi> i think op_1 doesn't count toward the opcode limit
+18:28 <sanket1729_> but we also need to drop the timelock
+18:28 <andytoshi> yeah
+18:28 <andytoshi> i had been thinking just of the 1 fragment by itself
+18:28 <sanket1729_> which requires 1 opcode
+18:28 <andytoshi> but you can't chain them together without booland or some opcode
+18:29 <andytoshi> all in all i'm fairly confident we don't need to check this limit :P
+18:29 <andytoshi> though you're right that in taproot there won't be other limits to protect us
+18:32 <sanket1729_> I think we also exceed in legacy as follows l:l:l:l:l(time) where l is likely wrapper. the satisfaction would require 1000 op_1
+18:32 <sipa> sanket1729_: stack limit is checked after every opcode
+18:32 <sipa> in all script types
+18:33 <sipa> sum of number of elements on altstack + number of elements on normal stack can't exceed 1000 at any time
+18:33 <andytoshi> sanket1729_: i'm confused l: takes op_if/op_else_op_endif
+18:33 <andytoshi> which all count toward the opcode limit
+18:33 <sanket1729_> ah
+18:33 <sanket1729_> oops
+18:34 <sanket1729_> right, it is not possible in legacy. 
+18:35 <sanket1729_> but in tapscript, that could be an issue. I am thinking about whether "checking the initial stack size in miniscript enough for assuring check stack+alt stack size in execution"?
+18:37 <sanket1729_> The answer is no. The fragment `thresh(1000, pk, v:time, v:time, v:time, v:time, ....)` has only 1 initial witness, but the stack size might increase to 1000
+18:39 <andytoshi> you can't put vs in a threhsold
+18:39 <andytoshi> but i think you can just use 1 in place of v:time there
+18:39 <sanket1729_> we can make them tv
+18:39 <andytoshi> tv still is not d
+18:40 <andytoshi> hmm i guess 1 is not either
+18:41 <sanket1729_> we can do I think we can do `and_b(time,and_b(time,and_b(time ... ))_`
+18:42 <sanket1729_> forgot the :s or :a wrapper for and_b
+18:42 <andytoshi> i'm unconvinced, every and_b consumes two stack elems and pushes 1
+18:42 <sanket1729_> but we get the element from script and not from initial stack
+18:42 <sanket1729_> in case of after/older
+18:43 <andytoshi> okay, but it's not increasing the number of stack elements, it's decreasing it
+18:43 <andytoshi> 1 adds a single elem. so does and_b(1,1). and so on
+18:43 <andytoshi> oh lol i see
+18:43 <sanket1729_> it's recursive and_b
+18:43 <andytoshi> yep
+18:48 <sipa> hmm, did we just forget about this 1000 runtime stack limit?
+18:48 <sanket1729_> It is possible to detect whether tapscript miniscripts can exceed that limit. But it is too large that I wonder if it worth the effort.
+18:48 <sipa> i have code for reasoning about input stack sizes
+18:48 <sipa> bit not for runtime stack sizes
+18:49 <sipa> but if we forgot about this, our random fuzzing against core validation should have failed
+18:49 <sipa> ah
+18:49 <sipa> i think it's impossible to hit this with standard scripts
+18:49 <sanket1729_> yep, we are discussing tapscripts
+18:49 <sipa> because either the opcode limit, or the input size limit can be exceeded
+18:49 <sipa> yep, in tapscript i think we should

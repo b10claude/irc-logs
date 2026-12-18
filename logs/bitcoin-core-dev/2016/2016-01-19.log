@@ -1,0 +1,211 @@
+00:32:25 <sdaftuar> lpersona: the way rbf works is that a new transaction must pay more in total fee than all the transactions it evicts
+00:36:05 <lpersona> sdaftuar: tks - i'm trying to find on the code where the sum of descendant fees is kept to be used by RBF, and also check if it's only for immediate descendants or if it keeps the entire tree of descendants - is it part of txmempool?
+00:37:46 <sdaftuar> in main.cpp, see AcceptToMemoryPoolWorker
+00:38:26 <sdaftuar> while each transaction in the mempool caches its fee with descendants, for RBF purposes we walk the descendants of all the transactions that are conflicted, so that we don't double count
+00:38:50 <sdaftuar> (ie in situations where a child transaction has 2 parents, both of which are being replaced)
+01:12:50 <sdaftuar> cfields: around?
+01:16:01 <cfields> hi
+01:18:03 <sdaftuar> if you have a few minutes i was hoping to get some help with a build issue i'm having in #7222
+01:18:22 <sdaftuar> (sorry to bother you with this, i'm sure i'm doing something silly)
+01:19:07 <cfields> sdaftuar: sure. looking
+01:19:11 <sdaftuar> somehow i broke the qt build when i took some code out of rpcblockchain.cpp
+01:20:21 <cfields> sdaftuar: do you see the error locally too? or just on travis?
+01:20:29 <sdaftuar> yeah i see it locally as well
+01:20:57 <sdaftuar> i added a new file, policy/rbf.h and policy/rbf.cpp
+01:21:20 <sdaftuar> the functions added were previously used in both rpcblockchain.cpp and wallet/rpcwallet.cpp
+01:21:23 <sdaftuar> and linking was fine
+01:21:45 <sdaftuar> when i deleted the code that invoked it from rpcblockchain.cpp, linking bitcoin-qt broke
+01:21:59 <sdaftuar> i assume i screwed up the makefile?
+01:22:10 <cfields> ah, some dependency thing then. i'll pull it down and build
+01:22:19 <cfields> sdaftuar: probably created some circular dep
+01:24:53 <sdaftuar> ah, ok if the makefile is fine, then i can probably track down my circular dependency.  <embarrassed>
+01:26:58 <cfields> sdaftuar: nm, not that. i don't see where it was moved from (different commit?), but looks like you need rbf.cpp in a lib other than _server
+01:27:44 <sdaftuar> yeah i force pushed (too quickly it seems!), blew away the commit where it was building
+01:27:53 <sdaftuar> is there a simple fix to the Makefile?
+01:28:23 <cfields> building now. i'm not familiar with what's changing here, so i'll have to poke around for a min
+01:37:00 <sdaftuar> hmm, moving policy/rbf.cpp from libbitoin_server to libbitcoin_wallet appears to make the build work, with the wallet and without
+01:39:48 <cfields> sdaftuar: right, i'm seeing the same. so turns out there is a circular dep between wallet and server
+01:40:02 <sdaftuar> ah, is that something i introduced?
+01:40:32 <cfields> hmm, maybe not circular. bitcoind links with the order jumbled around...
+01:40:38 <cfields> let me see if everything links this way
+01:52:20 <cfields> sdaftuar: still trying to understand. i don't see how this is altering the wallet's deps
+01:52:48 <sdaftuar> well, rpcwallet.cpp depends on policy/rbf.cpp
+01:53:35 <sdaftuar> and nothing else does now
+01:53:45 <cfields> sdaftuar: yea, but wallet depends on tons of other stuff from server
+01:53:50 <sdaftuar> somehow does that cause libbitcoin_server to optimize it out?
+01:53:55 <cfields> (unless i'm missing somehting obvious?)
+01:54:27 <sdaftuar> no, that's what i understand too!
+01:55:00 <sdaftuar> is it crazy for me to put policy/rbf.cpp in libbitcoin_wallet?  it looks funny, though it seems to work...
+02:00:45 <cfields> sdaftuar: mm, i'd prefer to figure out what make it different
+02:00:47 <cfields> still poking
+02:01:22 <sdaftuar> i see what you mean about the library order being different for qt than for bitcoind
+02:04:23 <sdaftuar> if i rearrange the library order for qt, i think that also solves the problem.  testing a bit more
+02:04:50 <cfields> well the wallet order is tangled anyway. worth fixing even without this issue
+02:08:46 <sdaftuar> no, looks like that change i made to the qt build didn't actually fix it
+02:11:03 <cfields> heh, built with a stale .a? i did that :)
+02:11:13 <sdaftuar> yeah i think so :)
+02:13:53 <sdaftuar> uh, i'm not sure how i overlooked this.  bitcoind also doesn't compile. this qt stuff is a red herring.
+02:13:58 <sdaftuar> er
+02:14:02 <sdaftuar> bitcoind doesn't link i mean
+02:15:02 <phantomcircuit> sdaftuar, git clean -fdx
+02:15:15 <cfields> sdaftuar: right. it was the same on travis
+02:15:24 <cfields> i've been playing with bitcoind here
+02:15:56 <cfields> sdaftuar: i'm pretty sure this is building up to a facepalm. i just don't see what sets this apart.
+02:18:54 <cfields> rpcwallet locks cs_main ffs. it's obviously not a new dep.
+02:29:44 <cfields> sdaftuar: ok, here we go
+02:30:05 <sdaftuar> cfields: solution?
+02:31:06 <cfields> sdaftuar: yes. let me build clean before i spout more dumb stuff though.
+02:31:40 <cfields> sdaftuar: ok, you were right a long time ago
+02:31:58 <sdaftuar> when i said i probably did something silly?
+02:31:59 <cfields> <sdaftuar> somehow does that cause libbitcoin_server to optimize it out?
+02:32:00 <sdaftuar> :)
+02:32:28 <cfields> looks like if an object isn't use at all in the lib, it'll leave it out
+02:33:30 <cfields> which also doesn't make any sense, but one step at a time :)
+02:33:31 <sdaftuar> wow, okay. i really don't understand computers, because i would have thought that the whole point was you don't know if something linking against your library might use it?
+02:33:53 <cfields> if(!OptInRBF(CTransaction())) return false;
+02:34:11 <cfields> throw that in main.cpp somewhere, and it'll link
+02:34:43 <sdaftuar> hm.  so where does that leave us?  are we building the libraries the wrong way somehow?
+02:34:50 <cfields> er, fix the func name. I nuked the "Signal" cause i thought the preprocessor might've been screwing with it
+02:35:46 <cfields> sdaftuar: still investigating.
+02:36:19 <sdaftuar> oh interesting, somehow referencing just one function must pull in teh whole file?
+02:42:31 <cfields> sdaftuar: still not making any sense. playing around.
+03:14:48 <sdaftuar> cfields: i'm going to call it a night soon.  i've pushed up a temporary hack (just moved rbf.cpp -> libbitcoin_wallet) to make travis happy for now while we figure out the right way to solve this
+03:14:59 <sdaftuar> cfields: Thanks for diving into this, sorry if I sucked away your evening!
+03:15:32 <cfields> sdaftuar: np. i'm not sure there's much of a fix. our libs don't work how libs usually do, they're all inter-connected...
+03:16:06 <cfields> they're supposed to be listed from most to least dependent, and the linker makes a note of what syms are needed along the way...
+03:18:18 <cfields> but in our case, they need eachother. so there's no ordering where the linker can sanely mark unresolved deps along the way. i suppose we just happen to be inter-connected enough to trick it into working :)
+03:18:34 <sdaftuar> that is more than a little disturbing :)
+03:44:40 <PRab> I think I found a bug with the RC's Banned peers display.
+03:45:10 <PRab> I had a peer that was supposed to be unbanned about an hour ago, but it is still showing up there.
+03:45:23 <PRab> Should I report this as an issue on github?
+03:45:50 <Luke-Jr> PRab: probably
+03:46:27 <PRab> I wonder if it doesn't refresh until the gui is closed and reopened. Testing...
+03:46:37 <PRab> Nope, still there.
+03:49:44 <PRab> I think I got the relevant details in https://github.com/bitcoin/bitcoin/issues/7377
+08:42:12 <GitHub199> [bitcoin] laanwj pushed 3 new commits to master: https://github.com/bitcoin/bitcoin/compare/21376af183ff...668906fcf27b
+08:42:13 <GitHub199> bitcoin/master fada0c9 MarcoFalke: [travis] Fail when documentation is outdated
+08:42:14 <GitHub199> bitcoin/master faeda0e MarcoFalke: [travis] Run contrib/devtools/check-doc.py early
+08:42:14 <GitHub199> bitcoin/master 668906f Wladimir J. van der Laan: Merge pull request #7280...
+08:42:18 <GitHub66> [bitcoin] laanwj closed pull request #7280: [travis] Fail when documentation is outdated (master...MarcoFalke-2015-travisDoc) https://github.com/bitcoin/bitcoin/pull/7280
+09:15:28 <GitHub40> [bitcoin] laanwj opened pull request #7378: devtools: replace github-merge with python version (master...2016_01_python_github_merge) https://github.com/bitcoin/bitcoin/pull/7378
+11:29:37 <GitHub178> [bitcoin] jtimon closed pull request #6597: Chainparams: Don't check the genesis block (master...chainparams-genesis-no-check-0.12.99) https://github.com/bitcoin/bitcoin/pull/6597
+11:59:14 <GitHub134> [bitcoin] laanwj pushed 2 new commits to master: https://github.com/bitcoin/bitcoin/compare/668906fcf27b...3b43cad9d059
+11:59:15 <GitHub134> bitcoin/master 39a525c ptschip: Do not download transactions during inital sync
+11:59:15 <GitHub134> bitcoin/master 3b43cad Wladimir J. van der Laan: Merge pull request #7164: Do not download transactions during initial blockchain sync...
+11:59:19 <GitHub58> [bitcoin] laanwj closed pull request #7164: Do not download transactions during initial blockchain sync (master...tx_getdata) https://github.com/bitcoin/bitcoin/pull/7164
+12:23:49 <GitHub104> [bitcoin] laanwj pushed 2 new commits to master: https://github.com/bitcoin/bitcoin/compare/3b43cad9d059...f9fd4c288484
+12:23:50 <GitHub104> bitcoin/master fd83615 Peter Todd: Improve CheckInputs() comment about sig verification
+12:23:51 <GitHub104> bitcoin/master f9fd4c2 Wladimir J. van der Laan: Merge pull request #7281: Improve CheckInputs() comment about sig verification...
+12:24:00 <GitHub3> [bitcoin] laanwj closed pull request #7281: Improve CheckInputs() comment about sig verification (master...2016-01-improve-checkinputs-comment) https://github.com/bitcoin/bitcoin/pull/7281
+12:27:29 <wumpus> sdaftuar: I'm not sure I quite understand why rbf.cpp should be part of the wallet - does it use any wallet functions?
+12:29:31 <wumpus> I understand it's only used in the wallet, but having it in policy then linking it only into the wallet is a bit strange
+12:29:56 <wumpus> cfields, what circular dependency is this? we should get rid of it 
+12:30:35 <wumpus> come on, this linker behavior can't be so random we have to do something random to make a problem seem to go away
+12:31:11 <wumpus> I'll take a look...
+12:32:33 <wumpus> also I don't understand why github says #7222 has 'conflicts that need to be resolved', even though travis apparently builds it
+12:36:28 <wumpus> I don't think server can depend on the wallet in any way, if we do a --disable-wallet build the wallet library won't even be built
+12:47:28 <wumpus> oh it does - the problem is that the RPC calls for the wallet are referenced from libbitcoin_server. this may be solved by something like #7307, which moves the registration of the wallet RPC calls to the wallet itself
+12:48:35 <wumpus> and that's only part of it, there are other parts of e.g. init.cpp which are part of the server and make direct calls into the wallet
+12:50:09 <wumpus> basically, we need to get rid of all #ifdef ENABLE_WALLET code in bitcoin_server library
+12:50:36 <wumpus> that's too much for 0.12 backport so I agree on sdaftuar 's intermediate "hack"
+13:09:08 <sdaftuar> wumpus: thanks for taking a look.
+13:09:51 <sdaftuar> wumpus: will look at the new merge conflicts (was clean when i last pushed)
+13:10:13 <wumpus> oh sorry if I broke your pull
+13:11:10 <wumpus> seems a conflict in listtransactions.py
+13:11:13 <sdaftuar> yeah
+13:11:16 <sdaftuar> hmm
+13:12:03 <sdaftuar> oh yeah the mocktime thing
+13:12:05 <sdaftuar> in #7164
+13:12:56 <wumpus> yeah
+13:14:28 <wumpus> should be easy to resolve
+13:14:37 <wumpus> (add-add conflict)
+13:14:38 <sdaftuar> yep agreed.
+13:15:07 <sdaftuar> just want to make sure the 0.12 backport will be clean before i push
+13:19:23 <sdaftuar> ok when i fix the issue and try to cherrypick to 0.12, i get a conflict to resolve.  it's easy to fix, but would it better to open a second PR for the 0.12 branch which is clean?
+13:30:05 <sdaftuar> ah, if i just move my new method to further down in the file, then no conflict in 0.12.  i'll just do that for simplicity
+14:53:12 <bsm117532> Is it possible to be invited to the bitcoincore slack channel?  Is relevant dev discussion happening there or is it essentially all here?
+15:26:49 <michagogo> Slack?
+15:35:21 <jonasschnelli> bitcoincore.slack.com (no invitation required)
+15:41:01 <instagibbs> bsm117532, mostly a community outreach deal. CEOs, press, others actually idle there now
+15:43:50 <bsm117532> Ok thanks
+15:47:05 <bsm117532> instagibbs: It looks like I can't log into bitcoincore.slack.com without an invitation.  But not so concerned about it, the last thing I need is another chat I have to pay attention to!
+15:47:46 <michagogo> What is that, who uses it, and what for?
+15:48:12 <bsm117532> Let's just use IRC. ;-)
+15:56:25 <instagibbs> michagogo, "mostly a community outreach deal. CEOs, press, others actually idle there now"
+16:42:30 <btcdrak> bsm117532: you can get an invitation from https://slack.bitcoincore.org
+16:43:15 <btcdrak> instagibbs: it's also for Bitcoin Core community to gather
+16:43:35 <btcdrak> it's not a replacement for IRC or developer collaboration though, that remains in IRC.
+16:43:42 <instagibbs> ^^ that's what I meant
+16:49:48 <bsm117532> Thanks btcdrak.  Looked briefly, this looks like it's probably about as useful as the #bitcoin IRC channel (very low signal/noise, no serious dev discussion)...
+17:54:54 <GitHub38> [bitcoin] MarcoFalke opened pull request #7380: [qa] Disable salvagewallet check (master...Mf1601-qaDisableSalvagewalletCheck) https://github.com/bitcoin/bitcoin/pull/7380
+18:05:18 <cfields> wumpus: thanks for having a look. yes, of course fixing the real dependency issue is the way to go :)
+18:11:41 <gmaxwell> Freeking malloc in glibc on linux calls open on files in proc.
+18:57:18 <GitHub27> [bitcoin] MarcoFalke closed pull request #7380: [qa] Disable salvagewallet check (master...Mf1601-qaDisableSalvagewalletCheck) https://github.com/bitcoin/bitcoin/pull/7380
+19:15:29 <michagogo> cfields: just checking, you saw that wumpus figured out the fix, right?
+19:15:58 <cfields> michagogo: the gitian issue, you mean?
+19:16:09 <michagogo> yeah
+19:16:37 <michagogo> (at the cost of a non-matching in hash)
+19:16:52 <cfields> michagogo: yea, i saw. did't look into it, though. I guess lxc doesn't install python but kvm does, somehow?
+19:17:01 <michagogo> It would seem so.
+19:17:14 <cfields> weird
+19:18:24 <cfields> i suppose we should put it in the descriptor then. obviously it's needed, even if it happens to be pulled in by something else already
+19:18:28 <michagogo> I guess it boils down to debootstrap vs pxc
+19:18:32 <michagogo> lxc*
+19:19:02 <michagogo> Yeah, I wonder what changed from 0.11 to 0.2
+19:19:36 <michagogo> 0.12*
+19:19:37 <cfields> michagogo: does trusty only install python3 by default, maybe?
+19:19:50 <cfields> (or default to it)
+19:19:51 <michagogo> If so, kvm should also fail
+19:20:16 <michagogo> And I don't think they're there yet. IIRC I saw on the MLs that they're working on removing it from the default packages in xenial...
+19:20:48 <cfields> michagogo: i was thinking part of the kvm install switched the default somehow
+19:20:57 <cfields> but yea, that doesn't really make sense
+19:21:07 <michagogo> the question is really what does debootstrap do different from vmbuilder
+19:21:46 <michagogo> And yeah, https://wiki.ubuntu.com/Python confirms. Under "Plans for 16.04": UOS for Xenial had a session on the removal of Python 2.7 from the default images/seeds. 
+19:24:00 <cfields> ok
+19:30:24 <michagogo> so there are 3 real questions. 1) why does debootstrap not install python? 2) what changed from 0.11 to 0.12? and 3) why does this only affect OS X?
+19:30:33 <Luke-Jr> cfields: I'm trying to add a depends pkg for qtsvg, and I have it with a dependencies on qt, but how do I get qmake? :/
+19:35:05 <cfields> michagogo: unsure on all counts :\
+19:35:13 <cfields> Luke-Jr: yuck, what's qtsvg for?
+19:35:23 <Luke-Jr> cfields: I want to make the icons SVG only? :/
+19:35:51 <cfields> Luke-Jr: isn't that just a config switch for the qt build?
+19:35:59 <cfields> to enable the svg module?
+19:36:23 <Luke-Jr> no, qtsvg is the svg module
+19:37:36 <cfields> Luke-Jr: right. ./configure ... -svg
+19:37:47 <Luke-Jr> …
+19:39:07 <cfields> Luke-Jr: oh, i see the confusion, i think
+19:39:43 <cfields> Luke-Jr: we grab the modules, put them in place, then tell qt's main configure which ones to build
+19:40:05 <Luke-Jr> cfields: yuck? :P
+19:40:28 <Luke-Jr> why can't packages use their dependencies?
+19:41:01 <cfields> Luke-Jr: shrug, it never seemed to work well for me to try to split it into native/target builds
+19:41:11 <Luke-Jr> oh!
+19:41:11 <cfields> you're welcome to give it a shot, of course :)
+19:41:19 <Luke-Jr> so I need to depend on native too, makes sense
+19:41:50 <michagogo> So the answer is to add ..qtsvg....tar.gz to the qt package file list, and then add the configure flag?
+19:41:50 <cfields> Luke-Jr: yea, the tools are native, but qt doesn't make it easy to _just_ build the native parts. so in the end, it's easier to just build it all in one go
+19:41:53 <Luke-Jr> eh, but there's no native-qt pkg
+19:42:31 <cfields> Luke-Jr: what michagogo said. see qttranslations as an example
+19:42:41 <Luke-Jr> cfields: that's ugly though :<
+19:42:55 <cfields> Luke-Jr: very.
+19:43:07 <cfields> Luke-Jr: maybe they've fixed it up lately and you'll have better luck these days splitting it up
+19:43:18 <Luke-Jr> :|
+19:43:27 <Luke-Jr> so how would I get access to qmake?
+19:43:58 <cfields> Luke-Jr: you'd have to create a native package for just qmake/rcc/etc
+19:44:09 <Luke-Jr> eh, nothing else already uses qmake?
+19:44:43 <cfields> then add that as a dependency to the child package
+19:44:54 <cfields> Luke-Jr: no, only qt internally
+19:45:04 <Luke-Jr> i c
+19:45:21 <cfields> Luke-Jr: see protobuf as an example of native/target split
+19:46:18 <Luke-Jr> nah, if you and Gentoo both couldn't figure it out, I'll give up and go the qttranslations route
+19:46:45 <cfields> Luke-Jr: heh, they do it the same way?
+19:47:13 <Luke-Jr> no, but they don't make qmake available independently
+19:47:30 <cfields> Luke-Jr: from what i could tell last time, trying to build just the native tools was painful, as well as trying to force the rest of the build stuff to use an out-of-tree qmake/rcc
+19:48:22 <cfields> Luke-Jr: they probably make lots of assumptions that the versions being built are the ones used to compile the rest. kinda understandable.
+20:13:21 <Luke-Jr> //home/ubuntu/cache/common/qttools-opensource-src-5.5.0.tar.gz: OK
+20:13:23 <Luke-Jr> tar: /home/ubuntu/cache/common/qtsvg-opensource-src-5.5.0.tar.gz: Cannot open: No such file or directory
+20:13:27 <Luke-Jr> cfields: any idea why it wasn't fetched? :x
+20:15:23 <cfields> Luke-Jr: not without seeing what you changed
+20:49:53 <Luke-Jr> cfields: http://codepad.org/dioh3N8s
+21:00:02 <cfields> Luke-Jr: looks ok to me...
+21:00:39 <cfields> Luke-Jr: though i just noticed, our hash-check isn't actually working there. we need to change those "echo foo > bar" to "echo foo >> bar"
+21:00:44 <cfields> only the last one's getting hashed :\
+21:01:28 <Luke-Jr> :/

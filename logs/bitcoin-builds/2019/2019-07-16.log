@@ -1,0 +1,259 @@
+15:38 <dongcarl> All my Guix changes have been upstreamed... Need to mess with inferiors and channels now...
+15:39 <dongcarl> Also started a spreadsheet for the qt debugging... Should be able to find the problem with systematic log parsing...
+15:39 * dongcarl should get the job description of "systematic log parser"
+16:32 <jb55> certified grep technician
+16:33 <dongcarl> yuuup
+16:57 <cfields> dongcarl: here works :)
+16:58 <dongcarl> Hello!
+16:58 <dongcarl> Okay, so I did some digging...
+16:58 <dongcarl> It seems when we cleaned up libtool archives, qt fails to pick up XLib
+16:58 <dongcarl> But! It still works...
+16:59 <dongcarl> Because xcb is a replacement for XLib (from my research)
+16:59 <cfields> Sorry for not chiming in on the deps stuff more. I really want to review it all at once, I just haven't had a chance yet.
+16:59 <dongcarl> cfields: No worries at all, we're just glad you're here now :-)
+16:59 <dongcarl> So I guess the question is... Can we just ditch XLib?
+17:00 <cfields> Mmm. IIRC xcb was intended to be a replacement for XLib, but stuff ends up requiring both...
+17:00 <cfields> That's the foggiest, most vague memory ever, though. I'd have to go back and re-learn how it's all glued together.
+17:00 <dongcarl> I've been reading from: https://www.x.org/wiki/guide/xlib-and-xcb/
+17:01 <dongcarl> Do you have any recollections of: https://github.com/bitcoin/bitcoin/pull/5915
+17:01 <cfields> Ugh, yeah.
+17:02 <dongcarl> One sec while I upload some logs
+17:02 <cfields> I don't think that should be much of an issue anymore, though. IIRC it was a single binary release that caused issues.
+17:03 <dongcarl> cfields: Okay I see... So in the qt configure summary... It seems like it doesn't use XLib anymore after failing to pick it up
+17:04 <cfields> And that runs ok?
+17:04 <dongcarl> cfields: To the best of my recollection, yes...
+17:05 <dongcarl> Here's the configure summary: https://gist.github.com/dongcarl/292ca770b8a78b9d9a5c8cf282c67613
+17:05 <cfields> Maybe qt's dependencies have narrowed over the years?
+17:05 <cfields> I definitely tried to build it as minimally as possible.
+17:06 <dongcarl> This is curious: Using system-provided XCB libraries .. no
+17:06 <dongcarl> shouldn't it pick up depends XCB as system-provided?
+17:07 <cfields> $(package)_config_opts_linux += -qt-xcb
+17:07 <dongcarl> It seems to me that... because we give qt -qt-xcb, we don't even use
+17:07 <dongcarl> right...
+17:07 <dongcarl> We don't even use the xcb we build then...
+17:08 <cfields> I'm afraid you're trying to oversimplify this a bit.
+17:08 <cfields> Somewhere there's a doc about how qt-xcb works, sec
+17:08 <dongcarl> https://doc.qt.io/qt-5/linux-requirements.html
+17:11 <cfields> The '-qt-xcb' configure option can be used to get rid of most xcb- dependencies. Only libxcb will
+17:11 <cfields> still be linked dynamically, since it will be most likely be pulled in via other dependencies anyway.
+17:11 <cfields> This should allow for binaries that are portable across most modern Linux distributions.
+17:12 * dongcarl digesting
+17:12 <cfields> https://code.qt.io/cgit/qt/qtbase.git/tree/src/plugins/platforms/xcb/README
+17:13 <dongcarl> cfields: Ah!
+17:13 <cfields> X is kinda a hydra
+17:13 <dongcarl> s/kinda/the definition of/
+17:14 <dongcarl> Okay, so. That made things much more clear
+17:14 <cfields> qt basically does what we do, attempts to bake as much in as possible, and require only a minimal abi.
+17:14 <cfields> In this case, they still require libxcb at runtime. So you have to build one to link against.
+17:15 <dongcarl> cfields: Oh, they dlopen libxcb at runtime?
+17:15 <dongcarl> Oh sorry
+17:15 <dongcarl> linked dynamically
+17:15 <dongcarl> right
+17:15 <cfields> They could get by with just the headers if that were the case :)
+17:15 <cfields> I assume they can't because X libs get put in all kinds of weird places.
+17:15 <dongcarl> Okay so, we should definitely keep libxcb in our tree, correct?
+17:15 <cfields> Yep
+17:16 <cfields> But I wouldn't have expected it to work without Xlib. I thought it ended up being required for some annoying sync calls or something.
+17:17 <dongcarl> Huh...
+17:17 <dongcarl> Yeah we can verify that everything works without XLib, are you expecting qt builds to fail or for bitcoin-qt to fail at runtime?
+17:19 <cfields> I would have expected that to cost us some features. Most notably, putting stuff on the screen :)
+17:19 <cfields> I'll read up more and get you a better answer on that.
+17:21 <dongcarl> cfields: Okay cool! So for https://github.com/bitcoin/bitcoin/pull/5915, can we just revert?
+17:22 <cfields> Looks like we can if we're comfortable assuming libxcb-xkb < 1.10 is sufficiently deprecated.
+17:22 <cfields> Let's see...
+17:23 * dongcarl is thankful for the help
+17:26 <cfields> Grr, I can't find packages for ubuntu older than Xenial
+17:26 <dongcarl> cfields: https://pkgs.org/download/libxcb
+17:27 <dongcarl> 14.04 is 1.10
+17:27 <cfields> Ok
+17:28 <cfields> Mmm, blah, the whole point of doing the qt compat builds is so that they run even on old stuff.
+17:28 <cfields> Sec, let me rehash that bug. IIRC it was an include-order thing.
+17:29 * dongcarl is thankful
+17:29 <cfields> Ok, right, got it.
+17:29 <cfields> So, the general problem is...
+17:29 <cfields> qt builds its own libxcb-* stuff...
+17:30 <cfields> which is just a copy of the libxcb source tree, which they build internally, then add a few wrappers for..
+17:31 <cfields> Problem is, during our configure, we used a big hammer to pass CFLAGS/CXXFLAGS in, which ended up frontrunning theirs, causing qt's internal xcb to be built against depends headers, rather than their internal ones.
+17:32 <dongcarl> cfields: Why is that bad?
+17:33 <cfields> dongcarl: imagine if you're building bitcoind, and it picks up and builds against /usr/include/validation.h instead of ours.
+17:34 <dongcarl> Oh I see......
+17:34 <cfields> It might work, if you copied src/validation.h to /usr/include for some reason. But it's intending to be including an internal file.
+17:34 <cfields> So...
+17:35 <dongcarl> Okay but don't we want qt to build their libxcb-* stuff against the libxcb we built?
+17:35 <cfields> We did that because we used a nasty env var that gcc/clang respected. It was a quick hack. I should've fixed it more cleanly.
+17:35 <cfields> dongcarl: this IS their libxcb build. This is all internal...
+17:36 <cfields> dongcarl: maybe I should've said upfront, this was a fix for a legit upstream qt bug.
+17:36 <cfields> It was just a really nasty/lazy fix.
+17:37 <cfields> So it's possible (probable) that it's been fixed upstream anyway. And beyond that, I'm pretty sure we don't use the nasty env var thing anymore, so it probably shouldn't be an issue anyway...
+17:37 <cfields> (sorry, braindumping to catch myself back up)
+17:37 <dongcarl> No worries, more info is always good
+17:37 <cfields> Checking now to see if we still do that
+17:40 <dongcarl> cfields: I'm verifying now that the `bitcoin-qt` produced by a build where qt didn't pick up X11 works perfectly, and `ldd` doesn't show `libX11.so` at all
+17:40 <dongcarl> also verified that our 0.17.1 release `bitcoin-qt` DID have `libX11.so` in `ldd` output
+17:41 <cfields> Neat, ok.
+17:41 <cfields> Let's table that for a min though and finish up on the headers thing.
+17:41 <dongcarl> Sounds good.
+17:42 <cfields> So, can I give you some homework? We can test to see if it's still a problem.
+17:42 <dongcarl> Yes, happy to do homework. But I'm still unclear on a few things, so let me phrase my questions...
+17:42 <dongcarl> Let me describe what I understand to be true, and just stop me when I'm wrong
+17:43 <cfields> Ok, but!
+17:43 <dongcarl> but?
+17:43 <cfields> Understand that I've never really understood how much of the X stuff is glued together internally. So don't put too much stock in my answers.
+17:44 <dongcarl> roger that
+17:44 <dongcarl> Okay so we build libxcb in depends as a package
+17:45 <dongcarl> And qt builds it own libxcb and libxcb-*
+17:45 <dongcarl> and we want them to be separate, correct?
+17:46 <cfields> I'm not sure if it builds a copy of what's already been provided or not, but yes, it builds some of the modules internally.
+17:46 <cfields> And to speak concretely, the issue is with whether the internal build picks up the internal xcb.h, or the depends one.
+17:47 <dongcarl> internal build being the internal builds of the libxcb-* modules?
+17:47 <dongcarl> qt internal build*
+17:47 <cfields> Sec, let me link you to exactly what it is.
+17:48 * dongcarl is happy
+17:48 <cfields> https://code.qt.io/cgit/qt/qtbase.git/tree/src/3rdparty/xcb/README
+17:49 <cfields> These are the headers in question: https://code.qt.io/cgit/qt/qtbase.git/tree/src/3rdparty/xcb/include/xcb
+17:49 <cfields> Now
+17:50 <cfields> Without looking further, I can't recall what's supposed to build against the internal headers, and what's supposed to build against the system.
+17:50 <dongcarl> Right okay, I think I'm beginning to understand
+17:51 <cfields> But judging by the change I made in https://github.com/bitcoin/bitcoin/pull/5915/files#diff-b55d82ee22670dad1b81533652836c45R22 ...
+17:51 <cfields> I would guess that qt doesn't want the system headers at all, only the lib to link against.
+17:51 <cfields> (Which makes sense from a compat pov)
+17:51 <cfields> So, your homework
+17:52 <cfields> Is to make sure that qt doesn't use those headers. And if so, be able to explain how/why.
+17:52 <dongcarl> headers for...?
+17:52 <cfields> xcb.h
+17:53 <dongcarl> Okay so I want to make sure that qt doesn't pick up xcb.h?
+17:53 <cfields> (I'd just cheat and do `echo "#error foo" >> xcb.h` in the postinstall step :)
+17:53 <dongcarl> cfields: postinstall for libxcb.mk, right?
+17:54 <cfields> Yes and yes.
+17:54 <cfields> To clarify, this is to see if we can revert the substance of #5915.
+17:55 <dongcarl> cfields: Why don't we want qt to pick up xcb.h? For compatibility?
+17:55 <cfields> <cfields> dongcarl: imagine if you're building bitcoind, and it picks up and builds against /usr/include/validation.h instead of ours.
+17:56 <dongcarl> Okay gotcha.
+17:56 <dongcarl> Right because qt is doing its own depends thing
+17:56 <cfields> It's intending to pick up headers from https://code.qt.io/cgit/qt/qtbase.git/tree/src/3rdparty/xcb/include/xcb
+17:56 <dongcarl> and we don't wanna mess with that
+17:56 <dongcarl> Cool, I think I understood :-)
+17:57 <cfields> Right. And it would've been fine, except that we passed in a global include path, which ended up frontrunning the internal headers.
+17:57 <dongcarl> gotcha
+17:58 <dongcarl> cfields: Thanks for the help and patience, once again :-)
+17:58 <cfields> Ok, sorry for the chaotic path, but I think we're on the same page.
+17:58 <cfields> Basically you just want to make sure that their build is doing a reasonable thing.
+17:59 <dongcarl> Yup yup
+17:59 <cfields> And to clarify, the proper upstream fix would've been to make sure that all of qt's internal paths were added before the cflags/cppflags/cxxflags. That was the upstream bug that might've been fixed by now.
+18:00 <dongcarl> cfields: That's good to know, I'll check that.
+22:54 <fanquake> 👀
+22:54 * dongcarl waves
+22:55 <fanquake> Got some back log to read :)
+22:55 <dongcarl> most of it is just me being confused lol
+22:56 <fanquake> Well if you were confused, good chance I’m confused too hah.
+22:59 <dongcarl> Braindump: It seems that we don't need the LIBRARY part of libX11, but we DO need the INCLUDEs. We can supply qt with `-no-feature-xlib` to achieve this.
+22:59 <dongcarl> upstream content: https://bugreports.qt.io/browse/QTBUG-61452?jql=text%20~%20%22xlib%22
+23:01 <dongcarl> If we decide to do this, we eliminate XLib from our list of symbols, which is pretty great.
+23:01 <dongcarl> We also get to eliminate libXext
+23:02 <cfields> Er, if we have a symbol export for XLib then we certainly can't eliminate it :)
+23:03 <dongcarl> cfields: Even if everything works fine?
+23:04 <cfields> dongcarl: my point was that it _couldn't_ work fine if there was a missing symbol at runtime.
+23:05 <dongcarl> Oh sorry I meant we eliminate X11.so from ldd output, which is fine?
+23:06 <cfields> Sorry, but specifics matter here...
+23:06 <cfields> you mean 'readelf -d' output?
+23:06 <cfields> I would expect it to exist in ldd output even without the direct dependency.
+23:07 <dongcarl> sec
+23:08 <dongcarl> In current master, `ldd` of bitcoin-qt doesn't show libX11.so.6
+23:08 <fanquake> I’ve read through. Going to process then re-read once I’ve had at least one ☕️
+23:08 <dongcarl> the release binaries for 0.17.1 does
+23:08 <dongcarl> this is `ldd` not readelf -d
+23:09 <dongcarl> readelf -d shows the same actually, `libX11.so.6` in 0.17.1 release, but not in master
+23:09 * dongcarl is sorry about saying "symbol"
+23:09 <cfields> Heh
+23:11 <cfields> Ok, I assume that came from the qt bump, then? Sounds like qt removed the last of their mandatory libX11  calls?
+23:11 <cfields> If so, that would all make sense. Used to be a requirement, isn't now. Used to fail to build without it, doesn't now.
+23:11 <dongcarl> cfields: I believe so... This post seems to imply we can use `-no-feature-xlib`: https://bugreports.qt.io/browse/QTBUG-61452
+23:12 <cfields> Also, if that's the case, then we definitely want to do it this way. You're exactly right, one less runtime assumption.
+23:12 <fanquake> 🎉
+23:13 <dongcarl> cfields: Let me know if you reach the same conclusion with that post, I'm also confirming on #qt...
+23:13 <cfields> dongcarl: Yep, looks like you're right. It'd be nice to see it written somewhere. At least a git commit or something...
+23:14 <dongcarl> cfields: We still need X11 headers though... Is there an autoconf/automake option to do headers only?
+23:14 <dongcarl> also... does that make sense? headers but no lib?
+23:14 <cfields> Easy if it's libtool, sec.
+23:14 <cfields> Sure
+23:15 * dongcarl waits patiently
+23:15 * dongcarl is excited about pruning depends
+23:15 <fanquake> depends is definitely hitting the gym
+23:16 <fanquake> Slimming right down 🏋️‍♂️
+23:16 <dongcarl> loll
+23:16 <cfields> make install-includeHEADERS install-pkgconfigDATA
+23:17 <cfields> the latter is obviously only needed if qt uses pkg-config to find it.
+23:18 <dongcarl> cfields: I tried with `make install-data` and somehow the final build didn't have bitcoin-qt in it.... -lqminimal failed or something
+23:18 <dongcarl> I should experiment more, might be something else
+23:18 <dongcarl> tried X11 with `make install-data` I mean
+23:19 <cfields> Yeah, install-data won't do it.
+23:20 <cfields> That's like icons and examples and stuff IIRC.
+23:21 <dongcarl> It did include the headers
+23:21 <dongcarl> https://www.gnu.org/software/automake/manual/html_node/The-Two-Parts-of-Install.html
+23:23 <dongcarl> lemme try your way
+23:24 <cfields> I believe it's libtool though, right?
+23:24 <cfields> I'm not sure if the generic targets get mapped to the libtool ones.
+23:24 <dongcarl> cfields: I did inspect that the headers and pc files were there...
+23:24 <cfields> s/generic/automake, sorry.
+23:25 <cfields> Oh, well you could've just said that :)
+23:25 <dongcarl> Yeah... Well, I'm running it now with your make targets, let's see what happens
+23:25 <cfields> dongcarl: you're sure qt doesn't try a link test?
+23:26 <dongcarl> cfields: So that time everything in depends built successfully... But when building Bitcoin, it somehow decided not to build qt
+23:26 <cfields> dongcarl: great work hunting all of this down btw!
+23:26 <cfields> Oh. I wonder if we have xlib hardcoded in our detection...
+23:27 <dongcarl> :-)
+23:27 <dongcarl> Hmmm... maybe
+23:27 <cfields> Nope
+23:27 <cfields> Wait
+23:28 <cfields> PKG_CHECK_MODULES([X11XCB], [x11-xcb], [QT_LIBS="$X11XCB_LIBS $QT_LIBS"])
+23:28 <cfields> I'm sufficiently crossed up now, so I'll let you decide if that's a problem :)
+23:29 <dongcarl> Also... I'm getting "No rule to make target 'install-includeHEADERS'" for libX11...
+23:29 <dongcarl> So it's probably automake instead of libtool?
+23:30 <cfields> Hmm, guess so.
+23:34 <cfields> Ah, they have a recursive build. It'd be "make -C include install-x11includeHEADERS"
+23:34 <cfields> That looks like nonsense though, yours is much nicer.
+23:34 <dongcarl> cfields: Eh, mine installs a bunch of nonsense along with the stuff we need
+23:35 <dongcarl> I'll get it working with mine first tho, then see the recursive thing...
+23:35 <dongcarl> Any documentation on how recursive targets work like this?
+23:38 <cfields> There's a good bit written up on recursive make. Basically, you can setup autotools as a bunch of subprojects, or as one large one. Modules make sense, but end up really sucking in practice because they break make's ability to track across segments.
+23:38 <cfields> It's enough to just think of it as "make install" basically just calls "make -C subdir" install, for each subdir.
+23:38 <dongcarl> Ah right, I remember you still have a PR open that has something to do with that?
+23:39 <cfields> src/man/include/etc.
+23:39 <cfields> That's a little different.
+23:39 <cfields> I converted us to non-recursive ages and ages ago.
+23:39 <cfields> May help to see, sec.
+23:41 <cfields> https://github.com/bitcoin/bitcoin/commit/65e8ba4dbed519a3be6d497063c3441550c4b3d6
+23:42 <dongcarl> Ah I see...
+23:42 <cfields> So libx11 works the way that did before.
+23:43 <dongcarl> still not building bitcoin-qt... if I only install-data: "configure: WARNING: Could not resolve: -lqminimal; bitcoin-qt frontend will not be built"
+23:44 <dongcarl> cfields: I don't think the x11-xcb line you posted has to do with this, does it?
+23:44 <cfields> dongcarl: not sure, you'll need to check config.log.
+23:45 <fanquake> I recently discovered that bitcoin-qt doesn’t get built if you pass configure it a depends built with DEBUG=1
+23:45 <cfields> fanquake: heh, I wonder if there's an oob access in a configure check :)
+23:45 <fanquake> It fails with that same problem with lqminimal.
+23:45 <cfields> Oh, interesting.
+23:46 <fanquake> Info in #16391
+23:46 <dongcarl> config.log for mine: https://pastebin.com/1GT83QSw
+23:47 <cfields> x86_64-linux-gnu-ld: cannot find -lX11-xcb
+23:47 <cfields> x86_64-linux-gnu-ld: cannot find -lX11
+23:47 <dongcarl> Right... Okay, I should remove that PKG_CHECK line then
+23:48 <cfields> No...
+23:48 <cfields> My guess is that qt doesn't propogate the disabled -lX11 to the .pc files.
+23:49 <dongcarl> I can check in depends tree?
+23:50 <cfields> Yep
+23:50 <cfields> grep the qt .pc files for lX11
+23:50 <dongcarl> cfields: None of the `lib/pkgconfig/Qt*` files had X11
+23:50 <dongcarl> checked with `cat depends/x86_64-linux-gnu/lib/pkgconfig/Qt* | grep X11`
+23:51 <cfields> checked share/pkgconfig too?
+23:52 <dongcarl> no qt pc files in share/pkgconfig
+23:52 <cfields> Hmm, I'm confused then.
+23:53 * dongcarl thinking
+23:54 <cfields> Ok, I guess you're right?
+23:55 <dongcarl> https://www.irccloud.com/pastebin/PKxNQWHm/
+23:56 <dongcarl> might this be the culprit?
+23:57 <cfields> It would only be indirectly...
+23:57 <cfields> Try removing that line, but I'd kinda expect a new link failure for bitcoin-qt due to missing libxcb.
+23:59 * dongcarl trying
+23:59 <cfields> Heading out for the day.
+23:59 * dongcarl salutes
+23:59 <cfields> As of today I finally have IRC up at my office workstation, so I'll be around here more :)

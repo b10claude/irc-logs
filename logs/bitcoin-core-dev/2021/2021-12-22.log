@@ -1,0 +1,94 @@
+00:32:59 <jamesob> _aj_: yup, those flags are applied to both nodes
+10:33:42 <laanwj> this issue while testing seems to always come back, sometimes it'd be useful to be able to completely override the IBD logic
+15:39:33 <michaelfolkson> bitcoin-node in multiprocess uses UNIX sockets https://github.com/bitcoin/bitcoin/pull/19460
+15:39:50 <michaelfolkson> How did it get around the libevent stuff?
+15:39:58 <sipa> It doesn't use libevent.
+15:41:17 <michaelfolkson> What does it do instead?
+15:41:55 <michaelfolkson> So at least until UNIX sockets are implemented in Core non-multiprocess that's a reason for using multiprocess? If you want to use UNIX sockets?
+15:42:14 <sipa> I can't understand your reasoning.
+15:42:20 <sipa> They do different things.
+15:42:35 <sipa> You don't "want" to use UNIX sockets. They're a tool to accomplish a goal.
+15:42:58 <sipa> Using multiprocess doesn't let you make RPC connections over UNIX sockets.
+15:43:09 <sipa> Because multiprocess isn't RPC.
+15:43:51 <earnestly> capn proto is rpc
+15:44:09 <sipa> Yes, multiprocess uses capnproto under the hood/
+15:44:58 <sipa> But it doesn't (and can't) provide the Bitcoin Core RPC interface. It's used to provide the multiprocess interface.
+15:45:25 <sipa> P2P also doesn't use libevent; it uses raw socket. It also doesn't provide the RPC interface (nor the multiprocess interface); it provides the P2P interface.
+15:46:58 <sipa> If you're using Linux, and using bitcoin-qt, Qt is likely for some part at least using a UNIX domain socket to communicate with the X graphics driver. So if your goal was "I want my Bitcoin Core to use UNIX domain sockets!!!", then you probably already have it.
+15:48:00 <MarcoFalke> why would using sockets be a goal by itself?
+15:48:27 <sipa> It's not. That was my point - you don't care about using UNIX domain sockets on itself.
+15:48:54 <MarcoFalke> right. It shouldn't matter too much to the user what multiprocess uses internally to communicate
+15:49:11 <sipa> RPC, P2P, multiprocess, UI... they're all distinct ways in which Bitcoin Core interacts with other processes/systems; ... and they all have different needs, and use different tools to accomplish that. Just because one uses a particular technology under the hood doesn't mean it's easy to make another one use the same technology.
+15:59:52 <michaelfolkson> I was thinking (incorrectly) that because multiprocess uses UNIX sockets that meant there was UNIX socket support for the equivalent of multiprocess RPC
+15:59:59 <michaelfolkson> Thanks for the explanation
+16:45:25 <jamesob> Okay, it seems something has changed with how -maxtipage is handled... I wonder if any of the commandline args handling stuff has changed (in this case `args.GetIntArg`)? Because I'm passing `-maxtipage=999999999999` and by the time we hit IsIBD, its value is 0
+16:45:48 <jamesob> This wasn't the case last time I did assumeutxo functional testing a month or two ago
+16:48:13 <jamesob> Hm, wonder if it was this change: https://github.com/bitcoin/bitcoin/commit/4343f114cc661cf031ec915538c11b9b030e2e15#diff-19427b0dd1a791adc728c82e88f267751ba4f1c751e19262cac03cccd2822216L597-R595
+16:59:19 <jamesob> Ah yep, that was it. The value I'd been passing in the test script was too large for int64; old code I guess interpreted it as `std::numeric_limits<uint64_t>::max()`, new code gives 0. Little concerning that we don't warn on the incompatibility
+17:21:44 <MarcoFalke> jamesob: Integer overflow inside atoi is UB or at least unspecified behavior, last time I checked
+17:22:49 <MarcoFalke> That is: Parsing 999999999999 can give you any value (it doesn't have to be 0 or max or 999999999999 mod max)
+17:23:55 <MarcoFalke> jamesob: It is also not used in consensus code, so this is not a consensus change
+17:24:39 <jamesob> this is not consensus? https://github.com/bitcoin/bitcoin/pull/20452/files#diff-1db27ed1bfbf61ea0fe64447413ef9f24238be710e7ca4ae9c7bc7a5c994eca0L72-R72
+17:26:01 <jamesob> so here's the tricky thing: our atoi64 wasn't actually using atoi, but strtoll - for which oveflow behavior is well defined: "The strtol() function returns the result of the conversion, unless the value would underflow or overflow. If an underflow occurs, strtol() returns LONG_MIN. If an overflow occurs, strtol() returns LONG_MAX."
+17:26:27 <jamesob> ("The strtoll() function works just like the strtol() function but returns a long long integer value.")
+17:28:10 <MarcoFalke> Yeah, not consensus. Could be used by bitcoin-util or some RPC function.
+17:29:40 <jamesob> Phew
+17:29:58 <MarcoFalke> Oh, I wasn't aware it is safe and saturating to produce an overflow. Still, an explicit error would be better than silent saturation.
+17:32:46 <jamesob> Right... I think we should implement either full backwards compatibility to strtoll or an explicit error
+17:36:52 <luke-jr> idk, being able to put 9999999999999 is convenient :p
+17:37:09 <luke-jr> depends on the context it's used I suppose
+17:37:13 <jamesob> luke-jr: I certainly thought so haha
+17:37:34 <jamesob> but I mean the point is that IMO (even if it's a minor issue) we shouldn't change that behavior implicitly
+17:38:23 <sipa> It was an unintended behavior change; such things should be caught during review.
+17:38:35 <sipa> Whether the change is desirable or not, it shouldn't be made unintentionally.
+17:41:34 <MarcoFalke> for bitcoin-tx it was broken either way (with or without overflow), already fixed in #23227
+17:41:35 <gribble> https://github.com/bitcoin/bitcoin/issues/23227 | bitcoin-tx: Avoid treating integer overflow as OP_0 by MarcoFalke · Pull Request #23227 · bitcoin/bitcoin · GitHub
+17:42:23 <MarcoFalke> Same for rest, also fixed (#23213)
+17:42:25 <gribble> https://github.com/bitcoin/bitcoin/issues/23213 | rest: Return error when header count is not integral by MarcoFalke · Pull Request #23213 · bitcoin/bitcoin · GitHub
+17:42:43 <MarcoFalke> I think arg parsing is the only place remaining that is affected by odd behavior
+17:43:22 <MarcoFalke> If saturation is something that people rely on, we should have a test for this
+17:43:51 <MarcoFalke> *should have had
+17:44:58 <MarcoFalke> For a quick fix I expect saturation to be easier to re-add. Still, (long term) I'd prefer InitError on startup
+17:46:44 <jamesob> I'll add saturation in the PR
+17:48:16 <jamesob> Will also create an issue to surface InitErrors if we don't already have one
+17:48:20 <luke-jr> MarcoFalke: kinda hard to remember maxint64's value tho; maybe if we also parse "inf" or something? :/
+17:48:35 <luke-jr> or "max" might be more correct
+17:48:58 <jamesob> luke-jr: I think just maintaining strict compatbility with the old method (strtoll) is probably the way to go
+17:49:40 <MarcoFalke> jamesob: If you add saturation, please also add a test ;)
+17:50:28 <jamesob> MarcoFalke: sure; though technically the one I already wrote should cover it, but agree that's maybe too implicit
+17:50:48 <MarcoFalke> luke-jr: I understand why you don't want to rebase this and I support your choice, but practically speaking it takes less than a few seconds for you to rebase. However, modifying the merge script will take at least a few minutes. So picking the way of least resistance should be trivial here.
+17:51:36 <jamesob> MarcoFalke: luke-jr: I think I'm missing context here... talking about same issue?
+17:51:37 <MarcoFalke> jamesob: Right, should be enough if you add one more case for negative overflow
+17:51:52 <MarcoFalke> jamesob: It is a separate thread 
+17:51:57 <jamesob> gotcha
+17:52:02 <MarcoFalke> (didn't want to spam github for it)
+18:13:23 <sipa> ha, i didn't know this: cirrus has a big bitcoin core logo on their site under "Trusted by Open Source": https://cirrus-ci.org/
+18:25:15 <luke-jr> MarcoFalke: perhaps, but shouldn't the merge script get fixed anyway?
+18:25:29 <luke-jr> what's very curious there, is that my PR doesn't even *touch* the "conflicted" file
+18:25:51 <MarcoFalke> Yeah, it is a GitHub bug, but they are not interested in fixing it
+18:25:54 <luke-jr> so I'm really at a loss for what's going on there
+18:26:13 <MarcoFalke> I am not going to fix the merge script, maybe someone else?
+18:26:23 <luke-jr> jamesob: we're discussing #23027
+18:26:24 <gribble> https://github.com/bitcoin/bitcoin/issues/23027 | Bugfix: Skip tests for tools not being built by luke-jr · Pull Request #23027 · bitcoin/bitcoin · GitHub
+18:26:40 <luke-jr> MarcoFalke: does the merge script care what GitHub thinks? why? O.o
+18:27:04 <MarcoFalke> Just a belt-and-suspender? Idk, I didn't write that
+18:27:10 <MarcoFalke> Or to detect GitHub malfunction?
+18:27:43 <jamesob> luke-jr: ah,t hanks
+18:29:17 <luke-jr> skimming through the merge script, I don't see anything that I would expect to fail :/
+18:31:28 <MarcoFalke> luke-jr: It fetches /merge from GitHub and compares it with the local one
+18:31:50 <MarcoFalke> Just run it against your pull
+18:32:15 <luke-jr> oh, and /merge doesn't exist because of github's issue :/
+18:35:39 <luke-jr> sigh, rebased it
+18:35:46 <luke-jr> do you happen to have the issue # for the github issue handy?
+18:39:23 <MarcoFalke> No, it is an email thread from June 2018
+20:00:47 <jamesob> Hm, did @gribble stop reporting on opened PRs?
+21:31:56 <dongcarl> Hey all, wondering if anyone has an idea on how best to test this functionality: https://github.com/bitcoin/bitcoin/blob/63b5dfac21613b984803347bfe81454da667016e/src/validation.cpp#L2225-L2230
+21:31:56 <dongcarl> Basically we don't want to prune past the blockfilter index's best block.
+21:31:56 <dongcarl> Thinking naively, a test would likely: 1. generate 200 blocks 2. sync the index up to 
+21:32:56 <dongcarl> 200 blocks, 3. Stop the index, 4. generate another 500 blocks, 5. attempt to prune 300 blocks, 6. assert that only 200 were pruned
+21:34:41 <dongcarl> Okay I might have answered my own question by typing it out... 😅
+21:34:53 <_aj_> dongcarl: was trying to figure out what the subtlety was :)
+21:35:49 <dongcarl> :)
+23:59:20 <luke-jr> dongcarl: did you see #21726 ?
+23:59:27 <gribble> https://github.com/bitcoin/bitcoin/issues/21726 | Improve Indices on pruned nodes via prune blockers by fjahr · Pull Request #21726 · bitcoin/bitcoin · GitHub
+23:59:45 <dongcarl> luke-jr: Did not! Will take a look

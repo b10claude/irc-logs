@@ -1,0 +1,67 @@
+01:15:35 <rusty> roasbeef: dumb q.  I'm revamping c-lightning's key derivation scheme (we currently hkdf from a per-peer seed for all the points, including the payment basepoint, which defeats the purpose of having it defined separately).  Should I copy the lnd scheme?
+01:15:45 <rusty> (Since I'm going to break compat anyway).
+01:16:13 <rusty> roasbeef: and how much Go will I have to read to do it? :)
+01:22:11 <rusty> It *might* mean users can migrate between lnd and c-lightning, but they'd have to get all the channel state somehow, which seems like a bigger job.
+01:51:29 <roasbeef> rusty: i think it'd be beneficial, jonas schnelli has a draft-ish bip of the cipherseed scheme (the new seed phrase) format we use
+01:51:49 <roasbeef> also in a world of static back ups, if everyone uses the same foramt, then there can be tools to do recovery with the backups + seed 
+01:52:25 <roasbeef> not too much go, it's mostly in commnts: https://github.com/lightningnetwork/lnd/blob/master/keychain/derivation.go#L23
+01:52:43 <roasbeef> so a purpose for bip44, then the "accounts" are particular key families: htlc, multisig, etc 
+01:53:00 <roasbeef> https://github.com/lightningnetwork/lnd/blob/master/keychain/derivation.go#L77
+01:53:15 <roasbeef> lol that comment is out of date, it should actually be 1017 for the purpose there like the top level comment
+01:53:32 <rusty> roasbeef: yeah, agreed, esp. since I'm breaking stuff.  The seed backup is nice too, though orthogonal really to derivation.
+01:53:49 <rusty> roasbeef: just wanted to make sure you weren't about to move to version 1 or something!
+01:54:06 <roasbeef> for derivation no such move in sight
+01:54:24 <roasbeef> for the seed stuff, we might add a new version (there's a version on the cipherseed, the external one we care about here) to use a "lighter" kdf
+01:54:37 <roasbeef> so it can be run on mobile phones and maybe hardware wallets 
+01:55:00 <roasbeef> the current params for scrypt use like 300mb or so, and i've seen reports ofppl trying to run on older iphones and it just kils things since it only lets the memory map size get so large
+01:55:05 <rusty> roasbeef: Great!  We keep talking about having an "emergency salvage" too into which you dump all the data into it and it'll try to get your funds back.  Using the same scheme means we could potentially share that tool, too.
+01:56:10 <roasbeef> yep so idea is given static backup which has chan details, and also a KeyLocator, you can derive the commit key and your node key as well
+01:57:38 <roasbeef> it really is a pain that the no delay commit key is modified by the remote party's un-revealed revocation point 
+01:57:45 <roasbeef> if it wasn't you could just find that on the chain and sweep it 
+01:57:59 <roasbeef> but as is now, there's a window of opportunity that you need to catch
+01:58:01 <rusty> roasbeef: Hmm, so you hardcoded the scrypt params rather than placing it in the key?
+01:58:26 <rusty> roasbeef: yeah, eltoo mumble handwave? :)
+01:58:26 <roasbeef> in lnd we're gonna move to always re-send the last chan reest message to the remote party if they connect until we see them sweep on chain 
+01:58:50 <roasbeef> no the external version on the seed tells you how to decipher it, and it also signals what the scrypt params are 
+01:59:04 <rusty> roasbeef: yeah, but only 1 version is defined AFAICT?
+01:59:08 <roasbeef> yeh 
+01:59:19 <rusty> Rather than <version, iterations>.
+01:59:22 <roasbeef> you could take a v0, use an offline tool, and make a v1 
+01:59:40 <rusty> Though then some implementer will choose iterations == 1 or something I guess.
+02:00:16 <roasbeef> choose iterations, it's defined that v0 uses these scrypt params: https://github.com/lightningnetwork/lnd/blob/master/aezeed/cipherseed.go#L112
+02:00:21 <roasbeef> choose iterations?
+02:00:38 <roasbeef> so it's like a global signal thing, the v1 would be something lighter but keep everything else in play 
+02:00:58 <roasbeef> jonas is leaning on adding like a v2+ that uses chacha and a truncated mac instead of aezeed 
+02:01:03 <roasbeef> err aez
+02:01:38 <rusty> roasbeef: if v1 encoded the number of iterations explicitly, it would be possible.  But I'm thinking that devs would just screw it up, so maybe having a "0 = normal, 1 = lite" is better.
+02:02:41 <rusty> roasbeef: yeah, I'd never heard of AEZ
+02:03:08 <roasbeef> it's pretty dope :)
+02:03:11 <roasbeef> AEZ that is 
+02:03:24 <roasbeef> arbitrary input size tweakable block cipher 
+02:04:01 <roasbeef> it's also an aead, and you can control how much the ciphertext expands which is basically your mac strength (the number of bits) 
+02:04:18 <roasbeef> oh yeh that's what i mean v0 = normal v1 = lite
+02:04:55 <rusty> roasbeef: yep, I was just debating with myself, and decided you are right :)
+02:06:14 <rusty> roasbeef: back to key derivation, we should really write up the keychain derivation with some test vectors.  It's almost BOLT worthy, though a bit weird since it's only advisory...
+02:06:49 <roasbeef> mhmm, yeh a write up would be good, and then another one that eventually described the serialized format for teh static backup
+02:07:21 <roasbeef> yeh advisory, not really mandatory 
+02:10:10 * rusty looks at cdecker... he likes Go and writing up stuff! :)
+04:46:27 <rusty> roasbeef: Hmm, so KeyFamilyPaymentBase and the other keys are on a non-hardened subtree; IIRC that means if the secret key of any other key for that channel leaks, your payment secret key also leaks?
+05:24:25 <roasbeef> rusty: oh these are all hardened
+05:24:32 <roasbeef> https://github.com/lightningnetwork/lnd/blob/master/keychain/derivation.go#L32
+05:24:41 <roasbeef> that lil tick mark there 1017'
+05:25:10 <rusty> Ah, keyfamily is top of the tree, gotchya.
+05:25:20 <rusty> roasbeef: what's 'index' here though?
+05:26:20 <rusty> Is that some 0-based counter for each channel you create?
+05:29:47 <roasbeef> yep     
+05:30:06 <roasbeef> so the current impl just starts to walk down the hd chain for that key family 
+05:34:44 <rusty> roasbeef: cool, that maps to our "dbid", which is just a counter when we create the channel.  1-based.  We current hkdf of that + peerid, but peerid is really overkill since dbid should be unique.
+05:35:04 <rusty> roasbeef: OK, I'm sold :)
+05:35:19 <roasbeef> yeh we ended up dropping like a per pee tweak or ID as well, this is just simpler 
+05:35:23 <roasbeef> nice :)
+05:55:47 <rusty> roasbeef: by not using keyFamily' do you risk cross-channel leakage?
+05:56:58 <rusty> (or when you say all hardened, do you mean it's actually m/1017'/coinType'/keyFamily'/0'/index
+16:35:06 <roasbeef> rusty: yeah that's what i mean 
+16:35:24 <roasbeef> so like someone could have this cover their ltc coins+channels as well 
+16:36:28 <roasbeef> m/1017'/coinType'/keyFamily'/0/index 
+18:25:46 <lndbot> <alex.sd3> yeah, that is me. whats up? :slightly_smiling_face:
+18:55:30 <lndbot> <felixp> @moli is looking for you! Dinner's ready :,):yum:

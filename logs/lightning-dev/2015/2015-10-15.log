@@ -1,0 +1,291 @@
+00:17:21 <rusty> Updated crypto scheme pushed...
+00:18:08 <rusty> The previous one had some weaknesses; I should have pondered more before pushing yesterday, sorry mjerr.  But now it's simpler...
+00:25:08 <rusty> aj: so, I'm thinking of prepending a signed "rate card" before anything else, where a node could have a canned (signed) copy of node information which it would push first thing in any connection.
+00:25:35 <rusty> aj: that would allow eg. whether it will fund a channel, or potentially later, how much it would charge for that service, etc.
+00:26:11 <rusty> Even a node not currently taking new connections could publish this, then close channel if you don't identify yourself as existing client.
+00:27:51 <rusty> For the moment it would be empty, but I want it in the protocol...
+00:35:07 <aj> rusty: had a look at gnutls while you weren't here... seems like it'd be fine, except that it doesn't support secp256k1
+00:35:58 <rusty> aj: if I had to choose a second crypto it'd be the DJB curves... does GNUTLS support them?
+00:36:52 <aj> rusty: no don't think so
+00:37:12 <rusty> aj: yeah :(
+00:38:21 <aj> rusty: a rate card sounds like a good idea to me. (open ended json data? or protobufs?)
+00:39:32 <rusty> aj: <pubkey> <signature> <length> <length-bytes-of-protobufs>.
+00:39:53 <rusty> aj: then intro packet is just <sessionkey> <signature>.
+00:39:56 <aj> rusty: only thing i wonder is if "connect to 1.2.3.4:5678, and it tells me it's node X" might be a security hole if nodes want to be secretive about the relationship between their ip and pubkey (or have multiple node pubkeys on a single server)
+00:40:47 <rusty> aj: we could have a <id-to-talk-to> field.  HTTP made that mistake originally.
+00:42:20 <rusty> aj: so now it's <my-pubkey> <pubkey-I-wish-to-speak-to-or-all-zeros>.  Stealth server could wait to receive that.
+00:42:49 <rusty> aj: Hmm, would require signature too, so it would only answer if <my-pubkey> is good.
+00:43:14 <rusty> aj: I guess that can be canned too, so it's OK (trying to reduce amount of signing required)
+00:43:30 <aj> rusty: what's <signature> ?
+00:43:40 <rusty> aj: crypto sig over other fields.
+00:44:24 <aj> rusty: isn't it a hmac keyed on an ecdh secret between <pubkey> and <pubkey-I-wish-to-speak-to> ?
+00:44:42 <rusty> aj: sure, but this is before we've established shared secret.
+00:44:55 <aj> rusty: (isn't an ecdh secret sufficient to prove you have the other secret key?)
+00:45:47 <aj> rusty: btw, i made some diagrams of the onion routing protocol: http://azure.erisian.com.au/~aj/tmp/lightning/onion.pdf
+00:46:28 <rusty> aj: sure, if you get that far.  You want a canned rate card though, even if you drop conn before.
+00:46:31 <aj> rusty: generated via groff with https://github.com/sathlan/dformat because it's 2015...
+00:46:46 <rusty> aj: you are 'leet!
+00:48:04 <rusty> 3. Routing Message Format.  Truncated?
+00:48:42 <aj> rusty: https://github.com/ajtowns/lightning/commit/29dbb6264edd4bf1053b4f1dfcf425c7c6b43396
+00:49:13 <aj> rusty: truncated at the motivation to typing interface, sure
+00:49:52 <rusty> aj: ah, OK!  Diagrams are nice though; I will convert to ASCII art as Postel intended, of course...
+00:51:45 <aj> rusty: i didn't spot any scripts to generate ascii diagrams
+00:51:54 <rusty> aj: emacs, dude!
+00:56:53 <rusty> aj: good question on signature on session key.  I think it's redundant, but let me get another coffee first...
+00:57:15 <rusty> Here's what I have in my editor now:
+00:57:38 <rusty> struct intro {
+00:57:38 <rusty> 	/* Signature of all the rest (FIXME: Serialize!) */
+00:57:39 <rusty> 	u8 signature[64];
+00:57:39 <rusty> 	/* My node's public key (ie. ID). */
+00:57:39 <rusty> 	u8 pubkey[33];
+00:57:49 <rusty> 	/* If I am trying to reach a specific node (or zero) */
+00:57:50 <rusty> 	u8 destkey[33];
+00:57:50 <rusty> 	/* Optional public rate card. */
+00:57:50 <rusty> 	le32 rate_card_length;
+00:57:50 <rusty> 	u8 rate_card[];
+00:57:50 <rusty> };
+00:58:27 <rusty> So, you can wait for other side to send that, then if you're happy, send yours.  Then send a session key.
+00:59:15 <aj> rusty: hmm
+01:00:51 <rusty> aj: It allows multiplexing many nodes on the same IP/port.  And "rate card" is a bit understating it, as we can use that for version info.
+01:01:23 <aj> rusty: so "do i want to send my public key in cleartext where anyone could see it" is the first thing that comes to mind :-/
+01:02:27 <rusty> aj: because it's your node ID, it's kind of important to send.
+01:03:55 <aj> rusty: yeah, but it's also sensitive, if someone's trying to track me down and is sniffing gsm traffic 
+01:05:06 <rusty> aj: *someone* has to send their pubkey... hmm...
+01:10:24 <aj> rusty: what if the client sent "<session pubkey> <SHA256(session pubkey || host pubkey)> <protobuf for expansion?>" ; the server responds with the ratecard or a failure ; everything else is encrypted using ECDH with the session key and server's pubkey ; initiator reveals their pubkey over encrypted channel ?
+01:15:47 <rusty> It breaks symmetry, of course.  That's not fatal...
+01:16:51 <rusty> why <SHA256(session pubkey || host pubkey)> ?  That's a PITA to demux.
+01:17:41 <aj> rusty: well, whoever connects presumably knows who they're connecting to...
+01:18:19 <aj> rusty: if you don't have some sort of nonce, then you just look for SHA256(pubkey) instead of pubkey when you're snooping wireless traffic
+01:18:33 <rusty> aj: but receiver has to demux in the "shared server" case.  And it's still trivial for anyone to figure out what server you're going to AFAICT.
+01:18:53 <rusty> aj: for the normal non-MUX case, at least.
+01:19:21 <aj> rusty: if you thought i was connecting to Bob, you could verify that; but you could equally connect yourself and say "hey, give me the ratecard for Bob"
+01:19:53 <aj> rusty: if you didn't know if it was Bob, you'd have to go through the phonebook to see what the SHA256 unhashed to
+01:20:12 <aj> rusty: demuxing is a pain, yeah
+01:21:32 <aj> rusty: maybe for version 0.x it's better just to assume that everyone knows which IP matches which lightning pub key and leave obscuring that to v1 or v2 or whatever
+01:22:37 <aj> rusty: that seems really revealing though :(
+01:25:02 <aj> rusty: (hmm, gnutls uses nettle for its actual cryto ops; /nettle/ supports curve25519, but gnutls doesn't afaics, despite wikipedia claiming it does. how strange)
+02:10:05 <rusty> aj: OK, I've changed "rate_card" to "optdata".  We can later extend to use a disposable pubkey and put the encrypted stuff in optdata.
+02:13:18 <aj> rusty: does that make it symmetric again?
+02:13:26 <rusty> aj: yes...
+02:13:33 <aj> rusty: pretty!
+02:13:57 <rusty> Yeah, it's a useful thought experiment on how we'd extend it, but I think we have to paint the bikeshed at some point.
+02:15:20 <aj> rusty: optdata is like selling tinted sunglasses at the city gateway; why choose a paint colour?
+02:16:16 <rusty> aj: you need those shades because the futures so bright?  What with everything being hit by lightning and all...
+02:18:40 <aj> rusty: the future's so bright, we'll all end up vision-impaired
+09:05:13 <matsjj_> rusty, you around?
+09:05:49 <rusty> matsjj_: I am!
+09:06:19 <matsjj_> Oh great stuff! I implemented encryption and authentication yesterday
+09:06:25 <matsjj_> I was wondering
+09:06:35 <matsjj_> what you meant with
+09:06:36 <matsjj_> 2) 64-bit LE total data length so far including this data (replay protection). 
+09:06:58 <rusty> matsjj_: Good question!  OK, so it only ever increments, thus avoiding replay.
+09:07:13 <matsjj_> What does LE stand for?
+09:07:16 <rusty> matsjj_: an attacker can re-send an old packet and confuse the protocol.
+09:07:21 <rusty> matsjj_: Little Endian :)
+09:08:03 <matsjj_> ah I see. But why does it increments when it's just a length descriptor?
+09:08:47 <rusty> matsjj_: OK, so if we just used it as length, we'd also want a separate packet counter to avoid replay.
+09:09:02 <rusty> matsjj_: by combining the two, we get both packet counter and length.
+09:09:39 <matsjj_> So what you actually have is two 4 bytes, one for the data length and one counter?
+09:10:36 <rusty> matsjj_: no, you subtract the previous counter from the current counter to get the length of current packet.
+09:10:48 <rusty> matsjj_: so it's "total data bytes sent so far, including this packet"
+09:11:02 <matsjj_> ahhhh
+09:11:14 <matsjj_> I totally not read the SO FAR
+09:11:16 <matsjj_> weird
+09:11:38 <matsjj_> but don't we get this property from CTR already?
+09:11:52 <matsjj_> brb
+09:11:55 <rusty> matsjj_: yeah, it's probably a total premature optimization.
+09:18:00 <rusty> matsjj_: So we have to handle re-transmissions, for when a node goes down.  So, we'll have to know where to re-set CTR mode to.
+09:18:42 <rusty> matsjj_: Turns out that we can have up to 5 packets replayed (our response will be to simply resend what we sent before; the protocol was designed to be robust in that case).
+09:19:44 <rusty> (This is not yet implemented, BTW)
+09:23:35 <matsjj_> when a node goes down, don't we just do a fresh handshake? it's only 2-4 packets anyway and we have a fresh connection again
+09:24:35 <matsjj_> so I changed it a little bit up and separated encryption and authentication. Authentication only happens after the Encryption handshake, so it's like 2 separate handshakes, but an eavesdroper can only listen to the first one
+09:25:20 <matsjj_> I like to not give information for free
+09:26:47 <matsjj_> I don't know exactly how you handle with individual packets in C, I totally fell in love with the netty library for java for that, as I only have to deal with this on the lower layers
+09:30:06 <matsjj_> rusty, ping :P
+09:30:40 <rusty> matsjj_: sorry... need to mention my nick so I get pinged :)
+09:31:07 <matsjj_> Yea realized that
+09:31:09 <rusty> matsjj_: aj noted the same issue.  But one side needs to say who they are.
+09:31:10 <matsjj_> :)
+09:31:28 <matsjj_> for ddos protection or for which reason?
+09:31:43 <rusty> matsjj_: how else do you encrypt to someone if they don't give some identifier?
+09:32:43 <rusty> matsjj_: so, I have an update sitting here which adds a packet before session handshake.  Not sure I like it, but the idea is that you can send some setup data (eg. what version of protocol you support, what services you offer) before anything else.
+09:32:56 <matsjj_> you send a ephemeral key and then the other party sends an ephemeral key and then you have the encryption 
+09:33:06 <matsjj_> hmm
+09:33:18 <matsjj_> I would rather have that on top of the encryption layer
+09:33:38 <matsjj_> I know it makes sense to support older systems later on to have it as low as possible, but I would not have anything below the encryption layer
+09:34:10 <matsjj_> If the encryption ever needs changing, I rather have kind of a hard fork that is not compatible with old systems
+09:34:12 <rusty> matsjj_: indeed, I'm sympathetic to that idea.  Though it means you have to do work for every connection, before you know whether it's an established client or someone new.
+09:34:45 <rusty> matsjj_: yeah, we'll probably hardfork.  Though unless we've screwed up the protocol design, if bitcoin crypto is broken we've got other problems :)
+09:35:06 <rusty>  matsjj_so you prefer a straight key exchange, then identity next?
+09:35:18 <matsjj_> Exactly! It might be susceptible for ddos attacks, as you cannot verify the other node before doing that work
+09:35:30 <matsjj_> right
+09:35:44 <rusty> matsjj_: yeah, aj disliked that you can see who is talking to who else.  I think I'm convinced.
+09:36:21 <matsjj_> https://github.com/matsjj/thundernetwork/blob/onion/thunder-core/src/main/java/network/thunder/core/communication/nio/P2PServer.java#L72
+09:36:29 <matsjj_> netty allows for these sweet handlers
+09:37:07 <matsjj_> that really separate the layers, possible to change the flow with just changing one line
+09:38:15 <matsjj_> rusty, exactly! Most of the open channels will be public due to the routing system, but some maybe aren't. Good to allow for these
+09:40:36 <rusty> OK, so it'd be a 33 byte session pubkey first for ECDH.   Then we sign (that?) with our actual key under crypto as next step.
+09:41:58 <rusty> matsjj_: did you catch the core crypto changes BTW?  We now have completely separate AES key, IV and HMAC key for each dir.
+09:42:05 <matsjj_> It is 33 bytes back and forth, and then a 20 byte 'secret' is sent, the other party does sign that with their actual key together with a timestamp and the pubkey of the other node
+09:42:44 <matsjj_> so each node has to sign data supplied by the other party, to allow for perfect replay protection
+09:43:22 <matsjj_> rusty, link? I think I didn't
+09:43:54 <rusty> matsjj_: hmm, I did push --force... bad me...
+09:44:05 <matsjj_> I mainly based off of https://github.com/ElementsProject/lightning/commit/2c3665ef7f829d65986fb3a4e02697ea9d35b37e
+09:44:21 <rusty> matsjj_: phew, that was after my fix!
+09:44:58 <matsjj_> what do you mean with 'completely separate AES key, IV and HMAC key for each dir' then? :)
+09:45:03 <rusty> matsjj_: why send the 20 byte secret?
+09:45:45 <rusty> matsjj_: well, originally I used the same AES key for both dirs, but different IV.  And same HMAC.  THen I slept on it and decided that was stupid :)
+09:46:42 <rusty> matsjj_: And a timestamp seems weird...
+09:46:57 <matsjj_> rusty, I googled that and found http://crypto.stackexchange.com/questions/8081/using-the-same-secret-key-for-encryption-and-authentication-in-a-encrypt-then-ma
+09:47:12 <matsjj_> saying that it is fine to just reuse the key for everything, but you might as well just derive them somehow
+09:47:48 <matsjj_> rusty, yea the timestamp might be over the top. The secret is to ensure the other party actually really does have the private key, and is not replaying data somehow
+09:48:39 <rusty> matsjj_: yeah, I could probably use same key, but it's pretty cheap to generate so I'm being paranoid.
+09:48:49 <matsjj_> exactly
+09:48:52 <rusty> matsjj_: yeah, it feels wrong to reveal the secret though, even under encryption.  Just signing the tmpkey should be sufficient.
+09:49:14 <rusty> ie. session key.  That proves it is us.
+09:49:21 <matsjj_> hehe, it just feels wrong because I call it secret. It's rather some blob of data we want the other party to sign
+09:49:49 <rusty> matsjj_: Oh!  Right, some random blob.  I thought you meant the ECDH-extracted secret!
+09:49:57 <matsjj_> Ohhh no
+09:50:05 <rusty> Hence my confusion :)
+09:50:07 <matsjj_> Yea I should really rename that
+09:51:01 <matsjj_> But you are right, it should be sufficient to just sign OUR temp key, since it's equally random
+09:51:07 <matsjj_> and we chose it
+09:55:30 <rusty> I think we could just do another round of ECDH using our master key, since being able to HMAC would imply we knew it.  But a signature is useful to prove stuff to other people, in particular there's the idea of a "rate card".
+09:56:23 <rusty> ie. a node will say how much it would charge for various services.  If they sign "<your tmpkey> <optional-ratecard>" we can give that to anyone to prove they said it without revealing anything
+09:56:38 <rusty> Cool, now I just have to code it :)
+09:57:48 <matsjj_> Hehe, that's similar to the authentication system I had in mind
+09:58:38 <matsjj_> Yea ECDH could work as well, but it's pretty much just more work without any bonus (as we don't use that key for anything then)
+10:00:01 <matsjj_> so for the records, authentication handshake is sending across the signature for [pubkeyMe + tempkeyYou]
+10:00:13 <matsjj_> together with pubkeyMe
+10:00:28 <matsjj_> rusty, right?
+10:00:29 <rusty> matsjj_: yep, good point!
+10:01:14 <rusty> matsjj_: signature first or last?  Turns out first is slightly easier to implement...
+10:01:38 <rusty> (but it's really marginal, so if that's a hassle for you we can flip a coin :)
+10:01:57 <matsjj_> Hehe, I'm using string encoded json currently, since it's great for debugging. I don't mind
+10:02:04 <rusty> OK, cool.
+10:02:25 <matsjj_> I can always change that up completely by changing the ByteToMessageHandler
+10:02:33 <rusty> BTW, thanks!  This is exactly the kind of feedback I was after!
+10:02:43 <matsjj_> :)
+10:03:22 <matsjj_> I actually stopped working on the simulation for now. seeing your progress I instantly working on implementing it as well
+10:03:29 <matsjj_> *started
+10:04:24 <rusty> I'm pretty happy how many people are implementing all the bits... also means I'm not the only one who finds this stuff fun :)
+10:04:48 <matsjj_> How many are there? Isn't it just the three of us?
+10:06:37 <matsjj_> For me it is crazy how much there is to learn implementing this. Two weeks ago I had no idea what a HMAC even is..
+10:07:15 <rusty> matsjj_: You, me, CJP are working on complete systems.  aj did a python implementation of the onion test code, too.
+10:07:19 <rusty> matsjj_: fun!
+10:07:30 <waxwing> so you guys are doing authenticated encryption? any reason not to just use something 'off the shelf' like nacl?
+10:07:50 <matsjj_> *google*
+10:08:08 <rusty> waxwing: attack surface.  I love DJB's work,  but we're already bound to bitcoin's encryption.  
+10:08:36 <waxwing> ok, so you have to use secp256k1?
+10:08:53 <waxwing> it seems at first glance you wouldn't have to, but i have no idea :)
+10:09:00 <matsjj_> I was actually wondering the same thing
+10:09:17 <waxwing> rusty: if i said "bitcoin doesn't use encryption" i would be probably be annoying :)
+10:09:29 <rusty> waxwing: yeah, thanks.
+10:10:35 <matsjj_> waxwing, we don't need to, but it seems to work. I don't really see any advantage of not using it, so we might as well
+10:10:57 <rusty> waxwing: we could pull in another crypto library, but seems like just trouble.  If secp256k1 is broken, we're pretty screwed.
+10:11:23 <matsjj_> rusty, hehe was close to writing the same. Didn't felt like a great point though
+10:11:27 <matsjj_> ^^
+10:12:27 <matsjj_> As it's not gonna be broken instantly, but rather someone will find a hole and start using it. Having it across all systems will just increase the damage
+10:13:32 <matsjj_> secp256r1 seems to be widely used, for me it is just changing one letter at some point in the code. I don't think though that one is superior for what we are doing
+10:13:41 <waxwing> fwiw i'm just raising the point about designing your own authenticated encryption protocol, not so much about the curve.
+10:13:58 <waxwing> although i guess they cannot be totally extricated
+10:14:15 <waxwing> but that's all above my pay grade. just curious.
+10:14:28 <matsjj_> don't worry, these are valid points
+10:17:43 <matsjj_> I am positive we will get a lot of review from more experienced crypto guys though. Not a great fan of of-the-shelf solution 
+10:18:28 <matsjj_> rusty, aj was the one behind amiko pay, right? what is CJP working on?
+10:19:18 <rusty> matsjj_: naah, aj's a random :)  CJP == amiko pay.
+10:19:33 <matsjj_> ah, me confused hehe
+10:19:57 <rusty> matsjj_: Oh, and I expect Tadge Dryja and Joseph Poon to do something; they're doing a startup AFAIK.
+10:20:10 <matsjj_> I was wondering where they ended up as well
+10:20:45 <matsjj_> Why isn't mirror pushing it though
+10:20:51 <matsjj_> with Dryja onboard already
+10:21:04 <rusty> matsjj_: they left mirror, apparently they're pivoting, but don't know details...
+10:21:25 <matsjj_> Oh I see, didn't knew dryja left mirror as well
+18:02:06 <maaku> is lightning more likely to use height-based or time-based lock time?
+20:53:10 <rusty> matsjj: good timing!  Just posted the change, and the optdata tests.
+20:54:32 <matsjj> haha, hey there
+20:54:43 <matsjj> rusty, link? :)
+20:55:18 <rusty> matsjj: daemon branch: https://github.com/ElementsProject/lightning/tree/daemon
+20:59:28 <rusty> matsjj: pretty simple: u8 signature[64]; u8 pubkey[33]; u8 sessionkey[33]; u8 optdata[];
+20:59:48 <matsjj> sessionkey?
+21:00:03 <matsjj> optdata is for forward compability?#
+21:00:03 <rusty> matsjj: their session key, as a random nonce, as we discussed.
+21:00:07 <rusty> Yep!
+21:00:13 <rusty> matsjj: optdata has to be valid protobuf if not zero-length, and must not have any even fields.
+21:00:14 <matsjj> oh, why are we sending it though?
+21:00:18 <rusty> ("odd is OK")
+21:00:27 <rusty> matsjj: err..... good point :)
+21:00:31 <matsjj> ;)
+21:01:09 <rusty> Makes code a bit simpler, but that's hardly a convincing argument.  Let me fix that :)
+21:01:34 <rusty> (I will add it to signature at the end though, which allows a microefficiency in future since all the rest is known ahead of time).
+21:01:47 <matsjj> I was thinking about MITM attacks against this btw. As we don't use authentication in the first handshake, it is possible to MITM that, but it would not be possible to MITM the authentication then
+21:02:11 <matsjj> hm? so it is 
+21:02:19 <matsjj> signature||pubkey
+21:02:33 <matsjj> signature||pubkey||sessionkey
+21:03:19 <matsjj> but this only holds true if we have know the pubkey of the node we want to connect to in advance
+21:04:26 <rusty> signature covers pubkey||optdata||sessionkey
+21:04:43 <matsjj> ah thats what you mean with adding it to the signature
+21:04:44 <matsjj> yea sure
+21:05:08 <matsjj> wouldnt allow for replay security otherwise ;)
+21:05:40 <matsjj> but I would add a protocol-version-handshake after the authentication layer
+21:05:47 <matsjj> I would not include that in the optdata
+21:05:51 <matsjj> just saying it now ;)
+21:08:07 <rusty> matsjj: I'm from Australia, so I fear adding round trips :)
+21:08:24 <matsjj> oh you are, I always thought you were US :P
+21:08:41 <matsjj> you don't like aquavit then either? :P
+21:09:34 <matsjj> but some nodes might not like to expose data about their setup to nodes they don't know, so it really makes sense to add this layer after the authentication one
+21:09:55 * rusty googles aquavit... looks dangerous!
+21:10:17 <matsjj> and authentication is already linked up with the encryption (I realized that today, that these two layers are no longer seperate with this change today)
+21:10:53 <matsjj> hehe - it tastes horrible. But it is called this way because they load it up a ship and ship it across the equator twice :P
+21:11:40 <rusty> Sure, but you can indicate that you support such a think in optdata :)
+21:12:08 <matsjj> but even that is information you might not want to share :P
+21:12:49 <matsjj> whatever we add in optdata is basically free for anyone to read
+21:13:49 <matsjj> are you working from australia currently as well?
+21:15:22 <rusty> matsjj: sure, but a public node will want to do exactly that.
+21:15:57 <rusty> Yep!  BTW, what's your preferred moniker for attribution?  I just put matsjj in the commit msg...
+21:16:06 <matsjj> but shouldn't a non-public node look exactly like a public node from an outside perspective?
+21:16:22 <rusty> (Oh, and thunder.network was down)
+21:16:45 <matsjj> matsjj is great, thanks for the credit! Yea, I should restart that server
+21:16:53 <rusty> You try to connect to a random node, and if it lets you it's a public node?
+21:17:12 <matsjj> most of the data there is already outdated, it's crazy :o
+21:18:25 <matsjj> hehe, probably not worth that much discussion. I don't like the idea of leaking any information to not-authenticated people, but I can understand that it is additional effort
+21:19:12 <rusty> matsjj: crap, I put two T's in matsjj... let me quickly rebase and force push (nobody will know!)
+21:19:44 <matsjj> oh true, not even I realized that haha
+21:21:40 <matsjj> so the thing with MITM is that we need some really reliable way of getting new nodes known to the p2p network
+21:22:00 <matsjj> I even got back to the idea of pushing some information to the blockchain one can relate to
+21:22:02 * rusty is tempted to use "Suggested-by: Mats J. J. Thunder <matsjj@thunder.network>"
+21:22:38 <matsjj> oh, do Mats Jerratsch <matsjj@gmail.com> then - that email is not in use
+21:23:37 <matsjj> although I like it. I should probably set it up
+21:30:50 <matsjj> rusty, what do you think about MITM and tricking users into a completely made up network? It's rather vandalism, since one can't steal any money, but look what some guys did with a hole as the highS/lowS....
+21:32:16 <rusty> matsjj: yeah, or if someone is starting out they connect to some "random" nodes who are all colluding.  Hard to detect.
+21:33:19 <matsjj> Exactly. I thought about it, and having trust in a couple of nodes really can avalanche into building up trust into the network by connecting to random nodes for obtaining the whole picture. An attack would be kinda expensive, as you would need lots of IP addresses
+21:34:06 <rusty> matsjj: we're still debating whether the anchor transactions should be exposed on the blockchain, creating a lightning network map.  Once you have the node ids, the IP address (or tor, or whatever) can be stored in bit torrent's DHT.
+21:35:53 <matsjj> yea, IP is not a deal, it's just about having pubkeys of nodes that we can trust in ... how would you 'expose' them? OP_RETURN?
+21:37:13 <matsjj> it would at least make an attack crazy expensive
+21:39:19 <rusty> matsjj: https://github.com/ElementsProject/lightning/commit/c7eaa4fda5e067093d39755f144d6a96d8151930
+21:39:49 <matsjj> :)
+21:39:54 <matsjj> thats why you are so quiet ;)
+21:42:05 <rusty> matsjj: well, if the anchor is a 2of2 and not P2SH, and we actually use the node pubkey/id as the payment address, then you can detect those and build a channel map.  But I think that might be a poor choice for other reasons.
+21:42:42 <matsjj> 2of2? But how do we use these as anchors?
+21:42:47 <rusty> Address reuse is generally bad, and using the same pubkey for all your channels somewhat increases exposure
+21:43:20 <rusty> matsjj: the anchor tx is a payment to a 2of2, basically.
+21:44:10 <matsjj> basically? if it were a 2of2, we could not do proper refunds without malleability
+21:44:45 <matsjj> thats true, you should only use the 'node pubkey' for authentication
+21:44:51 <matsjj> and not for actual channels
+21:45:33 <rusty> matsjj: I'm assuming we fix malleability, yes
+21:45:46 <matsjj> oh, I guess we can actually have 2of2 then
+21:45:48 <rusty> matsjj: but we'd kind of get a "net map" for free.
+21:45:59 <matsjj> yes, that would actually be really great
+21:46:04 <matsjj> thinking about it
+21:46:07 <rusty> matsjj: (not my idea, it was JP).
+21:46:59 <rusty> It doesn't actually save us much, since we need dynamic information about fees.  But it makes the network more transparent (which is good and bad)
+21:47:18 <matsjj> but we could add OP_RETURN [pubkey_me || pubkey_you || signature
+21:47:28 <matsjj> as another output
+21:47:36 <rusty> matsjj: Yep!  Slightly less "free" but still good....
+21:47:44 <rusty> Damn, my son waking, gtg.  At least he slept in a bit and let me code :)
+21:47:54 <matsjj> well, I am mainly concerned about security right now, and MITM can be an issue without
+21:48:06 <matsjj> hehe, enjoy your time with him :)
+22:07:57 <matsjj> rusty, just thought about it. While we cannot have a public map of everyone, because we cannot 'translate' the P2SH, it is possible to broadcast the script over our p2p network. Someone trying to MITM with a big made-up network then can't show these transactions.. It's like OP_RETURN, but for free
+22:08:10 <matsjj> not technically for free, as it's some added bytes for the script
+22:08:18 <matsjj> but still cheap considered to OP_RETURN
+23:10:34 <rusty> matsjj: 2of2 is standard without P2SH.  But yes, we can always send around our own proofs of tx ownership, and skip OP_RETURN altogether.

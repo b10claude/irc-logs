@@ -1,0 +1,77 @@
+03:51 <kanzure> high-dimensional stochastic gradient descent stuff https://cbmm.mit.edu/sites/default/files/publications/CBMM-Memo-067.pdf
+05:29 <runeks> sipa: that makes sense, since the further we get into a chain, the larger the UTXO set, so I would assume that the lookup/update operations become increasingly expensive. Is this the primary performance bottleneck of UTXO DB management -- that the UTXO set grows, and thus the duration of the operations on it? Or is it just because it's updated sequentially, i.e. one transaction at a time is "folded" into the UTXO set?
+05:37 <sipa> larger utxo set = slower operations on it
+05:38 <sipa> we heavily cache the active parts of the set in memore, but for optimal speed you need several GB cache already
+05:39 <sipa> there are some proposals that remove or reduce the load of utxo management from full nodes
+05:39 <sipa> and replace them with wallet generated proofs of unspentness
+05:39 <sipa> for example petertodd's txo mmr, or bram cohen's bitfield
+05:40 <runeks> I'm wondering if we could gain a speedup in this area if we used a temporary data structure for the UTXO set which allows negative balances, meaning that if an input redeems an output not in the UTXO set, it's added to this temporary UTXO set with a negative balance. Then we chop up the chain in <num_cores> pieces, have each core produce a temporary UTXO set of this nature, and finish off by merging these temporary UTXO
+05:40 <runeks> sets, which should end up with all the negative balances being cancelled out by a positive one (or the chain is invalid).
+05:43 <sipa> you can't validate a script without looking up the output
+05:43 <sipa> but perhaps the whole thing could be delayed
+05:43 <runeks> sipa: everything we can't validate right now would be deferred until we merge temporary UTXO sets
+05:47 <sipa> that sounds like ot could theoretically give some improvement
+05:48 <sipa> but not so much... you can get the same effect by using a db engine that supports multiple asynchronous queries
+05:48 <sipa> the idea of removing the concern of utxo sets from full nodes sounds far more appealing to mr
+05:49 <runeks> I'll have to read up on that
+05:50 <runeks> Would that require a change in the protocol?
+05:50 <sipa> yes
+05:50 <sipa> proofs need to be sent along with transactions
+05:50 <sipa> and blocks
+05:51 <runeks> Ok, I see. I guess I'm mostly interested in speed-ups not requiring protocol changes.
+05:55 <sipa> haha, those are certainly less invasive
+05:55 <sipa> but the potential impact is also much smaller
+05:56 <sipa> protocol change here btw does not mean consensus change
+05:59 <runeks> I guess the speedup would depend on how many cores you have available. Although, the temporary UTXO sets, which would need to be merged, would keep increasing in size, until you have a merge operation with roughly two halves of the UTXO set. So here, too, performance degrades as we get closer to a final UTXO set.
+06:00 <runeks> So are we walking a change to the P2P protocol only?
+06:00 <runeks> *talking
+06:00 <sipa> yes
+06:00 <sipa> an invasive one, though
+06:00 <sipa> and a change to wallet software, eventually
+06:01 <runeks> Oh ok. That's much less of a problem.
+06:01 <sipa> and they come with big tradeoffs
+06:01 <sipa> transactions (on P2P) would become significantly bigger
+06:05 <runeks> Hmm, I see. That's unfortunate. As far as I can see, the broadcast-all-to-all nature of the P2P network is Bitcoin's primary bottleneck.
+06:07 <sipa> bandwidth usage is really not that high
+06:07 <sipa> a non-serving bitcoin full node just needs a few kb/s
+06:07 <sipa> (after IBD)
+06:08 <runeks> I mean, if 1KB/s of transaction data needs to be spread out between 10,000 nodes, that's 10MB/s for
+06:08 <runeks> all nodes cumulatively.
+06:08 <sipa> yeah
+06:20 <runeks> Also, with regards to "you can get the same effect by using a db engine that supports multiple asynchronous queries", as far as I can see, this isn't possible unless each entry in the UTXO set has a monotonically increasing counter (e.g. <32_bit_block_num+32_bit_tx_num_in_block>), such that an output can only cancel out an input if it appears in an earlier tx (an output can only cancel out a negative-balance entry in
+06:20 <runeks> the UTXO set if the output's counter is less than that of the negative-balance UTXO entry).
+06:20 <sipa> instead of merging the sets, you just issue an asynchronous query in a single set
+06:21 <sipa> and continue prcocessing when it comes back
+06:21 <sipa> that should be just as fast, with lower latency
+06:21 <sipa> the advantage of merging sets is that it's linear in time
+06:22 <sipa> but the disadvantage is that most of the time you're not using your hardware at all
+06:22 <runeks> sipa: but queries need to be handled in-order, such that only an output that was added earlier can be cancelled out by an input
+06:22 <sipa> yes?
+06:23 <sipa> the spend only happen after the send
+06:23 <runeks> sipa: How can we make sure queries are handled in-order unless each UTXO entry contains a counter?
+06:23 <sipa> i don't understand
+06:23 <sipa> the blockchai  is the order
+06:24 <sipa> spending a utxo before it is created is illegal
+06:24 <runeks> Right, but the supposed speedup is from parallelizing UTXO operations. And then we lose the ordering.
+06:24 <sipa> do a quick pass for finding utxos spent within the block itself
+06:25 <sipa> anything else should also be created by an earlier block
+06:25 <sipa> also, parallellizing utxo sets is not that hard
+06:26 <sipa> just keep 256 parallel caches based on the first 8 bits of the txid
+06:26 <sipa> the likelyhood of needing to modify two of them concurrently is low
+06:27 <sipa> even when proxessing on multiple threads
+06:27 * sipa zzz
+06:33 <runeks> You can't modify the UTXO set in parallel unless each entry in it describes when the entry in question appeared in the blockchain.
+06:35 <runeks> It's the same with all parallel databases, I believe: each operation needs a counter/timestamp such that only an "update(x) *after* create(x)" works, as opposed to "create(x) after update(x)".
+06:40 <runeks> I believe most parallel DBs use a monotonically increasing counter, while a DB like Google Spanner uses an absolute timestamp from an atomic clock which is synchronized between all nodes. For Bitcoin this counter could be a 64 bit word, where the most significant 32 bits is the block count, and least significant 32 bits is tx_number_within_block.
+06:43 <runeks> Using a strategy like this we can, essentially, separate each tx from its containing block, and fold them in parallel into the UTXO set, since the counter (for each tx) now makes sure that only earlier outputs can be redeemed by later inputs, and not the other way around.
+06:46 <sipa> well, i'm still talking about a model where you fully process one block before moiving on to the next
+06:46 <sipa> and utxos are incredibly easy structures
+06:47 <sipa> they're created once, typically looked up once or twice, and deleted
+06:47 <sipa> there's no sequencing of operations needed apart from making sure the spend hapoens after the creation
+06:48 <sipa> the in-memory cache in bitcoin core takes advantage of that: utxos that are created and spent before a disk flush happens are just deleted and never hit disk at all
+06:49 <sipa> and parallellizing is not hard with parallel caches
+06:50 <sipa> just not implememted
+06:52 <sipa> oh... you really need to make sure a block is valid as soon as possible in steady state
+06:53 <sipa> otherwise you can't processing new mempool txn, which is essential for mini g
+06:53 <sipa> in IBD some parallel processing with higher throughput but worse latency may make sense
+07:51 <runeks> To be clear, I'm only talking about IBD, where we have a huge, sequential list of transactions that need to be processed in-order. But it may not make sense, performance-wise, unless we have much more than 4-8 cores. So that would entail either waiting for many-core CPUs, or needing the ability to schedule it onto multiple VMs.

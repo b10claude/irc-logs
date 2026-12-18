@@ -1,0 +1,154 @@
+02:23:56 <achow101> can someone familiar with DEBUG_LOCKORDER help me out with #22489?
+02:23:57 <gribble> https://github.com/bitcoin/bitcoin/issues/22489 | The dumpwallet RPC command stops/kills bitcoind · Issue #22489 · bitcoin/bitcoin · GitHub
+02:24:42 <achow101> istm there shouldn't be a lock order issue detected because the function should have exited and the locks released by the time that the different lock order is being used
+02:25:17 <sipa> that's not what lock order detection does :)
+02:25:27 <sipa> it verifies that the same locks are always taken in the same order
+02:25:37 <sipa> if they are _ever_ held simultaneously
+02:25:43 <achow101> ah
+02:26:20 <sipa> it's perfectly possible that it detects inconsistencies that cannot ever result in actual deadlocks
+02:27:11 <sipa> (but that generally does mean the code is fragile, as calling things a bit differently can cause a deadlock)
+02:28:32 <achow101> indeed
+02:29:51 <achow101> does it only detect locks held simultaneously or does it also detect the order of locks taken after one is released?
+02:32:01 <sipa> if locks A and B are ever held simultaneously, it will remember their relative order
+02:32:19 <sipa> if two conflicting relative orders are observed, it will abort
+02:32:54 <sipa> "order" here means "A is locked while B was held" -> "A > B"
+02:34:31 <achow101> ok
+02:36:52 <sipa> so you can't have code that in some place locks A while B is held
+02:37:00 <sipa> and elsewhere locks B whila A is held
+02:37:18 <achow101> and yet we do
+02:38:13 <achow101> but only if you try to do dumpwallet and have loaded the wallet when there is an unconfirmed transaction belonging to it in the mempool
+03:13:18 <bitcoin-git> [bitcoin] achow101 opened pull request #22492: wallet: Reorder locks in dumpwallet to avoid lock order assertion (master...dumpwallet-lock-order) https://github.com/bitcoin/bitcoin/pull/22492
+04:46:16 <robertspigler> luke-jr: makes sense, thanks!
+07:01:13 <vasild> achow101: sipa: but does our lock order detect potential issues like: lock A, lock B, unlock B, unlock A; at this time the lock stack for the thread would be empty, then at a later time: lock B, lock A.
+07:02:46 <vasild> looking at src/sync.cpp I think it will not detect ^
+07:46:35 <laanwj> no, it doesn't detect that, i guess it would require quite a lot of extra record-keeping
+07:47:12 <laanwj> keeping track of current locking state versus historical locking state
+07:52:07 <vasild> right, that would be significant runtime performance overhead
+07:52:39 <S3RK> now I'm confused. What's the difference between "conflicting relative orders are observed" and "locking state versus hisotrical locking state"?
+07:53:44 <vasild> hmm, actually not, the "lock orders" database can be global, need not be per-thread, so at least the size/memory overhead would not be too much
+07:55:16 <vasild> S3RK: "conflicting relative orders are observed" probably means that some thread locked A, B (in that order) and another thread locked B and tries to lock A, _while_ the first thread still holds both mutexes
+07:57:00 <vasild> while "locking state versus hisotrical locking state" imples that we remember that the first thread has locked A,B even after it releases those mutexes, so if we do that it is possible to detect if another thread locks B,A even after the first thread has released all mutexes
+07:57:12 <S3RK> how is it possible that the second thred locked B while the first thread still holds both?
+07:59:07 <vasild> it is not possible, of course, I am talking nonsense. The scenario is: thread1: lock A, thread2: lock B, thread1: try to lock B, thread2: try to lock A
+08:00:35 <vasild> The thing is that after a thread releases a lock we delete it from its lock-stack == we forget that it ever locked it.
+08:00:36 <S3RK> hm... this sounds like deadlock detection. I thought debug_lockorder is something more
+08:02:49 <vasild> see push_lock() and pop_lock() in src/sync.cpp
+08:02:59 <S3RK> will do, thanks
+08:22:42 <S3RK> lockorder is actually removed in DeleteLock() but I'm not familiar with the code at all to understnd fully how it works
+08:33:32 <jnewbery> vasild: with DEBUG_LOCKORDER, we keep a global object to track all the previous lock stacks, to detect any potential lock inversions: https://github.com/bitcoin/bitcoin/blob/e8f85e0e86e92e583b8984455b7bf9d0a777578a/src/sync.cpp#L90-L104
+08:34:46 <vasild> aha, so we already do!
+08:36:56 <vasild> but wait, we do erase() from DeleteLock()
+09:03:02 <laanwj> huh, I thought the idea behind using thread-local storage in DEBUG_LOCKORDER was to avoid the overhead of having any global synchronized objects in the lock tracking
+09:03:32 <laanwj> but yeah that can't be the case, it has to cross-check
+09:04:40 <laanwj> it was never intended to be really efficient or low-overhead, that's why it's only enabled with debug builds
+09:07:46 <jnewbery> I think DeleteLock() is called when the mutex is destroyed, not when the lock is released
+09:08:17 <jnewbery> LeaveCritical() is the function called when the lock is released
+09:12:32 <laanwj> that seems to be the case, it is called from the destructor of AnnotatedMixin, which is used to define RecursiveMutex etc
+09:36:50 <_aj_> laanwj: it's not really thread local storage, it's a global map (GetLockData()) indexed by thread id? it used to be thread local prior to #18881 by the looks
+09:36:53 <gribble> https://github.com/bitcoin/bitcoin/issues/18881 | Prevent UB in DeleteLock() function by hebasto · Pull Request #18881 · bitcoin/bitcoin · GitHub
+09:37:35 <laanwj> _aj_: correct, the TLS is only used for the thread names
+09:37:57 <laanwj> I must have mixed a few things up
+09:38:25 <laanwj> I remember it differently than that it is
+09:43:25 <laanwj> it did use thread_local before last year (26c093a9957756f3743c2347fe0abd90f81159c4, #18881)
+09:43:28 <gribble> https://github.com/bitcoin/bitcoin/issues/18881 | Prevent UB in DeleteLock() function by hebasto · Pull Request #18881 · bitcoin/bitcoin · GitHub
+09:44:47 <vasild> A simple confirmation that lock order is being remembered: https://bpa.st/2CBQ
+10:19:23 <vasild> It seems some i2p nodes run #22112 while others don't (yet): https://bpa.st/LUGQ
+10:19:26 <gribble> https://github.com/bitcoin/bitcoin/issues/22112 | Force port 0 in I2P by vasild · Pull Request #22112 · bitcoin/bitcoin · GitHub
+10:23:41 <vasild> This is the list of i2p nodes I am aware of: https://bpa.st/UOXQ, I (tried to) connect to each one and observed whether they advertise themselves with port 0 or 8333.
+10:25:04 <vasild> jonatack: do you have more i2p addresses than listed in https://bpa.st/UOXQ ?
+10:26:49 <jonatack> yes, 3 other i2p ones, otherwise i have the same list
+10:29:35 <jonatack> 4, sent them to you
+10:42:44 <bitcoin-git> [bitcoin] laanwj pushed 6 commits to master: https://github.com/bitcoin/bitcoin/compare/e8f85e0e86e9...d3474b8df2f9
+10:42:44 <bitcoin-git> bitcoin/master 0d64b8f Pieter Wuille: Rate limit the processing of incoming addr messages
+10:42:44 <bitcoin-git> bitcoin/master 5648138 Pieter Wuille: Randomize the order of addr processing
+10:42:44 <bitcoin-git> bitcoin/master b4ece8a Pieter Wuille: Functional tests for addr rate limiting
+10:43:02 <bitcoin-git> [bitcoin] laanwj merged pull request #22387: Rate limit the processing of rumoured addresses (master...202106_rate_limit_addr) https://github.com/bitcoin/bitcoin/pull/22387
+10:45:13 <emzy> vasild: I will update my i2p node to master later today.
+11:01:10 <bitcoin-git> [bitcoin] MarcoFalke opened pull request #22493: fuzz: Extend addrman fuzz test with deserialize (master...2107-fuzzAddrDeser) https://github.com/bitcoin/bitcoin/pull/22493
+11:02:12 <jnewbery> vasild: in 22112, is there anything stopping peers from gossipping non-port 0 I2P addresses to us? Will those addresses be entered into our addrman?
+11:13:19 <michaelfolkson> fanquake robertspigler: Added a StackExchange post for the discussion of Guix within Gitian. Happy to edit/take it down if you don't want it up https://bitcoin.stackexchange.com/questions/107638/whats-the-purpose-of-using-guix-within-gitian-doesnt-that-reintroduce-depende/
+11:17:40 <laanwj> IIRC nothing is stopping peers from gossiping non-port 0 I2P addresses, they will get stored (but not connected to, until our I2P SAM support supports non-zero ports, or other software that does). After next start (when CAddrMan::ResetI2PPorts is invoked) the ports will be changed to 0. That's meant to be a temporary measure.
+11:19:50 <laanwj> I sometimes wonder if ResetI2PPorts is needed at all--I mean, the amount of I2P peers that has already been gossipped is bound to be very low, peers will broadcast the new port after upgrading, the old ones will drop from the database at some point
+11:20:11 <laanwj> the old behavior has never been in a release
+11:24:07 <jonatack> It was needed to continue making outbound connections to existing I2P peers with port 8333 in the addrman, which otherwise can no longer be connected to nor (afaik) manually removed from the addrman.  The alternative would be for the existing 20-30 peers that have run an I2P service to delete their peers.dat
+11:25:12 <vasild> emzy: great! you may also want to pick up https://github.com/bitcoin/bitcoin/pull/22471
+11:25:14 <jonatack> or to have all upgraded to current master and restarted, so that ResetI2PPorts() can then be removed before 22.0 instead of at some point afterward
+11:25:37 <jonatack> as it was planned to be a transitory measure
+11:25:58 <laanwj> right
+11:26:30 <jonatack> (I considered adding a hidden RPC to manually remove addresses from addrman, but that seems like an unneeded attack vector)
+11:27:03 <vasild> yeah, I don't have a strong opinion but removing ResetI2PPorts() from final 22.0 looks plausible
+11:27:55 <laanwj> if it's a one-time upgrade, some versioning mechanism that runs it only once (instead of every node start) would make sense, that said, not having it end up in a release at all would maybe be best
+11:28:03 <jonatack> seems most prudent
+11:28:05 <fanquake> I'm not yet caught up on the all new addrman brokenness, but surely we shouldn't be writing code to compensate for code that was already broken when added to master.
+11:28:13 <fanquake> All the bugs should be fixed, and anyone running master just needs to update, delete their peers.dat / whatever. It's not like there is  any significant amount of people actually using i2p yet.
+11:28:41 <laanwj> fanquake: right
+11:28:57 <fanquake> Working around broken code in master so as not to inconvinience a minority that are running pre-production software seems backwards .
+11:29:41 <jonatack> istm they need to all delete peers.dat (or upgrade to current master first) though
+11:29:42 <laanwj> could even add a release note, though there may be better ways of reaching the few people who test I2P with bitcoin core master
+11:30:26 <jonatack> yes, i know who all of them are except the bitcorn one
+11:30:37 <laanwj> in any case it's complciated a bit by having ResetI2PPorts in master as well... like, eveyrone who ran master *in between* that function being added and re moved will not need to remove peers.dat :)
+11:31:13 <jonatack> right :) 
+11:34:20 <vasild> I like solving problems by deleting code :) especially if the code looks risky/hackish and especially if I wrote it ;)
+11:35:06 <laanwj> vasild: agree, glad you're ok with it
+11:35:49 <vasild> ok, should we leave master for some more time with ResetI2PPorts() or remove it immediately?
+11:36:55 <laanwj> we could have a PR and merge it as last thing before the branch-off
+11:37:15 <laanwj> but I imagine that's going to be soon
+11:37:53 <laanwj> with #22387 merged and the I2P addrman issues solved I don't think there's any blockers left?
+11:37:56 <gribble> https://github.com/bitcoin/bitcoin/issues/22387 | Rate limit the processing of rumoured addresses by sipa · Pull Request #22387 · bitcoin/bitcoin · GitHub
+11:38:47 <laanwj> this would replace both #22471 and #22468
+11:38:48 <gribble> https://github.com/bitcoin/bitcoin/issues/22471 | addrman: reset I2P ports in all "new" buckets by vasild · Pull Request #22471 · bitcoin/bitcoin · GitHub
+11:38:49 <gribble> https://github.com/bitcoin/bitcoin/issues/22468 | addrman: dont overwrite addr_info when resetting I2P ports by vasild · Pull Request #22468 · bitcoin/bitcoin · GitHub
+11:39:24 <laanwj> but not  #22455
+11:39:25 <gribble> https://github.com/bitcoin/bitcoin/issues/22455 | addrman: detect on-disk corrupted nNew and nTried during unserialization by vasild · Pull Request #22455 · bitcoin/bitcoin · GitHub
+11:40:50 <jonatack> right
+11:41:47 <MarcoFalke> Wouldn't #22465 need to go in before rc1?
+11:41:48 <gribble> https://github.com/bitcoin/bitcoin/issues/22465 | guix: Pin kernel-header version, time-machine to upstream 1.3.0 commit by dongcarl · Pull Request #22465 · bitcoin/bitcoin · GitHub
+11:42:02 <laanwj> MarcoFalke: yes
+11:43:51 <laanwj> though I am honestly not sure how much of a difference it makes in practice; kernel version dependency is generally an issue for static linking of libc
+11:44:21 <laanwj> libc is supposed to abstract the kernel details from the application; but this might be leaky in some cases
+11:47:32 <laanwj> (for example when the application, or one of the statically linked libraries, manually invokes syscalls without handling the non-present case)
+11:47:49 <jonatack> can open the pull
+11:47:49 <laanwj> i don't think this is the case for us but...
+11:48:30 <jonatack> (vasild: can open the pull)
+11:49:38 <vasild> yes, I will shortly
+12:14:11 <bitcoin-git> [bitcoin] theStack opened pull request #22495: p2p: refactor: tidy up `PeerManagerImpl::Misbehaving(...)` (master...202107-net-tidy_up_misbehaving) https://github.com/bitcoin/bitcoin/pull/22495
+12:21:30 <bitcoin-git> [bitcoin] jnewbery opened pull request #22496: [addrman] Remove RemoveInvalid() and ResetI2PPorts() (master...2021-07-remove-addrman-hotfix) https://github.com/bitcoin/bitcoin/pull/22496
+12:26:49 <bitcoin-git> [bitcoin] vasild opened pull request #22497: scripted-diff: remove ResetI2PPorts() (revert e0a2b390c14) (master...remove_ResetI2PPorts) https://github.com/bitcoin/bitcoin/pull/22497
+12:27:49 <bitcoin-git> [bitcoin] MarcoFalke pushed 2 commits to master: https://github.com/bitcoin/bitcoin/compare/d3474b8df2f9...54e31742d208
+12:27:49 <bitcoin-git> bitcoin/master 816f29e Vasil Dimov: addrman: detect on-disk corrupted nNew and nTried during unserialization
+12:27:49 <bitcoin-git> bitcoin/master 54e3174 MarcoFalke: Merge bitcoin/bitcoin#22455: addrman: detect on-disk corrupted nNew and nT...
+12:28:06 <bitcoin-git> [bitcoin] MarcoFalke merged pull request #22455: addrman: detect on-disk corrupted nNew and nTried during unserialization (master...addrman_detect_negative) https://github.com/bitcoin/bitcoin/pull/22455
+13:44:20 <bitcoin-git> [bitcoin] MarcoFalke opened pull request #22498: Check that CAddrMan::m_key is not null after deserialize (master...2107-addrmanKeyZero) https://github.com/bitcoin/bitcoin/pull/22498
+13:46:42 <MarcoFalke> Should addrman related pull requests be tagged with "p2p"?
+14:10:12 <laanwj> I think so, yes
+14:10:32 <MarcoFalke> ok, adjusting DrahtBot to do so
+14:16:09 <MarcoFalke> Done: https://github.com/bitcoin/bitcoin/pull/22498#event-5038754615
+14:16:17 <laanwj> thanks!
+14:17:56 <bitcoin-git> [bitcoin] sriramdvt opened pull request #22499: Update assumed chain params (master...update_chainparams) https://github.com/bitcoin/bitcoin/pull/22499
+14:51:47 <bitcoin-git> [bitcoin] MarcoFalke opened pull request #22500: Assert in CAddrMan::Check() (master...2107-addrmanCheckAssert) https://github.com/bitcoin/bitcoin/pull/22500
+15:01:20 <bitcoin-git> [bitcoin] jonatack opened pull request #22501: cli: add new address statistics to -netinfo (master...netinfo-addr-statistics) https://github.com/bitcoin/bitcoin/pull/22501
+15:32:57 <josibake> for anyone who's interested, #22235 (automatic generation of example bitcoin.conf) is ready for review
+15:32:59 <gribble> https://github.com/bitcoin/bitcoin/issues/22235 | script: add script to generate example bitcoin.conf by josibake · Pull Request #22235 · bitcoin/bitcoin · GitHub
+15:42:08 <dergoegge> is anyone aware of `sendrawtransaction` being used in the way that gleb mentioned here: https://github.com/bitcoin/bitcoin/pull/22340#issuecomment-875542706 ?
+16:18:49 <jarolrod> MarcoFalke: circling back on drahtbot and updating it to label addrman changed `P2P`. Maybe it also should remove the `Needs Guix Build` label when it posts its guix build. We still want people to run a guix build and compare hashes right?
+16:19:03 <jarolrod> ^ should not remove
+16:19:44 <MarcoFalke> Anyone is free to run as many guix builds as they wish
+16:20:05 <MarcoFalke> Not sure if we should use the label to indicate *someone* (other than DrahtBot) should run the build
+16:20:25 <hebasto> ^ yeah :)
+16:20:33 <jarolrod> oh ok i see, it's for drahtbot
+16:21:04 <MarcoFalke> I guess DrahtBot could use "Build" as label to create a guix build 
+16:21:27 <MarcoFalke> Not sure if it will be fast enough to keep up, though
+16:21:44 <MarcoFalke> It is running on half a core (one thread)
+16:21:57 <jarolrod> that's ok, no need for change then
+17:14:00 <bitcoin-git> [bitcoin] MarcoFalke opened pull request #22502: scripted-diff: Revert "fuzz: Add Temporary debug assert for oss-fuzz issue" (master...2107-fuzzTempRevert) https://github.com/bitcoin/bitcoin/pull/22502
+18:16:38 <Guest85> Hey guys! I'm new here, just a quick question?
+18:25:59 <laanwj> i guess we could rename the label to something like Drahtbot: GUIX build, if that's more clear
+18:28:20 <laanwj> i understand the confusion because the other 'needs...' labels imply a contributor has to do something
+18:29:05 <sipa> drahtbuild-requested
+18:29:56 <jarolrod> ^^ I had been using that label to find pr's that need a guix build done :)
+19:02:00 <MarcoFalke> Sure, will rename
+20:23:52 <jonatack> fwiw seeing 4 new I2P addresses since a few hours ago and 5 inbound I2Ps advertising port 8333 (running with marco's ADDRMAN_DEBUG assert branch)
+20:24:18 <jonatack> s/running/i am running/
+22:10:18 <jonatack> never mind about the port 8333 part; i had not noticed that the ADDRMAN_DEBUG assert branch was before the I2P Port 0 merge...rebased, rebuilt, restarted, no inbound I2Ps with port 8333 -> to bed
+22:26:09 <dhruv> btc-irc
+22:27:02 <dhruv> whoops, gotta be careful. sorry.

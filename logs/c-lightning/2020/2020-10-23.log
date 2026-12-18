@@ -1,0 +1,195 @@
+00:49 <az0re> darosior: I see.  I guess I should get on the mailing list.
+00:49 <az0re> Is there any way to tell how much value is at risk of theft?
+00:50 <az0re> Even if I'm guaranteed that my channel peer will steal from me, it's totally possible they will steal less than I will pay in `3 CONSERVATIVE` fees.
+01:14 <zmnscpxj__> HelloShitty: peer has to sync their view of the bitcoin blockchain as well
+01:15 <zmnscpxj__> az0re: `listpeers` should show an `htlcs` field for each channel
+01:15 <az0re> Yup I see it, I guess that means that both of my "out" HTLCs are at risk
+01:15 <zmnscpxj__> but note that if the peer is offline you cannot change the onchain fees for a channel
+01:15 <zmnscpxj__> as the stored commitment transaction (i.e. the unilateral close) is presigned by both parties
+01:16 <az0re> But what about the HTLC resolution tx fees?
+01:16 <zmnscpxj__> same deal, it is presigned on both sides
+01:16 <zmnscpxj__> if you refer to the second-stage transactions
+01:17 <zmnscpxj__> though if you are not using second-stage, hmm, I think we just use some multiple of urgent and do not have a way to override that
+01:17 <az0re> I'm not sure if I am
+01:17 <az0re> I'm referring to (in listpeers): "ONCHAIN:4 outputs unresolved: in 30 blocks will spend OUR_HTLC (...) using OUR_HTLC_TIMEOUT_TX"
+01:17 <zmnscpxj__> If you are the one closing unilaterally, HTLCs you claim use a second-stage tx
+01:18 <az0re> The HTLC timeout tx is presigned by both parties?
+01:18 <zmnscpxj__> yes
+01:18 <az0re> I see...
+01:18 <zmnscpxj__> HTLC-timeout in bolt 3
+01:18 <az0re> Is there any way to inspect this presigned tx before it goes out?
+01:19 <zmnscpxj__> You can see its structure in BOLT3, we do not stoer the tx explicitly, only the signature
+01:19 <az0re> I will read it again, maybe absorb more info this time
+01:19 <zmnscpxj__> we just re-generate the tx I think
+01:19 <az0re> So, anyway to regenerate and display that tx?
+01:20 <zmnscpxj__> devtools/mkcommit creates a commitment tx, but I do not know if it creates the second-stage txes as well
+01:22 <az0re> OK thanks
+01:25 <az0re> BTW, is there a state diagram for c-lightning's HTLC implementation?
+01:25 <zmnscpxj__> HTLC? do you mean the offchain resolution of HTLCs? or onchain resolution?
+01:26 <zmnscpxj__> for offchain HTLC resolution, the nearest you might get is section "Normal Operation" in BOLT2
+01:27 <zmnscpxj__> for onchain resolution, none, you have to read onchaind/onchaind.c, sorry
+01:28 <zmnscpxj__> the state machines are fairly complicated
+01:29 <az0re> For onchain resolution...
+01:30 <az0re> Yeah, great :-\
+01:30 <zmnscpxj__> sorry
+01:30 <zmnscpxj__> but onchain resolution is much simpler
+01:30 <az0re> Also, re: this unilateral close I've been talking about
+01:31 <zmnscpxj__> if you offered the HTLC in the first place, you just wait out the timeout and broadcast HTLC-timeout
+01:31 <az0re> I see two unspent outputs, one in an amount of the HTLC and another in what is likely my channel balance
+01:31 <zmnscpxj__> if it gets claimed by someone else with the preimage, you nab the preimage and consider the HTLC fulfilled
+01:31 <az0re> But when I do `listfunds`, there is no entry for that channel balance output
+01:31 <zmnscpxj__> you just wait it out
+01:31 <zmnscpxj__> since unilateral closes have a timeout during which the peer can show you cheated
+01:32 <zmnscpxj__> if you did not cheat, nothing to do but wait it out
+01:32 <az0re> Oh right
+01:32 <zmnscpxj__> (C-Lightning does not cheat by default)
+01:32 <zmnscpxj__> you would need to store old state elsewhere
+01:32 <zmnscpxj__> so onchaind is mostly just "are we there yet?" all the time
+01:33 <az0re> So once HTLC expiry hits I'll see both the HTLC output and that channel balance output in `listfunds`?
+01:33 <zmnscpxj__> not yet
+01:33 <az0re> Or after self_delay
+01:33 <zmnscpxj__> there is still the `self_delay` of the **peer**
+01:33 <az0re> OK, got it, thanks
+01:34 <zmnscpxj__> our `self_delay` setting applies to the peer, and what applies to us is the `self_delay` of the peer
+01:34 <az0re> Yes I forgot that
+01:34 <zmnscpxj__> note that the countdown for the main channel balance output started as soon as the commitment tx dropped onchain
+01:34 <zmnscpxj__> confirmed onchain
+01:34 <az0re> Right
+01:35 <zmnscpxj__> if the HTLC was outgoing, you will wait for the HTLC timeout and *then* get the self-delay.
+01:35 <az0re> Yup OK
+01:35 <zmnscpxj__> before the HTLC timeout, the peer can claim it onchain and your node will treat it as a fulfillment of the channel and resolve any forwards back to upstream
+01:36 <az0re> Looks like they're not gonna do that at this point
+01:36 <az0re> Or else they would have done it already
+01:36 <zmnscpxj__> you might be surprised
+01:37 <zmnscpxj__> sometimes the delay in HTLC resolution is just due to a later node going offline
+01:37 <zmnscpxj__> and when it comes online, it is able to continue the HTLC resolution
+01:37 <az0re> Yeah but this I think is different
+01:37 <zmnscpxj__> could be
+01:37 <az0re> The weird bad commit_sig caused me to close the channel
+01:37 <az0re> And the node is online
+01:38 <zmnscpxj__> the HTLC delay could be further downstream
+01:38 <az0re> Mmmm I see
+01:38 <zmnscpxj__> though if the HTLC is failed at your peer, then it cannot tell you about that fact (and you cannot start  the to-self-delay timer before the HTLC timeout anyway)
+01:39 <az0re> But I think this HTLC is just fucked somehow and probably won't resolve downstream
+01:39 <zmnscpxj__> yes, that is the most likely thing-to-happen
+01:40 <az0re> So this fiasco is costing me way more than that 20ksat mutual close fee I was bitching about before...
+01:40 <az0re> I'd really like to see a feature that allows a node operator to set a universal max feerate
+01:40 <zmnscpxj__> yes, unilateral closes with HTLCs on the line are painful
+01:40 <zmnscpxj__> that would probably require specs change
+01:41 <az0re> And if the peer refuses to agree to an HTLC with a too-low feerate, just allow that channel not to be used until congestion improves and the estimated feerates fall under the maximum
+01:41 <zmnscpxj__> anyway, the hope is that something like anchor commitments will reduce the HTLC feerates we use
+01:41 <zmnscpxj__> an issue we have is that since all the txes are presigned, we have to overestimate the feerates
+01:42 <az0re> For sure
+01:42 <az0re> But I would also like to be able to say "Mmmm, estimated fee rates are too high right now.  Just don't negotiate HTLCs until the situation improves."
+01:42 <zmnscpxj__> with anchor commitments, that issue will disappear, so hopefully unilateral close feerates
+01:43 <az0re> Yet again I need to read up on anchor commitments :)
+01:43 <zmnscpxj__> you could probably make a plugin that hooks into `htlc_accepted`
+01:43 <zmnscpxj__> which at least can prevent you from forwarding the HTLC
+01:43 <az0re> Sounds interesting
+01:43 <zmnscpxj__> alternately, set your channel routing fees higher during high onchain feerates
+01:44 <az0re> Not sure how difficult it would be
+01:44 <az0re> I don't think I could possibly adjust the routing fees high enough
+01:44 <az0re> Well, unless it's infinity or whatever
+01:45 <az0re> I guess that's what you do, set channel fees to infinity or total channel capacity or whatever
+01:45 <zmnscpxj__> you might be able to adjust it high enough to defray your costs in case of a unilateral close, but you at least  discourage routing through you
+01:45 <az0re> Yeah that should work but if everyone does that it's gonna generate a shitload of gossip traffic
+01:45 <zmnscpxj__> you might *NOT* be able to adjust it high enough to defray your costs in case of a unilateral close, but you at least  discourage routing through you
+01:46 <zmnscpxj__> onchain feerates do not change suddenly, so just doing this about once an hour should be fine? hmmmm
+01:46 <az0re> Well, a unilateral close could happen any time regardless of forwarded payments
+01:46 <az0re> So yeah that makes sense
+01:46 <zmnscpxj__> indeed
+01:47 <az0re> Yeah it doesn't need to happen too frequently
+01:48 <zmnscpxj__> should probably include something like that in CLBOSS
+01:48 <az0re> Sounds like the mempool watching and setchannelfee approach would be quicker and easier to implement than the `htlc_accepted` hook
+01:48 <az0re> yes indeed
+01:49 <zmnscpxj__> CLBOSS already monitors onchain feerates anyway, and has a facility for modules to merge their channelfee modifications, so should be doable
+01:50 <zmnscpxj__> A precision, before anchor commitments (i.e. today), you only need to do this for channels you funded yourself, as channels you did not fund will have closing fees paid by the peer and not you
+01:52 <az0re> So, uh, can I get a preview? :)
+01:52 <az0re> I'll help to test it
+01:52 <zmnscpxj__> https://github.com/ZmnSCPxj/clboss.git
+01:52 <az0re> Cool, thanks
+01:53 <zmnscpxj__> I will probably implement the channelfees-based-on-onchain-fees next week, am still wrangling with rebalancing
+01:53 <zmnscpxj__> this is not even re-alpha software so caveat emptor
+02:34 <az0re> Yeah I understand
+02:34 <az0re> Although I'm not buying it, so maybe 'caveat emptor' is not the most apt expression here :)
+02:39 <niftynei> HelloShitty, just seeing this; yes after fundchannel_start + fundchannel_complete you broadcast the funding tx
+09:07 <jasan> Next meeting on Nov 2 (Monday)
+16:50 -!- niftynei changed the topic to: Next meeting here @8PM UTC Monday Nov 2  Chat about the C-lightning implementation: https://github.com/ElementsProject/lightning https://lists.ozlabs.org/listinfo/c-lightning  Current Version: https://github.com/ElementsProject/lightning/releases/tag/v0.9.1 Logs at http://gnusha.org/c-lightning/ Dev Roadmap: https://github.com/ElementsProject/lightning/wiki
+22:39 <HelloShitty> Hello
+22:39 <HelloShitty> thanks for clearing that to me niftynei ... About the seuence of commands for fundchannel
+22:40 <HelloShitty> Can we check if our node was already used to forward/route any transaction?
+23:09 <az0re> HelloShitty: Can't you use `listforwards`?
+23:10 <HelloShitty> Is that what that command is used for?
+23:10 <HelloShitty> sure, I can
+23:10 <HelloShitty> let me see what comes out
+23:10 <HelloShitty> empty array
+23:10 <HelloShitty> lol
+23:10 <HelloShitty> Not even my own transactions?
+23:11 <az0re> No, that would be `listpays`
+23:15 <HelloShitty> sad that my node has been useless so far yet. :p
+23:15 <az0re> How many public channels do you have, approximately?
+23:15 <az0re> With capacity >250ksat
+23:15 <HelloShitty> 0
+23:15 <HelloShitty> lol
+23:15 <HelloShitty> I have 1 channel (inbound) of 100k sats
+23:16 <HelloShitty> 2 outbound of 50k sats each
+23:16 <HelloShitty> and 1 outbound of 20k sats
+23:16 <az0re> Ah well then that's not too surprising
+23:16 <HelloShitty> ok
+23:16 <HelloShitty> I'll have to create a bigger one then
+23:17 <az0re> TBH I think less than 750ksat is just not worth it, profit wise
+23:17 <HelloShitty> Can I still set an address as destination of my sats of closed channels even if I didn't use the fundchannel_start and fundchannel_complete in the first place?
+23:18 <az0re> And frankly you probably want 5Msat or more if you're actually looking to make money consistently
+23:18 <HelloShitty> ok
+23:18 <az0re> Mmmm not sure what you mean
+23:18 <az0re> But in `listpeers` you can see the address the commitment transaction will use to give you your balance onchain
+23:19 <HelloShitty> The channels I have opened so far, I used fundchannel command directly
+23:19 <HelloShitty> so, there were a few new addresses kinda added to my node
+23:19 <HelloShitty> and it's making me to stress out because I feel I'm gonna end up with sats spread all over the place
+23:20 <HelloShitty> and I would like to keep things under my control, instead of creating and using addresses like crazy when one do things like blindly by using the easy commands
+23:20 <az0re> What else would you do? Re-use the same address?
+23:21 <HelloShitty> For small amounts, yes
+23:21 <az0re> That's just bad practice
+23:21 <az0re> Why are you worried about it, anyway?
+23:21 <HelloShitty> and I have the habit of having only 2 or 3 addresses for bigger amounts in an offline node
+23:22 <HelloShitty> and when I need to move BTC, I create the raw transactions by hand in my online node, sign them in my offline node, and broadcast them in my online node
+23:22 <az0re> Just use an HD wallet
+23:22 <HelloShitty> so PK is never exposed
+23:22 <az0re> I'm 99% sure c-lightning uses an HD wallet
+23:23 <HelloShitty> another thing I'm not liking is the fact that I cannot match what listfunds shows me and what Spark-Wallet shows me about the funds I still have
+23:23 <az0re> And yet, assuming P2PKH, you publish your public key and leave it vulnerable to quantum attack
+23:23 <HelloShitty> I'm using bech32 addresses
+23:23 <az0re> But if you use a new address every time, you do not
+23:24 <HelloShitty> yes, I understand that
+23:24 <HelloShitty> But I only reuse addresses for small amounts
+23:24 <HelloShitty> the bigger slice of my hodlings are in offline node
+23:25 <HelloShitty> and I never expose my PK with which I sign transactions
+23:26 <HelloShitty> Anyways, this is another issue I don't like to live with
+23:26 <HelloShitty> listfunds says things different from what my Spark-Wallet says
+23:26 <az0re> Same deal for P2WPKH
+23:27 <az0re> Fair enough
+23:27 <az0re> You do you
+23:27 <HelloShitty> And Quantum attacks are not that feasible yet, I guess
+23:27 <HelloShitty> It's stupidly expensive to mantain a quantum computer
+23:27 <az0re> Sure
+23:28 <HelloShitty> and I'm not even taking into account the amout of know-how and expertise you need to build one
+23:29 <HelloShitty> Anyways, how much is 5M sats?
+23:29 <HelloShitty> is it 0.005 BTC?
+23:29 <az0re> 0.05
+23:29 <az0re> 100Msat per BTC
+23:29 <HelloShitty> ah yeah, that's it
+23:30 <az0re> Anyway, just backup your c-lightning HD wallet and you'll be fine
+23:30 <az0re> No need to worry about losing funds
+23:30 <HelloShitty> yeah
+23:46 <az0re> <az0re> Anyway, just backup your c-lightning HD wallet and you'll be fine
+23:47 <az0re> It bears mentioning, though, that this applies only to *onchain* funds--if your node is permanently offline or the disk fails, etc. you will lose funds
+23:50 <HelloShitty> yeah, that's bad though
+23:50 <az0re> https://github.com/lightningnetwork/lightning-rfc/blob/master/05-onchain.md#revoked-transaction-close-handling
+23:51 <az0re> No doubt
+23:51 <HelloShitty> Please confirm with me if that link describes this scenario (on my own words):
+23:52 <az0re> I think maybe that should be updated to make clear that loss of funds can also come in the form of fees for onchain HTLC resolution
+23:53 <HelloShitty> you have an open channel to someone -> you try to send/receive some transaction -> your node goes offline before the transaction is complete -> after some time your node comes back online and tries to rebroadcast the transaction
+23:53 <HelloShitty> the other nodes sees this as a fraudulent transaction and they can claim all the funds on that channel?
+23:53 <HelloShitty> Is it something like that?
+23:56 <az0re> I am not technically read-in enough to answer with any certainty
+23:57 <az0re> But the section "HTLC Output Handling: Remote Commitment, Remote Offers" seems relevant

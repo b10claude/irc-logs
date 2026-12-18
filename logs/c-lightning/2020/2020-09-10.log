@@ -1,0 +1,115 @@
+00:13 <az0re> fiatjaf: just to be clear, you were talking about redefining MPP_TARGET_SIZE to 100 million in plugins/libplugin-pay.c, right?
+00:15 <fiatjaf> az0re: let me heck
+00:15 <fiatjaf> check*
+00:43 <niftynei> rusty good point.
+00:44 <niftynei> will fix. working on getting the last 6 elements tests fixed rn
+00:52 <rusty> niftynei: NP, thanks.  I'm going to ignore those failures for the moment and force merge stuff
+00:58 <az0re> I'm gonna guess it is
+07:12 <rusty> ... so close to rc1!
+07:25 <m-schmoock>  o/
+08:35 <az0re> So, WTFis going on here?  I am trying to rebalance my channels with the rebalance plugin.  I've already modified rebalance.py to use a riskfactor of 10.  When I do a `getroute` between the nodes of the incoming SCID and the outgoing SCID in the amount I want to rebalance, I get a 4-node route with a total fee of 8.4%.  However, when I run the `rebalance` command--even when specifying a maxfee of 10%--I cannot actually rebalance.  I get 
+08:35 <az0re> "rebalance failed" and in the lightningd console output, lots of stuff like: "htlc 152 failed from 3th node with code 0x1007 (WIRE_TEMPORARY_CHANNEL_FAILURE)" and "lightningd: Sending XXXmsat over 6 hops to deliver XXXmsat"
+08:36 <zmnscpxj> remote failure
+08:36 <zmnscpxj> something is wrong on some node along the channel
+08:36 <zmnscpxj> along the route I mean
+08:36 <zmnscpxj> since it is a remote failure, we cannot do anything
+08:36 <az0re> How can I see which node that is and exclude it from routing entirely?
+08:37 <zmnscpxj> "failed from 3th node"
+08:37 <zmnscpxj> 0 is us
+08:37 <az0re> Right, but I don't see any indication of what route exactly is being tried, so I don't know which one is the 3rd node
+08:37 <cdecker> It should exclude and retry automatically, though adding some debugging output to the rebalance plugin is a good idea
+08:38 <az0re> Also the riskfactor should be (needs to be?) changed to reflect the value chosen elsewhere
+08:40 <cdecker> az0re:you could just add a `print(route)` after this line https://github.com/lightningd/plugins/blob/master/rebalance/rebalance.py#L180 until we add decent printing of the route
+08:40 <az0re> So what is the solution for me to rebalance these channels?  Give it a longer retry timeout?
+08:41 <az0re> cdecker: Thanks, will do
+08:41 <cdecker> It might just not be possible given the channel balances (not enough capacity to do a rebalance) but increasing the retry timeout might cause it to try more routes
+08:42 <cdecker> That being said, if the rebalance returns before the timeout it means that it tried all routes it could, and then increasing the timeout won't help
+08:42 <az0re> I'm not sure; I didn't time it
+08:42 <cdecker> You could also split the rebalance in smaller attempts that stand a better chance to succeed
+08:42 <az0re> It definitely took a long time, maybe 60s, I dunno
+08:43 <az0re> Well, I also made the change suggested by fiatjaf to redefine MPP_TARGET_SIZE to 100 million in plugins/libplugin-pay.c
+08:43 <az0re> Maybe that is a problem here?
+08:43 <zmnscpxj> not sure if that matters
+08:44 <zmnscpxj> since rebalance is a separate program
+08:45 <az0re> I guess it does sendpay directly instead of using the pay plugin
+08:47 <az0re> cdecker: looking more closely, it does have erring_node and erring_channel in the output
+08:48 <cdecker> Indeed the MPP size is only relevant for the `pay` plugin, it doesn't affect the rebalance plugin
+08:48 <az0re> Well, hot damn.  Using a longer retry timeout did the trick.
+08:48 <cdecker> Rebalance doesn't support MPP (yet)
+08:48 <cdecker> Awesome az0re
+08:48 <az0re> Thanks a lot zmnscpxj and cdecker
+08:48 <cdecker> Anytime ^^
+08:49 <az0re> Now that I have a few channels and some inbound capacity... hey, this shit is pretty cool
+08:49 <az0re> Bootstrapping is a real bitch, though
+08:50 <zmnscpxj> yes, bootstrap is a bitch
+08:50 <zmnscpxj> and our contrib/bootstrap-node.sh is broken and contains nodes that no longer exist
+08:50 <az0re> Oh, and it did the rebalance for ~1% fee total
+08:51 <az0re> I guess `getroute` doesn't try to do any fee minimization?
+08:51 <zmnscpxj> getroute minimizes fees
+08:51 <zmnscpxj> but if the most minimal-fee routes are not working, you can only exclude them
+08:51 <zmnscpxj> which means you end up having more fees
+08:52 <zmnscpxj> than the minimal-fee route (which are not working, as mentioned)
+08:52 <az0re> I don't understand
+08:52 <zmnscpxj> getroute returns the smallest fee route given your exclusion set
+08:52 <az0re> So just suddenly int he span of a few minutes a node happened to come online that enabled me to get 1% instead of 8.4%?
+08:52 <zmnscpxj> so you start with an empty exclusion set
+08:53 <zmnscpxj> you get the route with the smallest fee
+08:53 <zmnscpxj> but some channel in-between fails
+08:53 <zmnscpxj> so you exclude that channel
+08:53 <az0re> But when I did getroute, it said 8.4%
+08:53 <darosior> cdecker: re the timer for `feeadjuster` but there is already gossipd's timer ?
+08:53 <zmnscpxj> then you getroute again, with that channel excluded
+08:53 <az0re> I got a _lower_ fee in the actual rebalance
+08:53 <zmnscpxj> maybe you have route randomization?
+08:53 <darosior> Sorry to insist but want to be sure with my understanding
+08:54 <az0re> So getroute did not return me the lowest fee route, not at all
+08:54 <zmnscpxj> *shrug*
+08:54 <az0re> zmnscpxj: Sounds like something I want, but I don't know how to check.  Anyway my intuition is that adding randomization should only increase my fee, not dramatically reduce it
+08:54 <zmnscpxj> do you mean using a direct getroute?
+08:55 <zmnscpxj> because direct getroute has randomization by default
+08:55 <zmnscpxj> supposedly
+08:55 <zmnscpxj> and most plugins that use it disable the randomization
+08:56 <az0re> Ahhhh I see
+08:56 <m-schmoock> yes rebalance and drain must be rewritten for MPP
+08:56 <m-schmoock> thats on my list for rainy days
+08:56 <zmnscpxj> yes, welcome to rewriting them in C
+08:56 <az0re> Yes, C is an interesting choice...
+08:56 <m-schmoock> rebalance might be a good idea as a shipped default plugin
+08:57 <m-schmoock> but on the other side it has benefits to ship as little as possible
+08:57 <zmnscpxj> In theory it helps us port more easily
+08:57 <az0re> m-schmoock: Yes, I think so.  At least I was surprised when `rebalance` was not a command.  I found it quickly in the plugins repo, though
+08:58 <m-schmoock> i have been maintaining it for a while. but they both need polish
+08:58 <m-schmoock> sorry for that
+08:58 <az0re> no worries
+08:59 <zmnscpxj> we could have exposed bits and pieces of MPP as commands so that rebalance and drain can remain in python-land, but *shrug* that is more complicated
+08:59 <m-schmoock> drain has its own chunking which is a very clumsy way of MPP ;)
+09:00 <zmnscpxj> could also do similar chunking in rebalance as well
+09:00 <m-schmoock> yes also possible
+09:00 <m-schmoock> chunking can even be improved a little bit I think
+09:00 <m-schmoock> but I waited with this to see whats with the MPP stuff so maybe its pointless
+09:01 <m-schmoock> yay   siren alter duck and cover indoctrination going on here :D
+09:01 <m-schmoock> lets keep all the little children in fear
+09:01 <zmnscpxj> huh?
+09:01 <m-schmoock> nothing special
+09:01 <m-schmoock> they test the sirens
+09:02 <zmnscpxj> ....
+09:02 <m-schmoock> and tell the kids to put on masks before going out
+09:02 <m-schmoock> german way of securing the masses :D
+10:37 -!- rusty changed the topic to:  #c-lightning is: Next meeting here @8PM UTC Monday 21 Sep!  Chat about the C-lightning implementation: https://github.com/ElementsProject/lightning https://lists.ozlabs.org/listinfo/c-lightning  Current Version: https://github.com/ElementsProject/lightning/releases/tag/v0.9.1rc1 Logs at http://gnusha.org/c-lightning/
+11:35 <m-schmoock> is it known that when I start lightningd wihtout --daemon that theres currently no stdout logging and the executable is completely silent?
+11:36 <m-schmoock> shouldnt the log output be reflected to stdout as well without --daemon ?
+11:41 <vincenzopalazzo> m-schmoock: I noted also this event, and I discovered that when you have enabled the log file the stout is silent! I started to look at the code, but I'm too slowly in this period.
+11:42 <m-schmoock> then can I disable the logfile ??
+11:42 <vincenzopalazzo> if you remove the log file propriety, the node start to write on console
+11:42 <m-schmoock> ah its in my config
+11:43 <vincenzopalazzo> I noted this event, can you confirm this event?
+11:43 <m-schmoock> yes when I dont have a logfile stdout works
+11:43 <vincenzopalazzo> Do you think that it is a correct behavior? 
+11:43 <m-schmoock> question is if we should always also log to stdout when we dont have --daemon
+11:44 <m-schmoock> I think without --daemon it should always log to stdout but thats something we can discuss
+11:46 <vincenzopalazzo> yes, I agree with you, I think that without --daemon is correct have the print debug in a both of place (console and file), but my dev experience is too shorty to say, !Oh this is wrong! :-)
+16:11 <darosior> b64_decode from common/base64 will always return an empty array
+16:12 <darosior> (or maybe it's null -- anyway its tal_count is 0)
+16:12 <darosior> We don't use it, so maybe it's fine to remove it ?
+20:06 <darosior> Wow some research was put into the naming for this one ^^
+20:07 <darosior> Didn't get it without the explanations

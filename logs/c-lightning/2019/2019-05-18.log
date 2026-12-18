@@ -1,0 +1,167 @@
+10:32 <darosior> m-schmoock: cdecker: What do you think about adding a default plugin directory in ~/.lightning ?
+11:57 <cdecker> Sounds ok, though having code in a config dir is a bit weird
+12:44 <m-schmoock> cdecker: executables != code   unless python :D 
+12:45 <m-schmoock> I support the idea, we need to get handling plugins more easy. most people dont realize or know how to handle them correctly currently
+12:48 <m-schmoock> cdecker: My machine rebooted this night (each saturday). Did you response something about the reserves thing? Im going to implement a cheap solutino for now that drains up to like 100% - reserves - fixed_amount_for_htlc (i.e. 500sat). Im still thinking about that dust reduction/accumulation thing. We might need an option to intentionally draw a channel down to 0msat before closing. this way we can 
+12:48 <m-schmoock> (maybe) reduce UTXO bloat and such
+12:51 <m-schmoock> There is no real gametheoretical usecase in going below reserves before closing a channel, right? I mean when I have 0msat, how can I be cheated on? Maybe you can give me some hints....
+13:03 <cdecker> It's not about you, it's about the counterparty needing assurance that you aren't going to cheat, hence it forces you to keep some skin in the game
+13:25 <fiatjaf> "We might need an option to intentionally draw a channel down to 0msat before closing.", I would love that.
+13:26 <fiatjaf> ~ can we get a hook for when a channel is closed? I specifically want to know who was the m*** who closed the channel.
+13:26 <cdecker> +1 on that fiatjaf :-)
+13:31 <fiatjaf> haha
+13:58 <m-schmoock> cdecker: thanks for the clarification
+13:59 <m-schmoock> lets wait for eltoo with that channel margin optimization then.
+13:59 <m-schmoock> companies like bitrefill and such are likely to close channels now end then, they miht want to fill up the channel as most as possible before doing so
+14:01 <cdecker> Either that or they might want to keep liquidity in the network, so drain as much as possible before closing
+14:01 <m-schmoock> yup. today I learned about LN ... #reckless
+14:02 <m-schmoock> is there a 'good guess' on HTLC commitment fee, is 500sat good, or is there a way to get it more precisely?
+14:05 <m-schmoock> hm, if i get error (which i will for '100% drain') I can catch and increase in 50sat steps until it works... dunno if thats too hacky, but it will fail locally, so maybe fast enought with little footprint
+14:10 <m-schmoock> does clightning enforce the remote side not running too low?
+14:15 <cdecker> Yep, it does
+16:48 <m-schmoock> cdecker: I implemented a funny/hacky incremental method to determine an effective HTLC fee within the plugin. By doing so I discoverd an interesting side effect
+16:49 <m-schmoock> when I drain the channel to the absolute minimum, I cant easily fill it up again but will get WIRE_TEMPORARY_CHANNEL_FAILURE (reply from remote) when I try
+16:49 <m-schmoock> when using a _very_ small amount for the first rebalance/fill up (like 100 sat) it will work
+16:49 <m-schmoock> for the second I can choose a higher amount to bring the channel to any value
+16:52 <m-schmoock> when skipping the step with the tiny payment, the channel effectively becomes useless without anybody knowing
+16:52 <m-schmoock> good thing is that I need to drain the channel 'twice 100%' to get into that state
+16:52 <m-schmoock> but its interesting
+16:54 <m-schmoock> it seems like the remote is having troubles to account fees when I drain 'twice'
+17:01 <m-schmoock> the first drain will bring it to reserves + 230sat htlc_fee  := 1230sat   the second one can bring it down to 1200sat (dont know the reson). But after the second one, the channel turns in a unuslable state for the remote, if the next payment isnt small enough. I tried this at severa remotes
+17:08 <m-schmoock> update: the reason I can bring it down more by doing it twice is that the detected required effective HTLC fee is 190sat when the channel is extremly low already
+17:12 <m-schmoock> this leaves the channel at a balance where theres less than the normal reserves+226sat htlc  left. I think this causes the state where it fails for the remote for payments bigger than ~700sat
+17:12 <m-schmoock> ~(reserves - commitment)
+17:14 <m-schmoock> Thoughts? I think this is bad, as it can render channels unusable without anybody knowing
+17:18 <m-schmoock> I can construct an attack, that bleeds (any?) remote channels below the regular HTLC commitment by twice circular payments to myself. Then I turn of my machine, leaving the network with having less working channels. I can repeat that until (all) channels are in a state where only a tiny payment 'unlocks' them
+17:19 <m-schmoock> All I need is a big enought input and output channel
+17:19 <m-schmoock> and fancy routin scripts
+17:20 <m-schmoock> niftynei: ping (see above)
+17:36 <m-schmoock> this effect does not happen (yet) when the reserves are not yet build up
+18:15 <cdecker> How big is the reserve in that case? Might be that the HTLC output pushes the settlement transaction over the dust limit suddenly creating two outputs that have to be paid by the funder (which cannot since it effectively only has a tiny amount)
+18:46 <m-schmoock> the reserves are 1000sat 
+18:48 <m-schmoock> the HTLC fee requirements are 226sat  and drop to ~190sat if the channel is already below ~1230sat. this results in a locked up channel with 1200sat (to us)
+18:50 <m-schmoock> you can checkout my working branch of the drain plugin and test it quickly. just drain it two times. you cannot fill it up again (i.e. via rebalance) until you start with a tiny amount of >~700sat
+18:52 <m-schmoock> thats about all I can tell :D
+18:53 <m-schmoock> I could make a POC that locks up remote channels in a pytes testcase
+18:53 <m-schmoock> dont know if it affects all equal: LND, CLND and ACINQ
+19:50 <fiatjaf> how do you install these plugins?
+19:50 <fiatjaf> they're all python stuff with requirements
+19:50 <fiatjaf> where do you put the requirements? virtualenv?
+19:51 <fiatjaf> all that inside the 'plugins' folder?
+19:56 <m-schmoock> fiatjaf: heres some README.md in the repo mainpage: https://github.com/lightningd/plugins
+19:57 <fiatjaf> hm, so you just install globally?
+19:57 <fiatjaf> sorry, I missed that part.
+20:31 <cdecker> `lightningd` will inherit the path it is run from, so if you have a virtualenv, activate it and then start `lightningd`, it should pick the python3 binary from the virtualenv
+20:32 <cdecker> That
+20:32 <cdecker> That's how I run all my plugins: fixup the PATH to pick the correct python3 and then start lightningd
+21:35 <deicidus> hi!
+21:35 <deicidus> i am trying to get a pruned c-lightning node to work on a raspberry pi
+21:35 <deicidus> i got it working but it wont launch via systemd
+21:35 <deicidus> it just says "dead (inactive)"
+21:36 <deicidus> but it can be launched manually. once. then it hangs on launch. and "sudo systemctl start lightning" also hangs
+21:36 <deicidus> can anyone help?
+21:36 <cdecker> What is `journalctl -fu lightning` saying?
+21:36 <cdecker> That'll print the log output from the unit
+21:37 <deicidus> hang on...
+21:38 <deicidus> pi zero* btw
+21:38 <deicidus> so i'm waiting on it to print the logs hehe...
+21:41 <deicidus> nothing is printing...
+21:42 <cdecker> Hm, I'm running on a Pi Zero W as well btw
+21:43 <cdecker> Could it be an issue with the user it is being run with?
+21:43 <deicidus> could you send me your lightning.service file?
+21:43 <deicidus> it could be a user issue potentially
+21:43 <cdecker> You could call `sudo su -s /bin/bash username` and then try to execute lightningd
+21:44 <cdecker> Sure, just a sec
+21:44 <deicidus> because it works when run manually as my user, but not when run by systemd, which runs as root
+21:44 <deicidus> but systemd is supposed to use the correct user based on the configuration file, no?
+21:45 <cdecker> Yeah, should be better to use systemd
+21:45 <cdecker> Had it wrong, I'm running it using supervisord with the pi user
+21:46 <t0mix> pruned + c-lightning. bad experience for me. but not related to systemd.
+21:46 <deicidus> hmm
+21:46 <deicidus> well c-lightnting itself pruned seemed to be working when run manually
+21:46 <deicidus> we are very pleased
+21:46 <cdecker> t0mix: yeah, when they get too much out of sync it's painful
+21:46 <deicidus> here is the project if anyone is curious: https://photos.app.goo.gl/4jx8mbXE2MRM24jX6
+21:46 <deicidus> ah
+21:47 <deicidus> yeah, that might be a problem, since this image will be distributed via torrent
+21:47 <deicidus> so later users will have a problem
+21:47 <deicidus> but, it's the best we can do for now
+21:47 <deicidus> we could reissue the torrent
+21:48 <cdecker> Yeah, working on a simple bitcoin-cli replacement that just talks to explorers when it can't get the block from bitcoin-cli
+21:48 <deicidus> ok, so after running your super meta command `sudo su -s /bin/bash username` lightningd will still launch manually
+21:48 <deicidus> so, that makes it less likely it is a weird systemd user issue, right?
+21:48 <cdecker> Hm, that's weird
+21:48 <cdecker> Can you share the service file?
+21:49 <deicidus> yeah
+21:49 <deicidus> did you send me yours?
+21:49 <cdecker> I don't have one turns out :-)
+21:49 <deicidus> hang on while i get the file...
+21:49 <deicidus> oh yeah
+21:50 <t0mix> I run on rpi 2, but I always start bitcoin + cln manually =D since I don't do it very often.
+21:51 <deicidus> trying to make this one easy so they can just burn the pi image and plug it in, and it starts hosting
+21:52 <cdecker> Awesome
+21:52 <deicidus> yeah it's gonna be slick
+21:52 <t0mix> ++
+21:52 <deicidus> here we go:
+21:52 <deicidus> [Unit]
+21:52 <deicidus> Description=lightning-deamon
+21:52 <deicidus> After=bitcoin.service
+21:52 <deicidus> Requires=bitcoin.service
+21:52 <deicidus> [Service]
+21:52 <deicidus> ExecStart=/usr/local/bin/lightningd --daemon --pid-file=/home/doge/.lightning/lightning.pid
+21:52 <deicidus> PIDFile=/home/doge/.lightning/lightning.pid
+21:52 <deicidus> User=doge
+21:52 <deicidus> Group=doge
+21:52 <deicidus> Type=forking
+21:52 <deicidus> #PrivateTmp=true
+21:52 <deicidus> Restart=on-failure
+21:52 <deicidus> RestartSec=30
+21:53 <deicidus> TimeoutStartSec=300
+21:53 <deicidus> [Install]
+21:53 <deicidus> WantedBy=multi-user.target
+21:53 <deicidus> tried several variations
+21:53 <deicidus> including no daemon, no pid, simple instead of forking
+21:53 <deicidus> an ampersand
+21:53 <cdecker> Pastebin would have been nice :-)
+21:53 <deicidus> ah sorry
+21:54 <cdecker> Can you try and make it simple without the `--daemon- flag?
+21:54 <cdecker> That makes it so much easier
+21:54 <deicidus> https://pastebin.com/mbStX287
+21:54 <deicidus> k
+21:55 <deicidus> ok done. did daemon-reload
+21:55 <deicidus> the behavior will probably be the same. takes about 3 minutes or so to be sure
+21:56 <deicidus> i left the PID business but i have no idea what it's for
+21:56 <deicidus> or if it's necessary
+21:57 <cdecker> Likely only needed for forking, not sure if it'll interfere, but hey
+21:58 <cdecker> I mostly do trial-and-error with systemd if it doesn't work at first
+22:00 <t0mix> yup.. same for me. I still don't like systemd. but I get it, what its added value is.
+22:00 <deicidus> i have been doing trial and error on this for hours... no idea what the problem is
+22:00 <deicidus> if systemd is running it as the wrong user, i dont know how to fix it
+22:00 <deicidus> otherwise not sure why it would run manually but not via systemd
+22:01 <deicidus> Active: inactive (dead)
+22:02 <deicidus> trying again with the PID stuff removed
+22:02 <deicidus> systemd file is very simple now
+22:02 <t0mix> add a cronjob for doge user ¯\_(ツ)_/¯
+22:02 <cdecker> Anything with just `journalctl`? I'm hoping that'd include some meta information about systemd trying to start the service
+22:03 <deicidus> haha ok. we might do that. or we might just integrate the interface and logic to launch and sustain lightning into the GUI of our main app
+22:03 <deicidus> (that video i linked above)
+22:03 <deicidus> yes:
+22:04 <deicidus> it's complaining that the .service files are marked as executable but "proceeding anyway"
+22:04 <deicidus> it says the systemctl command is being run as root, which is as expected since i ran it as sudo
+22:05 <deicidus> "session opened for user root by (uid=0)"
+22:05 <cdecker> Ok, nothing useful then :-(
+22:05 <deicidus> seems like more of the same
+22:05 <deicidus> yeah
+22:06 <deicidus> is there anyone who might be around later who would know exactly how to fix this? i am pretty stumped
+22:06 <deicidus> current least effort is to reimplement the functionality of systemd in my GUI lol
+22:06 <deicidus> thanks, systemd
+22:06 <cdecker> Maybe Rusty has some experience debugging systemd, in the meantime you could ask on StackOverflow
+22:06 <deicidus> ok thanks
+22:07 <cdecker> Sorry I couldn't be of more help
+22:08 <t0mix> maybe you can set LogLevel in /etc/systemd/system.conf to debug? =/
+22:08 <cdecker> And you can try to ramp up the log-level in lightningd as well
+22:15 <deicidus> posted on stack overflow here: https://stackoverflow.com/questions/56203240/why-is-c-lightning-working-when-launched-manually-but-fails-to-start-via-system
+22:15 <deicidus> ok, i will set that
+22:16 <deicidus> ooo this is much more detailed
+22:18 <deicidus> hmm, none of this seems to be an error message or explain any weirdness though
+22:18 <deicidus> i will be back in a bit, thanks for all your help so far!

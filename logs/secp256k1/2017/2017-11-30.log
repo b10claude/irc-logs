@@ -1,0 +1,60 @@
+22:01 <hdevalence> How would I fairly benchmark the cost of using secp256k1 to benchmark double-base vartime scalar mult? i.e., a*A + b*B for public scalars a,b, varying public point A, fixed basepoint B
+22:03 <hdevalence> I looked at the bench_verify source and it's doing various signature-specific stuff that I don't really want to include in the measurement
+22:07 <sipa> hdevalence: look at nickler's PR that adds multi-multiplication
+22:07 <sipa> it has benchmarks
+22:07 <sipa> also, what do you mean by fixed B?
+22:08 <sipa> if by fixed you mean as fixed as the generator G, for which we have a large set of precomputed multiples built into the binary... there are advantages :)
+22:08 <hdevalence> yes, that's what I mean
+22:09 <sipa> well then you already have it, no?
+22:09 <hdevalence> fixed meaning that precomputation is allowed, varying meaning that precomputation is not
+22:09 <sipa> oh, you mean there is no ecmult benchmark, only a ecdsa benchmark
+22:09 <hdevalence> yeah
+22:09 <sipa> though ecdsa verification is almost entirely just an ecmult
+22:10 <hdevalence> I thought there was a scalar inversion?
+22:11 <sipa> right
+22:12 <sipa> well soon we'll have an ecmult benchmark fr various numbers of input parameters
+22:13 <hdevalence> cool!
+22:18 <hdevalence> if I just subtract the scalar inversion cost from bench_internal I get 227 kcy on SKX
+22:19 <hdevalence> without endomorphisms
+22:29 <gmaxwell> hdevalence: out of curiousity, whats your application?
+22:30 <hdevalence> I implemented a prime-order group and I want to compare it to other prime-order groups
+22:31 <gmaxwell> okay, good!  If you said you were going to do something where having a cofactor of 1 wasn't important I would tell you to not bother with secp256k1 and just use edXXX stuff.
+22:32 <gmaxwell> I think you'll find libsecp256k1 to be the fastest prime order group implementation in this size range,  barring perhaps some exotic stuff.  If you find anything that is even tying with it, we'd love to know so we could steal the optimizations. :)
+22:32 <hdevalence> :D     
+22:32 <gmaxwell> or at least fastest with endo in use, and competative otherwise.
+22:32 <hdevalence> well, there's the Ristretto implementation in -dalek
+22:33 <gmaxwell> yes, though you can't decaff ed25519 I thought? (though you can for ed448)?
+22:33 <hdevalence> you can, it's just more work
+22:34 <hdevalence> it's not really specified in the decaf paper, so when Isis and I implemented it we ended up with a different encoding than Mike Hamburg did
+22:34 <hdevalence> so "Ristretto" is a tweaked version of decaf that works with cofactor 8
+22:35 <gmaxwell> ah. Wasn't aware of that, I'd still expect libsecp256k1-endo to be clearly faster.  dunno without.   As an aside do you know anything about the IPR status of decaf?  The fact that Mike Hamburg works for rambus and works on this stuff makes me feel a little uneasy.
+22:36 <gmaxwell> (perhaps you can tell I haven't looked that far into decaf beyond knowing the basics)
+22:37 <hdevalence> re IPR, I don't know off the top of my head
+22:38 <gmaxwell> fair enough.
+22:39 <gmaxwell> I've just kinda been hoping it would end up in an IETF draft and trigger disclosures.
+22:41 <hdevalence> on the timing front, I see 185kcy for -dalek's double-base scalar mult
+22:42 <gmaxwell> interesting!
+22:42 <gmaxwell> is that operating in the decaf group or is there a encoding stage that is used in -dalek?
+22:43 <gmaxwell> if that holds with your above numbers then libsecp256k1 should only be just slightly faster/tied with endo in use.  How big a precomputation does dalek use?
+22:43 <hdevalence> our RistrettoPoint is just a newtype wrapper around an edwards ExtendedPoint, so the Ristretto cost only comes into play when doing encode/decode
+22:44 <hdevalence> for single points, that cost is essentially the same as a normal edwards decode/encode
+22:46 <hdevalence> the precomputation for double-base scmul is essentially the same as other ed25519 implementations
+22:46 <hdevalence> 8 points
+22:46 <gmaxwell> How expensive is your decompression relative to scalar mult?  it's non-trivial for us and because 2^255-19 is congruent to 1 mod 3 I might guess your sqrt is slightly slower.
+22:48 <gmaxwell> (for our aggregate signature validation, we can end up spending more time on point decompression than the multiexp in plausable bitcoin usage, which is kind of amusing.)
+22:50 <hdevalence> uh, one min
+22:50 <hdevalence> iirc it's something like 1/3 of the cost of a fixed-base scmul, 1/10 the cost of a double-base scmul
+22:51 <gmaxwell> I think thats pretty similar to libsecp256k1, pretty cool.
+22:52 <gmaxwell> Have you seen much interest in migrating up from ~256bit groups?  post NSA recommendation to use 384 bits or larger?
+22:52 <hdevalence> ¯\_(ツ)_/¯
+22:52 <gmaxwell> haha
+22:53 <gmaxwell> for us in bitcoin land we have a group chosen for us, so we get a bit of an excercise in constrained development.
+22:53 <hdevalence> I mean my assumption is that any ECC break that would cause 256-bit groups to be insecure would also affect 384-bit groups
+22:56 <gmaxwell> hdevalence: so the argument that Dan Boneh gave me is that particularly for quantum computers that there are serial steps in the attacks which grow with the key size, and must be significantly smaller than cohearence time... and longer coherence time seems to get exponentially harder; so it is plausable that small increases in group size could make for real pratical robustness differences.
+22:56 <hdevalence> aha     
+22:56 <hdevalence> okay, that sounds like it might be plausible
+22:57 <sipa> but is there any reason why 256 in particular would not be enough
+22:57 <gmaxwell> Obviously it depends on the application, there are plenty of applications where the crypto performance/space hardly matters, though for those I dunno why you wouldn't just use something using 2^521-1 as the field.
+22:58 <sipa> right
+22:59 <gmaxwell> sipa: not that is known to the public; but it's interesting that NSA made public advice.  Other than a conspiracy theory that they were trying to discourage the use of some 256 bit group specifically without admission to which one (because of a curve specific vuln, or because of backdoored parameters in the most likely 384 bit choices)... you'd think they wouldn't do this without some actual reason.
+23:01 <hdevalence> gmaxwell: https://gist.github.com/hdevalence/153a8dc57c6cfb7069281318efd570ba

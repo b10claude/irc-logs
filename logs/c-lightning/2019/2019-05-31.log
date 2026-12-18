@@ -1,0 +1,134 @@
+01:28 <molz> oh he's gone
+08:23 <jb55> testing123
+11:26 <k3tan> wondering if we're in a position to know the new features coming out in the next version of c-lightning and when that release will be?
+11:56 <cdecker> k3tan: sure, the next release (0.7.1) is going to be mainly a bug-fix and usability improvement release
+11:56 <cdecker> For a detailed list of changes see the changelog: https://github.com/ElementsProject/lightning/blob/master/CHANGELOG.md#unreleased
+11:57 <cdecker> On top of that there are a couple of pending PRs that may make it into the release
+12:05 <m-schmoock> cdecker: Hi, can you review this bugfix PR of ZmnSCPxj? https://github.com/ElementsProject/lightning/pull/2694  
+12:08 <m-schmoock> seems no big deal and fixes the issues
+12:14 <cdecker> I'm trying to reproduce the issue in a test first and then I'll check that the fix works :-)
+12:14 <cdecker> Working on it now ^^
+12:25 <k3tan> thanks cdecker appreciate it
+12:59 <cdecker> m-schmoock: I reproduced #2687 in the test case added in #2690, can you check and ACK if appropriate?
+13:32 <m-schmoock> cdecker: done. looks fine. still running the complete testsuite and ack then just to be sure in case...
+13:32 <m-schmoock> why is Travis not running on this PR?
+13:32 <m-schmoock> ah, it is, my fault :D
+13:34 <m-schmoock> some tests are flaky, at least on my machine
+13:35 <m-schmoock> tests/test_connection.py::test_no_fee_estimate    tests/test_plugin.py::test_openchannel_hook   tests/test_misc.py::test_funding_reorg_private
+13:35 <m-schmoock> does not seem related
+13:44 <m-schmoock> cdecker: ACK for #2690
+13:49 <trueptolemy> m-schmoock: hi, did those test fail in Travis based on your own repository? usually failed because of timeout?
+13:49 <m-schmoock> yes (clean master) and yes (as written in my response on GitHub) they are unrelated. Tested with master and this changeset
+13:51 <m-schmoock> for the tests/test_plugin.py::test_openchannel_hook   there is a race condition, easy to fix
+13:51 <m-schmoock> same for tests/test_misc.py::test_funding_reorg_private
+13:52 <m-schmoock> its when some node cluses and bitcoind.generate_block(1)  is immideately called afterwards
+13:52 <m-schmoock> the mempool of the bitcoind may not already seee the TX for the close
+13:52 <m-schmoock> -> hence test timout
+13:52 <m-schmoock> shall I fix this and PR =?
+14:07 <trueptolemy> I also meet failure on Travis, which based on my github. They are also timeout, but occured when waited for syncing block height. I tried sync block forwardly(add sync block sentence) and worked
+14:10 <trueptolemy> but finally the Travis still failed because the total cost was more than 50mins. so I guess the computing power that Travis allocated to each account is different.
+14:17 <m-schmoock> I fixed the flakyness of tests/test_plugin.py::test_openchannel_hook and tests/test_misc.py::test_funding_reorg_private it, you can ACK :D    https://github.com/ElementsProject/lightning/pull/2695
+14:18 <m-schmoock> cdecker: your turn, trueprolemy just left :D
+14:21 <m-schmoock> same can be done tests/test_connection.py::test_no_fee_estimate   l1.wait_for_channel_onchain(l2.info['id'])  needs a loop callback and we can 'fix' the bitcoind.generate_block(100) few lines above
+14:23 <trueptolemy> :-)
+14:23 <m-schmoock> trueptolemy: https://github.com/ElementsProject/lightning/pull/2695
+14:23 <m-schmoock> :D
+14:29 <trueptolemy> so quickly! let me try it on my Travis :)
+14:30 <m-schmoock> hmmm I think we can do it better by this maybe: wait_for(lambda: len(bitcoind.rpc.getrawmempool()) > 0)  
+14:30 <m-schmoock> and then just one generate_block
+14:35 <m-schmoock> hm the bitcoind.rpc.getrawmempool trick does not work reliable
+14:35 <m-schmoock> so, dunno. cdecker can tell if a wait for loop callback is better. it does seem to work
+14:40 <m-schmoock> done
+14:41 <m-schmoock> trueptolemy: I added the fix for fix: flake test_no_fee_estimate
+14:41 <m-schmoock> same solution seem to work for me
+14:42 <m-schmoock> git grep "generate_block(100)" reveals we have some more hacks that we can fix this way
+14:50 <trueptolemy> m-schmoock: Thank you :) I've pushed and I'm waiting
+15:11 <m-schmoock> aaaannd hes gone   
+16:02 <cdecker> m-schmoock: the loop_callback seems a bit weird to me, it'd be better to wait for the TX to be in the memory pool before generating a block.
+16:02 <m-schmoock> yes, I thought that too
+16:02 <m-schmoock> but its not reliable
+16:02 <m-schmoock> dunno why
+16:02 <m-schmoock> having the cb in the loop does not flakes, where waiting for tx pool still does and leads to timeouts
+16:02 <trueptolemy> m-schmoock: :D sorry, my internet connect is always not satble. based on your first commit, funding_reorg_private and openchannel_hook passed very well on my Travis!
+16:02 <cdecker> The callback could also be avoided by having a different check function which checks and generates on failure, no need to drag that logic into the `wait_for` function
+16:03 <cdecker> m-schmoock: yes, there is a bit of a race between the TX making it into the mempool and the block template being adjusted
+16:03 <m-schmoock> testing against exceptions is also ugly :D
+16:04 <m-schmoock> I think having a CB function is the 'nicer' way
+16:04 <cdecker> Maybe we can use the getblocktemplate RPC call to check if we would mine it
+16:04 <m-schmoock> hm
+16:04 <m-schmoock> waitfor blocktemplate 
+16:04 <m-schmoock> maybe
+16:04 <m-schmoock> ill check it and come back to you
+16:04 <cdecker> Thanks, great work tracking down the root cause btw :-)
+16:05 <m-schmoock> yep a pleasure :D
+16:05 <trueptolemy> nice work!
+16:07 <m-schmoock> I tried the wait bitcoind.rpc.getrawmempool  this does not solve the problem, probably as having a TX in the mempool and in the next block template are two different things
+16:09 <cdecker> Yeah, I remember bumping against that issue before as well
+16:09 <trueptolemy> m-schmoock: what do you think about adding sync_blockheight() after every bitcoin.generate_block()?
+16:09 <m-schmoock> not really, as the following commands are (in general) waitfor something else (like close and such)
+16:10 <m-schmoock> so syncing is implicit in these cases
+16:10 <m-schmoock> gotta go now. will try getblocktemplate later. cu guys
+16:13 <trueptolemy> cdecker: "We could make the logs a subscription for plugins as well", do you have plans to make hook/notifications for log?
+16:16 <trueptolemy> like unusual event notification, yestoday I dicussed with jb55, but I not sure if it is indeed needed. If it's needed, I'd like to have a try :)
+16:17 <jb55> trueptolemy: I mean it would be easier for most people to just install a plugin vs a script that greps the log and runs a command so it's probably worth it.
+16:19 <jb55> for me I haven't been able to run any python plugins because I still have to package the python stuff in nixos '^-^
+16:19 <jb55> I should get around to that...
+16:19 <trueptolemy> Thank you! :)
+16:21 <cdecker> trueptolemy: I'd make them notifications since that doesn't limit us to a single consumer like hooks do
+16:24 <trueptolemy> I see ^_^
+17:25 <m-schmoock> cdecker: +1 on the notifications :)
+17:29 <m-schmoock> cdecker: we can't use getblocktemplate on the regtest as we always get "Bitcoin is not connected!" exception when calling. Do you see a way around that? otherwise I would like to stick with the lambda callback block generator
+18:07 <cdecker> Nah, please just make the checker function generate a block if it fails, I prefer not to add magic to wait_for
+18:13 <cdecker> m-schmoock: sorry for the delay reviewing lightningd/plugins#33, looks good, but you probably want to keep the type casts in there, the type annotations don't have a runtime effect afaik
+18:35 <nibbier> hi. thanks for fixing my bug ( 2687) this quickly @cdecker and others. the new version breaks a bit later and way more verbose. turns out my bitcoin-cli / bitcoind does not support a 2nd argument to getfeeestimate. this means my bitcoind is outdated? should this not be detected by c-lightning? http://drop.geekbox.info/feeestimateerror.log 
+18:36 <cdecker> What's the version?
+18:37 <jb55> nibbier: I think we use estimatesmartfee ?
+18:38 <nibbier> oh sorry, yes. this one. see the log, this one is called, but my bitcoind (17.1) does not like the CONSERVATIVE parameter - guess this was the problem the whole time
+18:41 <nibbier> cdecker: on a sidenote, bitcoind is not running locally, but connected via ssh tunnel to 17.1
+18:41 <cdecker> nibbier: that's how I have been running my nodes for some time ^^
+18:42 <nibbier> also I can't find required minimum version of bitcoind... should it work with 17.1?
+18:43 <nibbier> thought it would possibly detect the version wrong, as bitcoind is not running locally or such...
+18:44 <cdecker> Hm, not sure myself what version we need, 0.18.0 should be a safe option
+18:48 <nibbier> guess so,  will update :)
+18:50 <molz> nibbier, 'estimatesmartfee' has been supported in many version, you probably mistyped the command
+18:51 <nibbier> molz, look in the log posted above. clightning issues the command and outputs the negative server reply
+18:52 <nibbier> molz: also with 2 parameters for long?
+18:55 <molz> nibbier, first off there's no such command 'getfeeestimate' in bitcoind 
+18:55 <molz> secondly you can do 'bitcoin-cli estimatesmartfee 6
+18:55 <molz> try it
+18:56 <nibbier> molz: this one works, but it seems to me clightning adds the additional parameter CONSERVATIVE
+18:56 <nibbier> ... and this breaks things
+18:56 <molz> hm is it a new thing?
+18:57 <nibbier> see clightning output http://drop.geekbox.info/feeestimateerror.log
+18:57 <nibbier> running latest git
+19:01 <molz> i don't have those lines when running 'bitcoin-cli estimatesmartfee 2' 
+19:02 <molz> and im running c-lightning  "version": "v0.7.0",
+19:04 <nibbier> molz: what bitcoind version?
+19:05 <nibbier> and I'm not running bitcoin cli myself. this is called that way from clightning
+19:11 <molz> nibbier i'm running 3 clightning nodes on testnet, two with bitcoind v0.18, one with bitcoind v0.17.1, they result the same 
+19:13 <molz> nibbier, what do you mean you're not running bitcoin-cli? how did you run the command for 'estimatesmartfee' ?
+19:18 <nibbier> the output in  the url above is produced by running clightingd. clightningd runs bitcoin-cli. I run clightningd
+19:21 <molz> is it a new thing?
+19:22 <nibbier> what? clightning has an available bitcoin-cli as dependency for like ever
+19:22 <molz> never heard of 'clightningd' before, i only know 'lightningd' and 'lightning-cli'
+19:22 <nibbier> lightningd then...
+19:22 <molz> c-lightning depends on bitcoind, not the other way around
+19:23 <molz> because lightning network is built on top of bitcoin, not the other way around
+19:23 <nibbier> did I claim anything else?
+19:23 <molz> im just confused by what you said
+19:27 <nibbier> molz: just have a look at drop.geekbox.info/feeestimateerror.log - it includes everything - the binary that is being called, the error that is being produced....
+19:31 <molz> i read it, it's a strange way to call 'bitcoin-cli estimatesmartfee' which is just a simple command
+19:42 <nibbier> molz: how would you think lightningd gets the fee estimate?
+19:42 <nibbier> btw: updated to 18.0 now the 2nd parameter works....
+19:44 <nibbier> so I think c-lightning should complain if the available bitcoind version is not recent enough :)
+20:02 <jb55> nibbier: I think we have a it documented but yeah failing fast wouldn't hurt here
+20:31 <molz> jb55, is this a new way to check esteimatefee for clightning or something? 
+20:31 <molz> estimatefee* 
+20:31 <molz> is it documented anywhere?
+20:50 <jb55> molz: ? fee estimates come from bitcoind, not c-lightning
+20:59 <m-schmoock> cdecker: we can't use getblocktemplate in regtest:   https://github.com/bitcoin/bitcoin/issues/11379
+21:00 <m-schmoock> rusty tried to argue, currently the only way is to change our testsuite and add another 'regtest' 'miner' so the daemon feels 'connected'
+21:01 <m-schmoock> do we stick to the callback then, or do we change the regtest suite or do you have more ideas about stabilizing all the generate_block(100) tests
+21:01 <m-schmoock> ?
+21:08 <m-schmoock> also, sorry I squash-merged https://github.com/lightningd/plugins/pull/33  next time I try to remeber to click the right button
+21:14 <molz> jb55, yea i know, thanks for clarifying :D  I thought since i didn't pay much attention to the c-lightning doc and repo maybe i missed something .. lol

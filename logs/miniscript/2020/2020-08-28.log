@@ -1,0 +1,149 @@
+00:00 <sanket1729> We also need prevout script_pubkey
+00:01 <andytoshi> ah, yeah, to compute the scriptcode
+00:01 <sanket1729> I can add the PR to rust-bitcoin
+00:01 <andytoshi> heh that would be awesome
+06:37 <sanket1729> my bad. It is already implemented :)
+06:37 <sanket1729> There is a sighash cache that has the required functionality.
+06:43 <sanket1729> I guess the new release of the code would have it
+13:24 <andytoshi> ah excellent
+14:40 <andytoshi> sanket1729: reviewed 70 again. it is still full of unnecessary allocations and unidiomatic stuff :/
+14:43 <andytoshi> it'll be a while before we get it in ... if you need it for something it may be best to just rewrite it
+14:44 <andytoshi> i don't want to be too mean to dr-orlovsky, and the code does get better on every iteration, but it's going to take a lot of iterations and it seems like he isn't thinking abuot the efficiency of his code at all
+18:51 <sanket1729> nah, I don't need it. 
+19:29 <darosior> andytoshi: re https://github.com/rust-bitcoin/rust-miniscript/pull/123#discussion_r479495313, i thought `scriptCode` was introduced with bip143 ?
+19:32 <andytoshi> darosior: no, it's been around forever
+19:32 <andytoshi> see https://github.com/bitcoin/bitcoin/blob/master/src/script/interpreter.cpp#L1064
+19:32 <andytoshi> where `scriptCode` is defined even before any checks for segwit or non-segwit are done
+19:32 <darosior> Ok, thanks
+19:32 <andytoshi> pre-segwit the scriptCode is modified in this insane way by the `FindAndDelete` function
+19:32 <andytoshi> but otherwise it's the same
+19:33 <andytoshi> (it is the currently executed script, from the most recent OP_CODESEPARATOR to the end)
+19:33 <darosior> aah ok this is the one :)
+19:33 <andytoshi> i *think* in all cases, for miniscript, the scriptCode is identical to the witness script
+19:34 <darosior> No, because the witness script for WPkh returns script_pukey
+19:35 <andytoshi> ah nice, i see
+19:35 <andytoshi> that is so weird
+19:36 <andytoshi> ok i'll open an issue for this, i think we want to modify your PR to (a) compute the scriptcode even for pre-segwit things; (b) to add a comment citing BIP143
+19:36 <andytoshi> funny that it's even written as "the scriptCode is 0x1976a914{20-byte-pubkey-hash}88ac" without even pretending there's a logical reason for this
+19:37 <darosior> I quoted bip143 for each witness case though
+19:37 <darosior>  // The item 5:
+19:37 <darosior>             //     - For P2WPKH witness program, the scriptCode is `0x1976a914{20-byte-pubkey-hash}88ac`.
+19:37 <andytoshi> oh look at that
+19:37 <andytoshi> ok cool, i'll just open an issue about the non-segwit cases
+19:37 <darosior> Do you want use to return sciprt_pubkey() for non-segwit ?
+19:37 <darosior> us*     
+19:38 <andytoshi> i think so, yeah
+19:38 <andytoshi> err ..
+19:38 <andytoshi> script_pubkey for Bare and for Pk and PkH
+19:38 <darosior> Actually i hesitated between erroring and returning script_pubkey() for "legacy", but.. It seems even more misleading
+19:38 <andytoshi> for Sh i think we want to do d.encode()?
+19:38 <darosior> As the function was defined (and documented as) BIP143 in mind
+19:39 <andytoshi> ah yeah, i think we should change the docs to say that BIP143 only describes the segwit scriptcodes
+19:39 <andytoshi> but that this will return legacy scptcodes too
+19:41 <andytoshi> i wonder whether this function ought to go on Miniscript instead of Descriptor
+19:42 <andytoshi> well, that can't quite work
+19:43 <andytoshi> i guess, for all the cases that we *could* define this on Miniscript, it would be identical to Miniscript::encode. so never mind
+19:43 <sanket1729> I just implemented sighash(), and witness_script is all what we need for signing
+19:43 <sanket1729> I guess, we have script_code because it is written in the BIP
+19:44 <sanket1729> And I think the script_code should also there for ShWpkh and ShWsh 
+19:44 <andytoshi> i think it'd be quick and easy to have sighash() call script_code()
+19:45 <andytoshi> we don't need to do that now, we can have a followup pr once both the sighash() and script_code() prs are merged
+19:46 <sanket1729> I think sighash belongs in the descriptor. I am unable to make use of the strong_types in a nice way. 
+19:46 <sanket1729> https://github.com/rust-bitcoin/rust-miniscript/pull/119/commits/0315fa5bd74a9fd92a978988075f0eb124ef76a0 This commit
+19:46 <sanket1729> I also don't recollect why were wanting to have sighash inside context
+19:47 <sanket1729> Because the context is already available from the descriptor
+19:47 <andytoshi> because you don't always have a full descriptor available
+19:48 <andytoshi> the goal was that you shouldn't need to compute a descriptor
+19:48 <andytoshi> you could just infer the context from a transaction (or PSBT or whatever) and do everything from that
+19:49 <andytoshi> e.g. in PSBT you can determine the context by looking at the available fields. you never have anything that looks like a "descriptor" becasue PSBT predates descriptors
+19:49 <sanket1729> We need the descriptor/script_pubkey for computing though
+19:49 <andytoshi> for computing what?
+19:49 <sanket1729> computing sighash
+19:49 <andytoshi> why isn't the context enough?
+19:50 <sanket1729> Basically the same thing. We need either pbst or 2)tx + spending utxo
+19:50 <sanket1729> tx + spending utxo is just descriptor
+19:50 <sanket1729> Ah I see, you don't want to have the struct descriptor in the API?
+19:51 <andytoshi> right
+19:53 <sanket1729> So, it's again akward
+19:53 <andytoshi> hmmm
+19:53 <sanket1729> The segwitv0 one would have a different signature as it requires script_pubkey and value
+19:53 <sanket1729> And legacy one does not need the value
+19:53 <andytoshi> right i see
+19:53 <sanket1729> What is the signature that you are thinking of?
+19:54 <andytoshi> well, if we implement separate functions on the different Ctx structs, we can have different signatures
+19:54 <andytoshi> but that feels kinda weird
+19:54 <sanket1729> Yeah, that what's I did currently in this commit https://github.com/rust-bitcoin/rust-miniscript/pull/119/commits/0315fa5bd74a9fd92a978988075f0eb124ef76a0
+19:55 <andytoshi> right, i'm looking at that
+19:56 <andytoshi> maybe this code just doesn't belong in rust-miniscript
+19:56 <andytoshi> or rather, the two functions that you implemented in that commit shuold be in rust-bitcoin
+19:57 <andytoshi> and we should have a method on Descriptor, and a separate method on Psbt, which call into those based on which one makes sense for a given input
+19:57 <andytoshi> and these methods would be a little bit redundant
+19:59 <sanket1729> We can have the method sig always take value
+19:59 <sanket1729> even for legacy case
+19:59 <andytoshi> well, we're going to have a similar issue with tapscript
+19:59 <andytoshi> where the tapscript sighash takes even more data
+20:00 <andytoshi> it's also a bit misleading in the legacy case to have a "signature hash" method that doesn't actually commit to some of the data that you give it
+20:00 <sanket1729> We need a UTXO struct. 
+20:00 <sanket1729> as an arugment
+20:01 <sanket1729> right now all the API separate script_pubkey and value. 
+20:01 <sanket1729> I guess I mean TxOut
+20:01 <andytoshi> it's fine to have them be separate
+20:03 <sanket1729> I was considering that TxOut unifies this for segwit, legacy and taproot(I guess)? 
+20:03 <sanket1729> No, it does not. 
+20:05 <andytoshi> no, for taproot you still need more stuff, you need the other inputs' values and scriptpubkeys, and you need the merkle path
+20:05 <andytoshi> also legacy does not sign the value
+20:05 <andytoshi> and i really do not want an API that takes the value and just drops it on the ground
+20:05 <andytoshi> that seems dangerously misleading
+20:07 <sanket1729> If we want to have an API under ScriptContext, then it must take a unification of the all the possible things it needs. 
+20:07 <andytoshi> yeah. so i guess we don't want an API under ScriptContext
+20:07 <sanket1729> Perhaps a struct with different enums as per Legacy, Segwit, Taproot etc
+20:08 <andytoshi> maybe - but then that belongs in rust-bitcoin i think
+20:08 <andytoshi> since we're forcing the user to determine what kind of data is needed
+20:10 <sanket1729> The high level workflow I am considering is a user provides a descriptor and unsigned tx(psbt), we provide sighash if possible. 
+20:10 <sanket1729> If it is taproot spend, and the user does not provide merkle path we err
+20:11 <andytoshi> if they have a psbt then they shouldn't have to provide a descriptor
+20:11 <sanket1729> Yeah
+20:11 <sanket1729> I think that does not belong in ScriptContext
+20:11 <andytoshi> so i think it's reasonable to have two APIs, one that works with a descriptor + unsigned tx
+20:11 <sanket1729> * I agree
+20:11 <andytoshi> and one that works with a PSBT
+20:11 <andytoshi> and yeah, neither of these make sense to be in ScriptContext
+20:11 <andytoshi> and maybe the PSBT one belongs in rust-bitcoin rather than rust-miniscrit
+20:12 <sanket1729> agreed. The psbt one is easier because it has all the info.
+20:13 <sanket1729> We run the amount issue for unsigned tx + des one
+20:13 <andytoshi> ah right
+20:13 <andytoshi> sigh lol
+20:14 <andytoshi> maybe we should only have the PSBT API
+20:15 <sanket1729> Yup, makes most sense. 
+20:15 <sanket1729> So, there is nothing to in rust-miniscript?
+20:16 <andytoshi> yeah, i think so, maybe we should remove all the signing logic from all the PRs
+20:17 <andytoshi> becasue having descriptors/scripts is neither necessary nor sufficient to compute sighashes or signatures
+20:18 <sanket1729> I like it. 
+20:18 <sanket1729> Stay away from private key apis
+20:19 <andytoshi> lol, well, we still probably do need private key APIs
+20:19 <andytoshi> to match Core
+20:19 <sanket1729> for descriptors?
+20:20 <andytoshi> yeah
+20:20 <sanket1729> But signing would still go to rust-bitcoin?
+20:21 <sanket1729> We just get the descriptor and return the key to the user
+20:21 <sanket1729> They have to use rust-secp/rust-bitcoin for singing?
+20:21 <sanket1729> *signing
+20:22 <andytoshi> yeah
+20:23 <andytoshi> basically all we need is the ability to parse and serialize descriptors that have secret keys in them
+20:24 <sanket1729> What do you think about consensus testing to miniscripts generated by rust-miniscript against rust bindings of libbitcoinconsensus? 
+20:26 <sanket1729> Also about detecting duplicate keys
+20:26 <sanket1729> I think we should only do for bitcoin::PublicKey
+20:26 <sanket1729> Nah     
+20:26 <sanket1729> It does make sense
+20:26 <sanket1729> *does not
+20:26 <sanket1729> lol     
+20:36 <andytoshi> re consensus testing i think it's a great idea
+20:37 <andytoshi> i think we could write a fuzz test that did this
+20:37 <andytoshi> re detecting duplicate keys .... i'm torn
+20:38 <andytoshi> i think in practice this might wind up being overly restrictive ... like, even though having duplicate keys breaks all our analysis it'll still "work" and maybe users who do this can reason through why they're OK
+20:42 <sanket1729> I guess we can a generic function for detecting duplicates that does not work on DummyKeys
+20:43 <sanket1729> By adding some helper function to MiniscriptKey, something like is_dummykey()
+20:43 <sanket1729> That is default false
+20:46 <andytoshi> heh     
+20:46 <andytoshi> no, i think that's too messy
+20:46 <andytoshi> DummyKey is really there just for testing, we don't want its existence to mess up the real API

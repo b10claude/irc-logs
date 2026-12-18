@@ -1,0 +1,58 @@
+00:26 <darosior> Ouch. pyln produces bad JSONRPC2 requests..
+11:02 <cdecker> darosior: bad how?
+11:02 <darosior> Not that much
+11:02 <darosior> We never checked for it elsewhere ^^
+11:03 <darosior> https://github.com/ElementsProject/lightning/pull/3442
+11:07 <cdecker> Ah I see, thanks for fixing it so quickly ^^
+18:42 <darosior> I think I have a false positive Valgrind warning about uninitialized values use, is there any known ways to get around them ?
+18:44 <cdecker> darosior: on Travis? Can you share the link?
+19:47 <vasild> darosior: a valgrind suppression?
+20:33 <darosior> cdecker, vasild: sorry, was AFK. It happens both locally and on Travis. It's about the "used" fields of the global "plugin" struct in #3443. They are initialized here https://github.com/ElementsProject/lightning/pull/3443/files#diff-bec1003dea639a96bf8e5028b4150f52R1022-R1026, but Valgrind will always signal them as uninitialized. I said "false
+20:33 <darosior> positive", but it's surely a mistake on my side I've overlooked..
+20:34 <darosior> "test_shutdown_reconnect" with VALGRIND=1 triggers it.
+20:39 * vasild looking...
+20:40 <darosior> Thank you
+20:53 <vasild> navigating the source on github is a bit difficult, but it looks like that the call to rpc_conn_read_response(), shown in this backtrace https://travis-ci.org/ElementsProject/lightning/jobs/642519760#L24545 is happening before new_plugin() has been called?
+20:54 <vasild> but that would be strange - could the plugin argument to rpc_conn_read_response() be uninitialized?
+20:57 <vasild> darosior: could you split this in 2 separate lines:
+20:57 <vasild> if (plugin->rpc_used && plugin->rpc_used == tal_count(plugin->rpc_buffer))
+20:57 <vasild> to:
+20:58 <vasild> if (plugin->rpc_used)
+20:58 <vasild>   if (plugin->rpc_used == tal_count(plugin->rpc_buffer))
+20:58 <vasild> and then we see if valgrind complains about the first or the second line
+20:59 <darosior> "navigating the source on github is a bit difficult, but it looks like that the call to rpc_conn_read_response(), shown in this backtrace https://travis-ci.org/ElementsProject/lightning/jobs/642519760#L24545 is happening before new_plugin() has been called?" ==> That's not possible, the conn is instanciated *after* new_plugin()
+20:59 <darosior> "if (plugin->rpc_used && plugin->rpc_used == tal_count(plugin->rpc_buffer))" ==> Already tried and Valgrind does complain
+21:00 <darosior> About the first
+21:00 <vasild> to rule if it is upset about "plugin->rpc_used" or is upset about "tal_count(plugin->rpc_buffer)"
+21:00 <vasild> aha, so it is upset about "plugin->rpc_used"
+21:00 <darosior> It's about the former I thing
+21:00 <vasild> ok, then did somebody else write to plugin->rpc_used after it was intialized to 0?
+21:01 <vasild> int x; int y = 0; ... y = x; ... no complain yet ... ; if (y) -- it will complain here about uninitialized y
+21:01 <darosior> Hmm it's only writtent in rpc_conn_read_response()
+21:01 <darosior> (And subsequent functions)
+21:02 <darosior> "nt x; int y = 0; ... y = x; ... no complain yet ... ; if (y) -- it will complain here about uninitialized y" But y *is* initialized in this case, isn't it ?
+21:02 <darosior> Ah noo
+21:03 <darosior> Ok
+21:03 <darosior> Thanks will bare that in mind and retry
+21:04 <vasild> every bit it marked as initialized or not and the uninitialized bits from x will be assigned to y, so it will start to hold some uninitialized bits too
+21:05 <darosior> Ok, thanks
+21:05 <vasild> but the problem is that we don't get the complain during that assignment because yet nothing depends on it
+21:05 <vasild> plugin->rpc_used += plugin->rpc_len_read;
+21:05 <vasild> just before the complain
+21:06 <vasild> maybe also do if (plugin->rpc_len_read) { printf("foowhatever"); } and see if it complains about it too
+21:06 <vasild> if it does then the uninitialized bits come from plugin->rpc_len_read
+21:07 <darosior> Trying now, seems to be a good track
+21:07 <vasild> actually there are some valgrind macros to assert that the memory is intialized instead of doing some stupid "if (variable) { dummy action; }"
+21:07 <darosior> You just fixed it.
+21:07 <darosior> With a Github review.
+21:08 <darosior> ^^
+21:08 <vasild> \o/
+21:08 <vasild> plugin->rpc_len_read is the problem?
+21:08 <darosior> Yep
+21:10 <darosior> Thanks !
+21:17 <vasild> yw
+21:17 <vasild> VALGRIND_CHECK_MEM_IS_DEFINED() is the macro
+21:17 <vasild> https://valgrind.org/docs/manual/mc-manual.html#mc-manual.clientreqs
+21:18 * vasild zZzZ
+22:36 <cdecker> A bit late to the party, but we have `memcheck` which triggers valgrind's uninitialized checks if you'd want to make sure some memory is initialized correctly
+22:52 <darosior> Ok, thanks

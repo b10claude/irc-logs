@@ -1,0 +1,178 @@
+00:53 <sipa> aj: feel like rebasing https://github.com/ajtowns/bips/commit/64f45900362edda99845219973ea7d109d4d7511 on top of the latest ?
+03:27 <aj> sipa: #194
+03:38 <sipa> aj: i wanted to add a link to gmaxwell's mail thread on the moderncrypto.org curves mailinglist, but it seems the site's certificate just expired
+03:40 <sipa> https://twitter.com/pwuille/status/1223087967721279490
+04:01 <aj> deleted?
+04:02 <sipa> yeah i was querying the combined knowledge of the twitterverse for information on who ran that site, and got an answer
+04:02 <sipa> seems it's trevor perrin, who i've just sent a signal message about it
+15:52 <sipa_> aj, nickler, real_or_random: so the more i think about how practical implementation of taproot wallets would work, the more i believe we're to a large extent going to keep using 33-byte keys
+15:52 <aj> sipa_: hmm. if you're generating a bip32 key, then you convert that to bip340 either by KeyGen(bip32secret) or just dropping of the parity byte as in bip32pubkey[1:33] -- that seems easy to deal with? you just do it after all the derivation stuff
+15:54 <sipa_> aj: see my commemt on the PR i just posted
+15:55 <aj> sipa_: "looks great on paper" one?
+15:55 <sipa_> yeah
+15:57 <sipa_> my point is that if effectively the conversion to negated-privkey / xonly pubkey is going to happen only exactly before signing, we better make it part of signimg
+16:00 <aj> sipa_: i don't really see it? even if everyone only did the conversion at the last second, that'd just mean KeyGen was breaking out an intermediate function rather than inlining it
+16:01 <sipa_> aj: if you see it that way, sure, but is that really what people understand "keygen" to mean? conversion from one key format to a preprocessed ons more suitable for signing?
+16:02 <aj> (well, it generates the pubkey too)
+16:02 <aj> could make the test vectors have columns for "rand", "sk", "pk", "m", "sig" so people could skip the "sk" column if they want?
+16:02 <sipa_> having it as part of signing is also easier to test
+16:02 <sipa_> aj: it doesn't "generate" a pubkey as people will long have the pubkey already by that point
+16:03 <sipa_> (as it comes out of "old" keygen mechanisms)
+16:09 <sipa_> i see what you're saying and you're technically right... it just feels like strange mental overhead 
+16:09 <sipa_> my message here was more about the fact that in most places of infrastructure, public keys will remain 33-byte things
+16:09 <sipa_> just not the signature scheme itself
+16:10 <aj> (that underscore was strange mental overhead)
+16:10 <sipa> good, i got rid of it
+16:11 <aj> it'll be 32 bytes in scriptpubkeys and control blocks, and 32bytes (plus a different 33rd byte sometimes) in script
+16:11 <aj> i think keeping them as 33-byte things in user-facing stuff is a good idea
+16:11 <sipa> yeah i was talking about wallets/signing, not consensus
+16:12 <sipa> (though arguably, the control block bit + sPK give the 33-byte Q)
+16:12 <aj> not arguably, literally now we're going back to even instead of square?
+16:13 <aj> well, except for 0xc0 vs 0x02 part i guess
+16:16 <sipa> yeah, and it being split, and it being described differently
+16:16 <aj> i wonder if it'd be worth having a top level Convert() if that's the most common way we expect things to happen? i mean it's trivial, but...
+16:17 <sipa> the pk-in-sk thing complicates things; otherwise the convert function would be trivial
+16:17 <aj> "it doesn't "generate" a pubkey as people will long have the pubkey already by that point" seems like another reason to not be recalculating the pubkey during Sign too though
+16:17 <sipa> yeah, it is
+16:18 <sipa> but maybe more as an optimization inside implementations
+16:18 <sipa> as in, a bip32 derivation implementation that outputs both sk and pk would make a lot of sense
+16:18 <aj> does it though?  it's just "new_sk || old_sk[1:33]" or "new_sk || bytes(old_P)" if you don't want to assume compressd points?
+16:18 <sipa> and taproot tweaking
+16:19 <sipa> as in: that's not going to be some long-lived sk object
+16:21 <aj> well Sign() as-is doesn't work for tweaking or multisignature or anything anyway?
+16:22 <sipa> it does for tweaking if you give it a tweaked key
+16:22 <aj> and the taproot tweak doesn't get normalised to even so wouldn't work with KeyGen anyway?
+16:22 <aj> oh, i see what you mean
+16:22 <sipa> musig, obviously not
+16:27 <aj> okay, so you calculate a bip32 priv/pub pair a,A  A=a*G. you want to use it as a taproot internal key, and combine it with a script s. but A happens to !have_even_y, so you set p=n-a, P=-A, and get B=P+H(P,s)G. But B is also odd, so you set Q=-B and Q is your pubkey
+16:28 <aj> so I'm saying that's   p,P = KeyGen(a)   q,Q = KeyGen(p+H(P,s))   Sign(q,Q,m)   I guess?
+16:28 <sipa> right
+16:29 <aj> or else maybe I'm saying that's   p,P = Convert(a,A)   q,Q = KeyGen(p+H(P,s))   Sign(q,Q,m)   ?
+16:30 <sipa> right; but you also need to be able to compute Q without a
+16:30 <aj> right
+16:31 <aj> so that would be   P=ConvertPub(A)  Q=ConvertPub(P+H(P,s)*G)  Verify(Q,m,sig) ?
+16:32 <sipa> right
+16:34 <sipa> but in a PSBT you'll want a record of the form "taproot key Q is derived from A, with tweak s, and then [yes] negated"
+16:34 <sipa> so you can't lose track of the original A along the way
+16:35 <sipa> and Q + its negation bit are what you get from P+H(...)*G, before you ConvertPub it
+16:37 <aj> sipa: so that's p,P = Convert(a,A)  (you need to know if you're negating a)    and sig = Sign( -(p + H(P,s)), Q, m )   and Verify(Q,m,sig)  to check the PSBT wasn't lying about the taproot tweak?
+16:38 <sipa> if it was lying, the signature would be invalid i think
+16:38 <sipa> (though maybe not something we want to rely on)
+16:40 <aj> if Sign() is calculating the pubkey in the above case rather than getitng it as input, it'd be helpful for Sign to output it so you could check it matches the sPK...
+16:40 <sipa> hmm, not a big fan of after the fact checking
+16:42 <sipa> it shouldn't be needed, i think?
+16:43 <sipa> ah yes, but only if you trust Q
+16:43 <aj> yeah
+16:43 <sipa> which you shouldn't
+16:44 <sipa> but you can have computed Q ahead of time
+16:44 <aj> either check it beforehand, in which case you might as well pass Q in; or check it afterwards, in which case getting Q out is easier than calculating; or just run Verify() which is more costly than calculating Q=q*G but is also more thorough
+16:44 <sipa> or recomouted
+16:44 <aj> recomouted?
+16:44 <aj> recomputed
+16:44 <sipa> recomputed
+16:47 <sipa> if you're going to need to recompute Q at signing time anyway, then there is no need for a negation bit in the PSBT record
+16:49 <aj> if you don't have the negation bit, you need the KeyGen(p+H(P,s)) step (to calculate P+H(P,s)G and negate if necessary)
+16:51 <sipa> right but you need that step anyway to find Q
+16:51 <sipa> or verify it
+16:52 <sipa> no?
+16:53 <aj> ... i think that's right?
+16:56 <sipa> right, my point is that if signing is insecure without verifying Q, then it needs to be effectively recomputed
+16:56 <sipa> in which case the negation bit is unnecessary
+16:57 <aj> right
+16:59 <aj> i think my point is that if you're verifying Q then you're effectively running the tweaked point through KeyGen even though it's crazy shortlived, and you need the intermediate output at the client level to validate the PSBT info?
+17:00 <sipa> intermediate output being Q?
+17:00 <aj> yeah
+17:00 <sipa> yes, i was more thinking about A and P
+17:01 <sipa> where you can't lose A's sign bit
+17:01 <sipa> so you can't treat it as a bip340 pubkey
+17:02 <aj> ugh, i just got a mental image where the BIP32 path is a taproot with short-lived taproot tweaks coming off it
+17:03 <sipa> does tweak in english have any wood related meaning?
+17:04 <aj> there's teak?
+17:06 <aj> maybe bip32 could be the soil the taproot grows in?
+17:06 <sipa> ah, i was confusing with twig
+17:14 <real_or_random> I can't follow, can you summarize?
+17:15 <sipa> real_or_random: my belief is that for a signicant part of the signer logic, we'll effectively still have 33-byte keys
+17:15 <real_or_random> are "negation at keygen" and "64-byte secret keys" entirely different issues or is there a relation?
+17:15 <sipa> i think they're unrelated
+17:16 <sipa> well, maybe they become 65-byte secret keys
+17:17 <real_or_random> ok, and what's your suggestion what keygen should output as a public key? 32 bytes or 33?
+17:18 <sipa> i think keygen in practice will be BIP32
+17:18 <sipa> and it outputs 33 bytes, and in many cases all 33 bytes need to be kept
+17:21 <real_or_random> I think we should make a distinction between something that creates the entropy (BIP32) and the function in the BIP that we currently call keygen
+17:21 <sipa> right; aj has been calling it comvert
+17:21 <sipa> comvert
+17:21 <sipa> coNvert
+17:22 <sipa> but BIP32 is doing more than creating the entropy; it's also computing the public key already (with sign flag, which is needed)
+17:23 <real_or_random> yes, and there's also public derivation
+17:23 <sipa> so at best this convert operation is creating a short-lived certified precomputed privkey/pubkey pair, to avoid redoing it in signing
+17:24 <real_or_random> "load_keys"
+17:24 <real_or_random> or something
+17:24 <real_or_random> like this
+17:24 <sipa> an alternative (not sure how i feel about it) is that signing returns the pubkey
+17:25 <real_or_random> why would this be helpful in the first place?
+17:25 <sipa> to avoid redoing the computation
+17:26 <sipa> real_or_random: imagine in a single-key taproot PSBG
+17:26 <sipa> PSBT
+17:27 <sipa> internal key p, P=pG; output key Q=P+H(P,s)G
+17:28 <sipa> in the PSBT file i expect we'd have a map that says "(xonly)Q is derived from (33b)P and merkle root s"
+17:28 <sipa> and then the signing device can look up P
+17:29 <sipa> now it needs to tweak it
+17:29 <aj> '(33b)P' would be a derivation path, no?
+17:29 <sipa> well there already is another field with derivation path info for pubkeys
+17:30 <sipa> i expect.yet another one to identify a particular key as a musig aggregate
+17:31 <sipa> anyway, the point: the signer *has* to verify that Q matches the pubkey he intends to sign for (it can't just take Q from the file and give it to the signing function as we established)
+17:31 <real_or_random> hm IIUC you're asking for trouble there. because you'd need to sign first, and only then you can check if you signed the right thing 
+17:32 <aj> i would've thought you'd have (32B)P and 33B-A-plus-deriv-path; i don't see how 33B-P would make sense, you'd only know its sign if you knew the deriv path
+17:32 <real_or_random> if Q is wrong, you should not produce a signature in the first place
+17:32 <sipa> either that is done by using this load_keys thing that creates a pubkey + "preprocessed privkey", check the pubkey, and then use the preprocesses data to sign
+17:32 <sipa> real_or_random: yeah agree, that's why i wasn't sure about it
+17:33 <sipa> aj: but BIP32 isn't the only way P can be generated
+17:33 <sipa> especially with musig
+17:33 <sipa> and records for 33b-based lookups to master/path already exist; i think those should be reused
+17:34 <real_or_random> well or maybe not. I mean in the end you sign for the policy "P+H(P,s)G". if that's not Q, is this a problem?
+17:34 <sipa> real_or_random: hmm.
+17:35 <sipa> well you'd be putting Q in the signature hash
+17:35 <sipa> but use the privkey for P+H(P,s)G
+17:35 <real_or_random> no but then sign could just fail
+17:36 <sipa> real_or_random: isn't this exactly what we've been talking about?
+17:36 <real_or_random> I mean, if sign is supposed to take a pk and output a pk, then it can compare them, no?
+17:37 <sipa> that the protection of keyprefixing goes away if the signer can be fed an incorrect pubkey
+17:37 <real_or_random> right
+17:37 <real_or_random> taking a step back, I think one of the issue is that we have many use cases 
+17:38 <real_or_random> in particular, the BIP currently is written with tweaking in mind but does not really talk about it
+17:40 <real_or_random> maybe sign_with_tweak is not a bad idea? it just takes sk_P, P and s.
+17:41 <real_or_random> if you anyway need to recompute Q to verify it's the right one, then you can't use a precomputed Q 
+17:42 <sipa> agree
+17:42 <sipa> i was thinking something similar
+17:42 <sipa> and it's actually not true that you need to verify Q; you just need to make sure your own signature is consistent
+17:43 <real_or_random> I'm not sure what I say makes sense for all cases, I have the feeling that I don't have a good overview over the entire issue
+17:43 <sipa> (its privkey and pubkey match)
+17:43 <aj> seems kinda silly not to verify it though?
+17:45 <real_or_random> right. but then you can have sign_with_tweak(sk_P, P, s, maybe<Q>), and if you pass in a Q then sign can fail if it's the wrong one
+17:47 <aj> sipa: hmm, what if our secret keys were 32-bytes s and 33-bytes P=s*G ?
+17:49 <sipa> aj:that works, but we shouldn't call thrm secret kegs
+17:49 <aj> mmm, secret kegs
+17:49 <sipa> maybe "preprocessed keys" or so
+17:49 <aj> if they're preprocessed i'd want to ensure they were even already
+17:50 <aj> or does that mean KeyGen should just be KeyPreprocess
+17:50 <sipa> yeah, i think that also works
+17:50 <sipa> if it's just for signing, they can be even
+17:51 <sipa> it can return 33b_pk, (32b_sk + 32b_pk) too, if you want full comparison
+18:08 <sipa> aj: about what you said earlier... you can have a 32B A and a map(33B -> master/path), but then you'd need to do 2 lookups in the map
+18:11 <aj> sipa: right, i guess i was more thinking that you need to have a map Q -> P,s somewhere first, so why not just go direct Q -> master/path, s
+18:12 <sipa> yeah, the answer to that is (a) we already have a P->master/path map, and there will be other derivation mechanisms too i expect (musig)
+18:13 <aj> i was imagining musig might want to use (unhardened) derivation paths as well
+18:16 <sipa> yeah exactly, so you'd have records "key X is derived as bip32 master/path" and records "key X is musig of keys A,B,C"
+18:16 <sipa> and they can refer to each other
+18:16 <sipa> well, bip32 one can't refer to musig
+18:20 <sipa> but i expect all those keys to be full 33b ones
+20:18 <real_or_random> so you're saying in general you have a chain of derivation operations (using 33b) and then only at the very end, when you put it on the chain/give it to verifiers, you cut down to 32b 
+20:19 <sipa> right
+20:19 * sipa wonders why real_or_random is awake
+20:19 <sipa> oh, oops, +9, not -9
+20:20 <real_or_random> right ^^^
+20:20 <real_or_random> ok, that makes a lot of sense (and at least I understand the exact point now)
+20:22 <sipa> in output deacriptors you'd use 33 byte pubkeys, too
+20:22 <sipa> i think
+20:24 <real_or_random> perhaps then it's indeed right to think about this is "preprocessed keys" or "finalized keys"
+20:35 <sipa> right

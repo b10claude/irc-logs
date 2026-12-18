@@ -1,0 +1,81 @@
+11:31 <waxwing> belcher, what are the subtleties around getting the txoutproof - i notice that if i do `gettxoutproof` in bitcoin-cli without the blockhash, on regtest, it gives the erroneous message "transaction not yet in block" (although it was), whereas if i specify the blockhash it spits out the proof
+11:31 <waxwing> other than that, everything seems to make sense so far.
+11:45 <belcher> gettxoutproof needs to know which block the tx is in
+11:45 <belcher> i think that error message is just wrong
+13:29 <waxwing> belcher, i could check in the code but may as well just prod you on it: if you saw my latest test report, i was wondering about the coin selection: if you have timelocked coins in mixdepth 0 does select_utxos not ignore the locked coins? it looks like maybe it doesn't given that thing mentioned in the third paragraph.
+13:30 <belcher> thats right it doesnt ignore
+13:30 <waxwing> aside, now i understand why "frozen" was a better choice for our earlier feature, than "locked" :)
+13:30 <belcher> i think the only check is that sign_transaction() fails if its a timelocked utxo where the locktime is in the future
+13:31 <belcher> so you have to use coin control
+13:31 <belcher> in practice people will have separate wallets though
+13:31 <belcher> a fidelity bond wallet which only has their timelocked coins (possibly in cold storage), and a regular wallet with only single-sig coins
+13:31 <belcher> so it shouldnt cause too much hassle i think
+13:33 <belcher> i briefly considered doing a feature where timelocked coins would automatically get frozen in coin control, but it was complicated and i think its not needed for the reason above
+13:34 <waxwing> another approach might be to default disallow spends out of branch 2, unless it's explicitly switched on
+13:35 <waxwing> the current scenario is a bit confusing and could cause some hassle, albeit as you say people may not usually have a mixed wallet. but if we don't want them ever to use mixed wallets we should warn so or enforce it.
+13:35 <belcher> it will be enforced in that i imagine yield-generator will take two wallet files as parameters
+13:35 <belcher> or just one file if they dont have any fidelity bonds
+13:35 <waxwing> i was asked to freeze a utxo that was already locked far in the future; that's only confusing, but people might do coinjoins and fail to complete because of it which would be icky
+13:36 <belcher> yeah fair, it might come up
+13:37 <belcher> ill look into it
+13:52 <belcher> waxwing what do you think of this as a solution: whenever `wallet-tool.py display` is called then it freezes all the UTXOs which are timelocked for the future
+13:53 <belcher> i dont really like the idea of having another flag used for explicitly switching on branch 2 spends, with the solution i said above we can reuse the coin control interface
+13:54 <belcher> and i think everyone will call wallet-tool display after sending coins to a timelocked address
+13:55 <belcher> actually hold on, i just realized a better place to do is in wallet_service.sync_unspent() because that also iterates all the utxos
+13:55 <belcher> yes thats better, then it will freeze even if the user never runs `wallet-tool.py display`
+14:44 <waxwing> sync_unspent isn't the controller of the utxo set any more; that's handled by the transaction monitor. yes it could just update the utxo set but that doesn't look right. i think it should be at the UTXOManager select level.
+14:45 <belcher> sync_unspent() invokes wallet.add_utxo() and ill add the code in there
+14:45 <belcher> it can be done semi-cleanly as well, override add_utxo() inside FidelityBondMixin and check whether the utxo is timelocked
+14:46 <waxwing> if it's easy for the WalletService to check whether each timelocked utxo is still locked, then it could be put into select_utxos at that level and leave the wallet/utxo manager untouched
+14:46 <waxwing> i think that's better than trying to control adds to the utxo set
+14:47 <belcher> if someone sends a sweep they dont use select_utxos()
+14:47 <waxwing> right the transaction_monitor picks up changes to the utxo set
+14:48 <waxwing> oh i see what you mean. right.
+14:48 <waxwing> yes so it'd have to go down to the UTXO Manager level to be sort of all-encompassing
+14:51 <waxwing> so your original idea was something like just freeze it immediately on adding
+14:51 <waxwing> and then down the line when they want to spend they just manually unfreeze, something like that?
+14:51 <belcher> yes
+14:52 <belcher> it could also stop people accidently spending a fidelity bond (perhaps co-spending with another coin they didnt intend do) just because the timelock date passed
+14:52 <waxwing> yes. while superficially it feels like an extra layer of confusion, on reflection it does look sound, both in the sense that it's simple code to add and it's also cautious.
+14:53 <waxwing> and as you say it needs to be in sync_unspent too so that it persists across recoveries
+14:54 <waxwing> but wait, how is this different from just disabling spends from branch 2 by default?
+14:54 <waxwing> isn't the latter technically simpler?
+14:55 <waxwing> you just want to reuse. hmm maybe, not sure.
+14:58 <belcher> you need a new flag id imagine
+14:58 <belcher> command line flag, or possibly option in the config file
+15:01 <waxwing> sure that part is annoying but (a) if it makes the logic cleaner in the guts of the code it's worth it and (b) we do want people to consciously choose spending these coins so i don't count it bad UX
+15:02 <waxwing> but i *think* i'm ok with either solution.
+15:02 <waxwing> i was just wondering if the latter wasn't cleaner
+15:03 <waxwing> (see: works across recoveries automatically, for example; it's a property of how the wallet works, not data you have to persist into it)
+15:04 <belcher> this will work across recoveries too, because the timelock of a coin is stored within it in the address/script
+15:05 <waxwing> yes, by actively resetting freeze in sync_unspent
+15:06 <belcher> i didnt parse that
+15:06 <waxwing> we're still discussing the "freeze it immediately on adding" approach right?
+15:07 <belcher> yes, more like "freeze every time sync_unspent is called"
+15:08 <waxwing> right, i've just been a bit suspicious of linking it purely to sync_unspent because that is not the only place utxos can be added to the wallet.
+15:08 <waxwing> although clearly it needs to be in sync_unspent
+15:09 <belcher> its actually in wallet.add_utxo()
+15:09 <belcher> which is called in other places too as you say
+15:09 <waxwing> ok that's good yeah
+15:10 <waxwing> then you still have the property 'works automatically across recoveries' so i don't have an argument there for 'disallow branch 2' being cleaner.
+15:11 <waxwing> may get a lot of panicked people discovering they can't spend the coin on the day it's supposed to unlock, though :)
+15:11 <belcher> we can put that in the FAQ
+15:11 <waxwing> which reminds me, by far the biggest thing to test in that PR is spendability of unlocked coins
+15:11 <belcher> id say "disallow branch 2" is way less clean because you need to add a new CLI arg or possibly a new config file param
+15:11 <waxwing> burns are going to end up far less important
+15:12 <belcher> yep, theres an automated test for that already, but do test yourself as well
+15:12 <waxwing> yeah but as i already said, i was specifically talking about clean-ness of the code/architecture. on reflection i don't think it makes a huge difference.
+15:12 <waxwing> yeah everything gets a test, but this is a huge one. i don't think even two skilled people testing it on mainnet is enough really.
+15:12 <waxwing> maybe 3 :)
+15:34 <belcher> id imagine there'd be a longish period of testnet testing for fidelity bond maker/takers
+15:34 <belcher> maybe not though, ygrunner might be easier
+15:47 <belcher> hold on, problem "jmclient.storage.StorageError: Read-only storage cannot be saved."
+15:47 <belcher> you cant just freeze a utxo whenever, the wallet has to not be readonly
+15:48 <waxwing> yeah wallet-tool operation is read-only
+15:48 <waxwing> good point
+15:49 <waxwing> when you say 'ygrunner might be easier'; yeah, i'm just gonna test on regtest and avoid testnet at all costs, dumpster fire.
+15:50 <waxwing> that's what i've done so far. are there any quirks to bear in mind when testing timelocks with regtest? something to do with the way the timestamps work perhaps?
+15:50 <belcher> not really, except that bip65 activates at a different block height
+15:51 <waxwing> i'll take a read of the timelock test code shortly, that'll doubtless help
+16:03 <belcher> ok i found a solution, only freeze the utxo if the wallet isnt readonly
+16:04 <belcher> so sendpayment, yield-generator and freeze will freeze the utxo but display wont, which is fine because display doesnt spend coins

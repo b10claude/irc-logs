@@ -1,0 +1,357 @@
+00:00 <sipa> that's unsurprising :)
+00:00 <sipa> it has many levels of abstractions
+00:00 <sipa> and the algorithm conceptually isn't that easy either
+00:01 <sipa> it's a combination of top-down recursive descent and bottom-up dynamic programming
+00:01 <jeremyrubin> It might be a worthwhile exercise to make a python policy compiler. I found the python miniscript impl intimidating at first but was able to understand it after an hour or so
+00:02 <sipa> that'd be cool
+00:02 <jeremyrubin> Then again that runs the risk of someone actually using it
+00:02 <jeremyrubin> Like I am right now 
+00:02 <jeremyrubin> BTW is this bug indeed a bug? https://github.com/bitcoin/bitcoin/pull/17975#discussion_r449902553
+00:03 <sipa> yeah, i think so
+00:03 <jeremyrubin> My general impression, btw, after getting familiar with Miniscript is that Miniscript itself is not generally meant to be directly used? That's why there's policy lang correct? Is it reasonable to describe policy as miniscript+type inference?
+00:04 <jeremyrubin> Is there an example of something you would want to do in miniscript that cannot be done in policy?
+00:04 <sipa> i think of miniscript as a framework for reasoning about scripts
+00:05 <sipa> which has some internal representation, including a textual form, so it can be embedded in descriptors
+00:05 <sipa> which is confusingly also called miniscript, but really should be called "descriptors" (as miniscript support is integrated)
+00:05 <sipa> s/as/after/
+00:06 <sipa> i think the policy compiler is just one example of what can be done with it, and not even the most important one
+00:06 <sipa> the fact that it allows signing arbitrary (miniscript compatible) scripts is so incredibly useful, i think
+00:07 <sipa> and that part doesn't need a compiler, or a concept of policies, or even a textual representation at all
+00:07 <jeremyrubin> Yes descriptors are great
+00:08 <jeremyrubin> I guess for context I have been trying to make a compiler that outputs miniscript stuff, and it seems like miniscript is too low level of an output format even for a compiler because I don't really care about wanting to figure out what wrapper expressions make an older clause compatible, I just want to plug it in.
+00:08 <jeremyrubin> The descriptor level is fine though.
+00:08 <sipa> you can probably compile to policy, and use an existing miniscript compiler to get descriptors out of it
+00:08 <jeremyrubin> Yeah
+00:09 <jeremyrubin> That's probably the correct thing to do
+00:09 <sipa> but the big difference between the two is that the policy -> descriptor compilation is not 1-to-1
+00:09 <sipa> a smarter compiler could come up with a better translation
+00:09 <jeremyrubin> Ah interesting, yes
+00:09 <sipa> also auxiliary information like probabilities of various branches affect the output
+00:09 <jeremyrubin> I have the same issue
+00:10 <sipa> so we needed an unambiguous representation that maps 1-to-1 with the scripts itself
+00:10 <jeremyrubin> But I think that per version these compilers should aim to be deterministic 
+00:10 <jeremyrubin> So you can at least re-generate contracts from seeds
+00:10 <sipa> i think it's better to have a decompiler that can match an existing script against an intended policy
+00:11 <jeremyrubin> I would agree if p2sh/segwit/taproot weren't a thing
+00:11 <jeremyrubin> that the compiled object is hashed up means reversing is not typically possible from address
+00:11 <sipa> nobody should ever try to do anything with addresses anyway
+00:12 <jeremyrubin> I agree, but I just meant generally
+00:12 <sipa> if you're participating, you'd be given a descriptor, or a PSBT, or some other encoding that conveys the actual scripts anyway
+00:12 <jeremyrubin> it is nice to be able to embed the compiler inside of a replicated state machine
+00:12 <jeremyrubin> One reason is because of cut-through for protocols, both parties can compile given the state delta for example
+00:12 <sipa> i don't think relying on reproducibility of the policy->descriptor form is a good idea; it's inherently limited, and doesn't compose well
+00:13 <sipa> but if you're given the descriptor form, you can analyse that it does what you want
+00:13 <jeremyrubin> I'll noodle on it. If it's truly bad should do what golang did with ranges
+00:13 <sipa> so store the descriptor form
+00:13 <jeremyrubin> I agree, but there are cases where "just store more data" isn't a great option
+00:14 <sipa> if you can store a policy, you can store its compilation :)
+00:14 <sipa> it's a small constant factor larger at worst
+00:15 <jeremyrubin> So this becomes an issue with CTV, where I can have a contract which expands to megabytes of stuff (but only ever a small amount on chain).
+00:15 <sipa> for example, in a composable scenario, you may have some parent policy, where you permit another party to fill in an arbitrary child policy (e.g. they may have a HW wallet 2-of-3 setup themselves, which you don't care about)... it's nice that they could compile a script with whatever they want substituted in, and then you as participant can check that its matches your "policy template", without needing 
+00:15 <jeremyrubin> And I much prefer to store the arguments (which could be small)
+00:15 <sipa> the exact same compiler
+00:16 <jeremyrubin> Yeah, I agree that that is cool.
+00:16 <sipa> i don't think policy vs descriptor will make much of a difference in storage costs
+00:16 <sipa> or some descriptor template
+00:17 <sipa> or a binary encoding of those
+00:20 <jeremyrubin> So one of the challenges I was having -- and I'm aware of your position on the PR for it -- is that understanding the C++ or Rust miniscript codebases is kinda rough. I was able to add CTV in a not huge amount of time to the Python implementation. Do you have any guidance on adding something like that to the C++?  Does https://github.com/sipa/miniscript/pull/33/files for example show all the locations I would basically need to 
+00:20 <jeremyrubin> add logic for it?
+00:21 <jeremyrubin> I implemented it as <H> OP_CTV OP_DROP and Vzfm
+00:22 <sipa> go through the codebase, and add it to all the big switch case statements :)
+00:23 <jeremyrubin> Do you have any opinions on what it should be named?
+00:23 <sipa> no     
+00:23 <sipa> i'm not sure CTV is even a good match for descriptors, as you know
+00:23 <sipa> though for signing logic it may be useful to have it integrated
+00:24 <jeremyrubin> Yeah. I'm aware. It's useful for signing logic, and we have a few options.
+00:24 <jeremyrubin> So I think you could add two types (for now)
+00:24 <jeremyrubin> txtmpl and txtmpl_h
+00:25 <jeremyrubin> The difference being that txtmpl stores the actual template transaction, whereas txtmpl_h stores just the hash
+00:25 <jeremyrubin> But they compile to the same thing
+00:26 <sipa> following the rest of miniscript's design, you should never have hashes without knowing what they expand to
+00:26 <jeremyrubin> hmm     
+00:26 <sipa> which is why there is no pk_h that takes a hash as argument
+00:26 <jeremyrubin> what about sha256(x)
+00:26 <sipa> because you wouldn't be able to spend it
+00:26 <jeremyrubin> is x the preimage or image
+00:26 <sipa> well there the preimage is considered the secret!
+00:26 <sipa> fair point
+00:27 <jeremyrubin> It's also hard because for CTV you already presuppose an external tx store
+00:27 <sipa> descriptors are designed to store everything someone might need to spend, except private material 
+00:27 <sipa> yes, that's why i think it's not a very good match
+00:27 <jeremyrubin> Because if my TX has outputs which expand to other CTV steps you need their descriptors too :/ 
+00:27 <jeremyrubin> Recursive descriptors?
+00:28 <jeremyrubin> In theory I can output the tx and then have descriptors-for-outputs
+00:28 <jeremyrubin> Then it would be conceptually cleaner
+00:29 <jeremyrubin> But I agree they may not be a great match, but it seems like the alternative (completely separate ecosystem and toolchain for ctv related things) isn't so great either
+00:29 <jeremyrubin> and you still need to put the CTV hashes inside your policies even if everything lives at another layer
+00:29 <sipa> i can't imagine that there will effectively be a pretty much separate ecosystem anyway
+00:29 <sipa> *won't
+00:29 <sipa> in descriptorland everything is nicely noninteractive
+00:30 <jeremyrubin> Hm?     
+00:30 <jeremyrubin> CTV is very noninteractive not sure I follow
+00:30 <sipa> i guess that's true
+00:30 <sipa> i shouldn't call it noninteractivity
+00:30 <jeremyrubin> that's why it works nicely, I can give you a program and then you can compile the thing and send it to me
+00:30 <jeremyrubin> And I can reverse it and check it complies 
+00:31 <jeremyrubin> But reversing more complex logic is hard so I just re-compile for that and check same output...
+00:32 <jeremyrubin> I think it's reasonable to layer it tho. Script descriptors continue to be per-tx only and then transaction level data should live at tx-descriptors level
+00:33 <sipa> right
+00:33 <jeremyrubin> That favors the txtmpl_h version even though it's a non-secret thing
+00:33 <shesek> does miniscript policy only allow to produce scripts that are encumbered by a public key? that is, no hashlock-encumbered-only "I want my bitcoins stolen by anyone seeing the tx before it confirms" transactions, or gifting bitcoins to a future miner with a timelock-only encumberment (a la the CSV-based fidelity bond scheme)?
+00:34 <sipa> miniscript supports hashlocks and timelocks
+00:34 <shesek> it seems that http://bitcoin.sipa.be/miniscript/ is not willing to accept policies that don't have some pk() that will necessarily be used, i.e. and(pk(a),after(3)) is working but or(pk(a),after(3)) (or just a plain after) is not
+00:34 <sipa> yes, you need a public key
+00:34 <sipa> otherwise the result is insecure
+00:35 <jeremyrubin> I think I can just add CTV to that list
+00:35 <sipa> it won't accept policies that permit spending without any public key
+00:35 <jeremyrubin> PK or CTV
+00:35 <jeremyrubin> shesek: that would solve that issue
+00:35 <shesek> for some cases "insecure" might be intended, like CSV fidelity bonds
+00:36 <sipa> shesek: there are too many edge cases to consider there
+00:36 <jeremyrubin> shesek: I agree it's a bit odd because some things (e.g., anchor outputs) you don't care who spends maybe
+00:36 <shesek> aka "proof of gifting to some random future miner"
+00:36 <shesek> but yes, okay, I see the rational, just wanted to understand if this was intentional
+00:36 * jeremyrubin is surprised nobody has paid fiedlity bonds to miners 150 years from now with 100x mining rewards
+00:36 <shesek> does rust-miniscript implement a similar limitation?
+00:37 <jeremyrubin> maybe makes sense to make it a flag  for safe mode or smth
+00:37 <shesek> btw, miniscript does accept these, its just the policy language that doesn't
+00:39 <jeremyrubin> Hmm     
+00:39 <shesek> so hmm, another question. I'm a bit confused about the notation for the hash fragments. do they always take a literal "H" as their argument, even if there are multiple of them? and later it matches the preimages according to the order?
+00:39 <jeremyrubin> sipa: what happens if you try to reverse them into policies from rust
+00:39 <jeremyrubin> rust: compile older(100)
+00:39 <sipa> policy and miniscript all support unsafe scripts
+00:39 <sipa> they just don't have all type properties you may want
+00:39 <jeremyrubin> c++: reverse(rust compile older(100))
+00:39 <sipa> the website is just a demonstration
+00:40 <jeremyrubin> BTW is the rust or c++ impl more "canonical"? I'm guessing c++?
+00:40 <sipa> that'll depend on who you ask, i'm sure :p
+00:40 * sipa obviously says the C++ on
+00:40 <sipa> shesek: the website is just a demonstration; it has some hacks to make it a bit easier to use
+00:41 <jeremyrubin> shesek: my understanding is that the order is correct on the hints?
+00:41 <sipa> the H thing is just convenience... we could add an H1 H2 H3...
+00:41 <jeremyrubin> Maybe I'm over indexing on how the python impl is
+00:41 <jeremyrubin> But you output a list of all satisfactions and they have some data you need to filter
+00:42 <jeremyrubin> e.g., the OLDER clauses should not have any witness elem
+00:42 <jeremyrubin> But the other things seem to be in correct order?
+00:42 <sipa> i don't know what you're talking about
+00:43 <jeremyrubin> Can I output a list of all the templates of possible witnesses?
+00:43 <sipa> if you implement that
+00:43 <jeremyrubin> Ah. It's implemented in the python so I thought it was something common
+00:43 <sipa> i don't think my C++ code has something like that, but it'd be easy to add
+00:44 <jeremyrubin> yeah my format presently is to generate all transactions with all possible witnesses as a big list 
+00:44 <jeremyrubin> And then I send that to my frontend client
+00:45 <jeremyrubin> Which then collapses them down to a single tx with multiple witnesses
+00:45 <sipa> that may be intractible
+00:45 <sipa> *intractable
+00:45 <jeremyrubin> all possible witness templates, ignoring malleability I guess
+00:45 <jeremyrubin> I guess it's kinda stupid but it works for now
+00:45 <shesek> sipa, so the H is just a website thing, not part of the miniscript syntax itself? can I see an example of using miniscript from cpp somewhere? ideally something that constructs a miniscript, identifies the hashes and and satisfies their preimage requirements
+00:46 <sipa> shesek: stop thinking of miniscript as a product :)
+00:46 <shesek> I'm also a bit confused about how pk() accepts a name. is that name something that you can later give a value for from the cpp api?
+00:46 <sipa> it's a framework to reason about scripts
+00:46 <sipa> if it doesn't do what you want, change it
+00:46 <jeremyrubin> shesek: I think you pass in hex
+00:46 <shesek> rust-miniscript appears to accept pubkeys directly in addition to names
+00:47 <sipa> it'll be integrated into various things, and they'll accept whatever makes sense there
+00:47 <shesek> sipa, its actually exactly what I'm doing :p
+00:47 <sipa> there is no "syntax" really, or only at an abstract level
+00:47 <sipa> even in the implementation
+00:47 <sipa> in the compiler, miniscript code is instantiated with string names as public key type
+00:47 <shesek> I'm writing a tiny language that compiles to miniscript, with support for variables to break down complex expressions, functions to extract reusable functionality, and infix operators for and/or
+00:48 <sipa> in signing logic, keys are hash160's
+00:48 <sipa> in descriptors, keys are descriptor key expressions
+00:48 <jeremyrubin> shesek: want to contribute to my language which does that :)
+00:48 <jeremyrubin> working on getting better miniscript support
+00:49 <jeremyrubin> probably has a lot of the things you want already
+00:49 <jeremyrubin> sipa: also happy to show you, but I figure you're busy -- if you come on saturday I'll be doing the VR meetup tho
+00:49 <sipa> yeah, sorry, already way too many things on my todo list :)
+00:49 * sipa should get back to them
+00:50 <shesek> jeremyrubin, well, I already have a semi working version :)
+00:51 <shesek> here's what that looks like, these currently compile (both examples are equivalent): https://gist.github.com/shesek/bb45b716520f462970153947463f0a9f
+00:51 <shesek> jeremyrubin, I would definitely be very interested to see what you're working 
+00:51 <jeremyrubin> Ah cool!
+00:52 <jeremyrubin> Yeah so my approach is much more simple, I just embed it as a DSL in python
+00:52 <jeremyrubin> So then all of the programming-y stuff can be handled as normal python functions
+00:52 <jeremyrubin> but the language is more oriented at the txn level
+00:53 <jeremyrubin> if you come to the VR meetup on sat (or youtube it) I'll give a presentation on how it works more fully
+00:53 <jeremyrubin> sipa: thanks for answering all my questions! 
+00:53 <shesek> I'm doing this with rust, using lalrpop for parsing, with a simple runtime and scoping system that I built
+00:56 <shesek> I'm considering naming this minis or minsc, anyone has any thoughts on what has a nicer ring to it?
+00:56 <jeremyrubin> i wouldn't name it as a prefix of miscript as that might be ambiguous for people 
+01:04 <shesek> sipa, I would love to hear what you think about this project, do you find this useful or unnecessary for the complexity level of typical miniscripts? are there any features that you'd like to see in higher level compile-to-miniscript languages? anything you would do differently compared to that example I posted?
+01:05 <sipa> shesek: i'm more interested in improving the low-level side of things
+01:06 <shesek> I see, alright
+01:06 <sipa> before there are useful projects that actually work with miniscript and things like generic scripts i don't think there is that much need for things on top
+01:06 <sipa> but i don't want to discourage you from going cool stuff!
+01:10 <shesek> you definitely won't, I'm having fun working on this regardless :-) its my first attempt at writing a small programming language that I can proclaim as "working" (abandoned a couple other attempts many years ago, not writing a parser from scratch this time helped)
+01:12 <shesek> not trying to make it python-like indentation-based and free of semicolons also simplified the parser a bunch
+01:22 <shesek> does anyone have any interesting, relatively complex miniscript examples to share?
+01:23 <jeremyrubin> Happy to generate plenty for you :) 
+01:24 <shesek> that would be great :-)
+01:26 <shesek> just looking for some examples to play with, try writing them in minis/minsc and see that they compile as expected, and maybe find some inspiration for other features that I could add to make things easier
+01:31 <jeremyrubin> Here's some random ones from some compiler output
+01:31 <jeremyrubin> https://gist.github.com/42e505b09775eb079cd0f81ab086c3e9
+01:31 <sipa> we have a grammar for generating random policies
+01:35 <sipa> hmm, i wonder where it went
+01:38 <shesek> jeremyrubin, thanks
+01:44 <shesek> how about some real-world use cases? maybe some vault scheme?
+02:34 <jeremyrubin> So I guess what's not obvious in these examples is that these are generated from vaults where I stubbed out the CTV's with signatures :) 
+02:37 <jeremyrubin> Let me make them more interesting by preserving locktimes
+02:41 <jeremyrubin> sipa: is it correct that after/older pass unadultered locktimes/sequences through?
+03:00 <jeremyrubin> shesek: preserved locktime data, this makes them more vault like https://gist.github.com/ca69c6d5ceb32e90323b29f7bc518fc0
+03:13 <sanket1729> jeremyrubin: We had a slight change in miniscript by introducing aliases. https://github.com/sipa/miniscript/pull/33 . 
+03:15 <jeremyrubin> sanket1729: maybe something you can help with; I'd like to just link against either the C++ or Rust lib in python
+03:16 <sanket1729> Sorry, I just installed sapio and did not look into details, so I am unsure what is it exactly that you require. 
+03:17 <sanket1729> Do you require a policy -> miniscript compiler? or Miniscript <-> bitcoin Script decoding/encoding?
+03:17 <jeremyrubin> Ah. 
+03:18 <jeremyrubin> So currently I'm using Miniscript, but should probably switch to Policy -> miniscript. Then would also want Miniscript <-> Bitcoin Script, but -> is more important for now
+03:21 <sanket1729> Awesome, I can help
+03:22 <jeremyrubin> I also need to add CTV to the compiler, but I think I know how to do that more or less
+03:24 <sanket1729> what's CTV? Some new op-code?
+03:24 <jeremyrubin> Yes, from BIP-119
+03:24 <jeremyrubin> It probably makes sense longer term to add a new type to the compiler that represents B-under-4-bytes for ctv. Can also do that but it's way more code.
+03:25 <jeremyrubin> Otherwise you do <H:32> CTV DROP so it implements Vz
+03:27 <sanket1729> B already has 4 bytes in it
+03:28 <sanket1729> it is the same for CSV/ CTLV. 
+03:28 <jeremyrubin> Yes CTV's arg is 32 bytes
+03:28 <sanket1729> Ah, I see
+03:28 <jeremyrubin> which means it can't implement B
+03:29 <jeremyrubin> So the thing to do would be to implement a new type which represents a dirty stack item that should be dropped I guess?
+03:29 <jeremyrubin> Or just drop it
+03:31 <sanket1729> Dropping it and making it Vz seems like the easiest way, though sometimes might result in a (sligtly) inefficient compilation. 
+03:31 <jeremyrubin> I don't think the complexity is worth it, but it would be nice to save the byte if there's a clean way of not requiring drop. But I think all types are guaranteed currently to be <= 4bytes?
+03:31 <jeremyrubin> yeah
+03:31 <jeremyrubin> I guess it needs to be dropped at *some* point unless it's the only thing
+03:33 <sanket1729> In some cases like for a v version of `or(CTV(hash), B_expr)`, we can take the verify outside. 
+03:33 <sanket1729> But yes, it can easily go complicated if we aim for optimal compilation 
+03:34 <jeremyrubin> yeah TBH the older/after not getting dropped is kinda weird
+03:34 <sanket1729> yes, in hindsight that added a lot complications to the compiler code. 
+03:34 <jeremyrubin> I don't really fully get why you'd ever want and_b(older(x), after(y))
+03:35 <jeremyrubin> And it seems like a bug that v:older(10) -> 10 CSV VERIFY and not 10 CSV DROP or something (altho both fine)
+03:36 <sanket1729> There are other scenarios where carrying out the verify outside is helpful. for example and(pk,or(pk,after(10))
+03:36 <jeremyrubin> because I don't even thing and_b(older(x), after(y)) is ever better than and_v(v:older(x), v:after(y))
+03:37 <sanket1729> in the second part of the and, you can take the verify outside. 
+03:38 <sanket1729> and_v(pk_k(A),or_i(after(10), pk(B)))
+03:38 <jeremyrubin> and(pk,or(pk,after(10)) -> and_v(pk, or_i(pk, after(10)) I think makes better code than the or_b version?
+03:40 <jeremyrubin> or maybe not? IF pk  checksigverify ELSE 10 after DROP END v.s. pk checksig 10 after BOOLOR VERIFY
+03:40 <jeremyrubin> I guess the benefit is that the or_b elides the drop?
+03:42 <jeremyrubin> that makes sense i guess
+03:43 <jeremyrubin> fg     
+03:43 <jeremyrubin> oops
+03:45 <sanket1729> At a high level, the benefit only kicks with when you can take the v: outside. or_i(v:B,v:B) to v:or_i(V,V). Similar to the `K` type where you can take the outside `c:` and apply to or(K,K). 
+03:47 <jeremyrubin> that makes sense
+04:57 <midnight> :-o  it *does* exist.
+04:57 * midnight sits down
+17:00 <jeremyrubin> So I'm working on some basic rust python bindings and have a quick question
+17:00 <jeremyrubin> sanket1729: What's the difference between different MiniscriptKey trait types?
+17:00 <jeremyrubin> E.g., String v.s. PublicKey
+17:01 <sipa> keys in miniscript are abstract
+17:02 <sipa> in the compiler they're just strings so they can be passed through from policy
+17:02 <sipa> but you can't derive actual scriptpubkeys with them
+17:02 <jeremyrubin> so with String it's an abstract ID
+17:03 <jeremyrubin> and with Bitcoin::PubKey it's a concrete key?
+17:05 <sipa> i assume so; i'm not familiar with the rust code
+17:06 <jeremyrubin> Fair. Is there a reason why the Rust semantic policy uses 20 byte keyhashes and the concrete policy uses full keys, but you can't use keyhashes?
+17:07 <jeremyrubin> sipa: sorry that these are rust questions :o 
+17:27 <midnight> argh there's no +o in here and the channel is unregistered
+17:27 <jeremyrubin> midnight: is there something you need to do with op?
+17:28 <midnight> not at all, no.
+17:28 <midnight> Just.. mentioning it in an open channel elsewhere will tend to get people joining it, and there's a few harassing criminals who might overhear and think they have a captive audience if they notice the channel is unreg'd.
+17:29 <sipa> we'd move elsewhere
+17:29 <sanket1729> Yes, bitcoin::PublicKey is the concrete key. 
+17:30 <sanket1729> Here is an example using the compiler. https://github.com/rust-bitcoin/rust-miniscript/blob/master/examples/htlc.rs
+17:39 <sanket1729> jeremyrubin: The mapping from policy to miniscript may change even between successive runs of the compiler. Does this affect your usage of the compiler?
+17:39 <sanket1729> Currently, the Miniscript compiler produces the most optimal compilation in terms of average satisfaction costs, but the compiler internal uses non-deterministic HashMap traversal, it might produce two different compilations of the same average satisfaction cost. So, it is not advised to rely on policy compiler producing the same results
+17:40 <sanket1729> Even the C++ and rust implementations may differ in actual miniscripts, but will have same average satisfaction costs. 
+19:21 <jeremyrubin> Yeah I will likely want to modify it to be deterministic
+19:21 <jeremyrubin> Or just cache the miniscript output
+19:22 <jeremyrubin> but ideally I don't want to do that 
+19:22 <jeremyrubin> I have a basic python binding setup which I'm now playing with :)
+19:25 <jeremyrubin> Does policy currently not have a native multisig?
+19:26 <jeremyrubin> It looks like Threshold only handles sub-policies and not native multisig
+19:27 <sipa> at the policy level those are identical
+19:27 <sipa> policy is the question "under which conditions can this be spent"; the choice of threshold vs OP_CHECKMULTISIG is a miniscript implementation choice
+19:28 <jeremyrubin> I'm just trying to find where at the miniscript level the optimized output is made
+19:28 <jeremyrubin> As in, it seems rust policy does not currently optimize this
+19:28 <sipa> you mean the policy to miniscript compiler?
+19:28 <jeremyrubin> Yeah
+19:29 <sipa> so there is no way to make it output multi(...) descriptors? that would be surprising
+19:29 <jeremyrubin> not sure maybe I'm looking in the wrong spot for it...
+19:30 <sipa> https://magicalbitcoin.org/repl/playground/ (which use rust-miniscript) produces thresh_m when i expect it to
+19:35 <jeremyrubin> Ah I am getting multisigs out, just the logic is in some other file for that
+19:37 <sipa> policies themselves have no concept of multisig
+19:41 <jeremyrubin> I understand the point you're making about policy compiler implementers having choice of compilation, but I don't think it's particularly useful to what I'm asking.
+19:43 <jeremyrubin> I'm trying to ask specific questions about the policy compilers that exist rather than the general policy language
+19:44 <jeremyrubin> My confusion on this point stems from a couple points
+19:44 <sipa> you're trying to treat the policy compiler as normative
+19:44 <jeremyrubin> if I want to do a multisig, I should do in *policy* thresh(2, pk(A), pk(B), pk(C))
+19:44 <sipa> yes     
+19:45 <jeremyrubin> This compiles to multi(2, A, B, C) in the concrete compiler
+19:45 <sipa> yes     
+19:45 <jeremyrubin> but in the Semantic one, we only have PKH
+19:46 <jeremyrubin> So does it end up compiling multi(2, pk_h(A), pk_h(B), pk_h(C)) (iirc, pk_h is the thing that extracts a pk from a pkh)
+19:46 <sipa> that makes no senze
+19:47 <sipa> i assume that PKH is just used as a pubkey key identifier
+19:47 <jeremyrubin>  /// Semantic policies store only hashes of keys to ensure that objects
+19:47 <jeremyrubin>  /// representing the same policy are lifted to the same `Semantic`,
+19:47 <jeremyrubin>  /// regardless of their choice of `pk` or `pk_h` nodes.
+19:47 <sipa> not as a way of representing pk_h scriptz
+19:47 <instagibbs> sipa, is your s key sometimes spitting out z?
+19:47 <sipa> phone typing
+19:47 <instagibbs> ah     
+19:48 <jeremyrubin> So you need to run some sort of key mapping before compiling with that version?
+19:48 <sipa> what do you mean?
+19:49 <sipa> i think semantic policies are just a way of comparing/analyzing scripts
+19:49 <sipa> not as a source for compilation
+19:49 <sipa> though sanket1729 andytoshi probablg know this better
+19:50 <jeremyrubin> I'm not really sure why I'd want that
+19:50 <jeremyrubin> if I can't compile scripts from it
+19:50 <jeremyrubin> Is it to load scripts generated by others?
+19:50 <sipa> i believe so
+19:51 <sipa> and i think that's also what you should be doing, instead of assuming deterministic compilation
+19:51 <jeremyrubin> Ah, so you could have a tightly defined concrete compiler which only inputs/outputs from our side
+19:51 <jeremyrubin> and then a loosely coupled input semantic compiler that should understand a bigger set of scripts, maybe from someone elses compiler
+19:52 <sipa> so you can work with arbitrary scripts, and just vefify that it does what you want it to do
+19:52 <jeremyrubin> sipa: I wish i could do that, but you'll have to beleive me for the time being that making that work (non deterministic compilation) would be a huge headache
+19:52 <sipa> then perhaps miniscript isn't really what you need :)
+19:53 <jeremyrubin> I don't see what's concretely wrong with having a normative/det compilation
+19:53 <jeremyrubin> Can you say what the issue is with that?
+19:53 <sipa> because i hope we'll improve the compiler!
+19:53 <sipa> and extend miniscript too, perhaps
+19:54 <sipa> *compilers
+19:54 <jeremyrubin> That would be fantastic! But it seems lofty to hope that will be backwards compatible.
+19:54 <sipa> and because there may be auxiliary information someone has that changes the optimal script, but doesn't fit in the currently accepted policy compiler
+19:54 <jeremyrubin> V.s. just versioning the compilers
+19:55 <sipa> why? i believe the c++ conpiler is already better in some cases than the rust one
+19:55 <sipa> for example, a thresh but with probabilities on the (combinations) of branches
+19:56 <jeremyrubin> OK I hereby declare that I am forking Miniscript to produce Miniscript normative. And the optimality condition for Miniscript normative is being able to be deterministic on request.
+19:56 <jeremyrubin> I think it's also good for testing
+19:56 <jeremyrubin> Input this seed --> get this output
+19:56 <sipa> the policy language can't express that, but it very well may affect what script is optimal
+19:57 <jeremyrubin> You're saying compilation can't be a pure function, which is untrue
+19:57 <sipa> i think that's silly because i think of the policy language and thr current compiler as a demo
+19:57 <sipa> not as the final thing to declare miniscript
+19:57 <sipa> the amazing thing with miniscript is being able to reason about arbitrary scripts that people give you, regardless of how they come up with them
+19:58 <jeremyrubin> Yes! And that property is useful even with deterministic compilation and I have some cool uses for that!
+19:58 <sipa> if you reduce all that to needing the policies they were compiled from you're massively restricting its possibilities
+19:59 <sipa> like... miniscript was designed exactly so that that wasn't needed
+19:59 <jeremyrubin> I see your point on that, but in this particular instance it isn't even nesc a peer to peer thing
+19:59 <jeremyrubin> It's literally I want to be able to re-generate the same contract multiple times and get the same thing
+19:59 <jeremyrubin> And not have to store all the data
+20:00 <sipa> ok, going to stop commenting
+20:00 <jeremyrubin> This is also important for being able to e.g. prove that something was compiled correctly
+20:02 <jeremyrubin> That's fair, I'm not trying to badger you on this. But Miniscript is great and does 99% of what I need! But I also would like the ability to get deterministic compilations out, and I think there are real uses for that.
+20:02 <jeremyrubin> we can just wait and see, maybe I'll implement something I think requires determinism and you'll have a clever way of not requiring it
+20:03 <sipa> i am scared of an ecosystem developing that relies on knowing policies in this exact quick and dirty policy language for everything, and a compiler that can't evolve because of it
+20:04 <sipa> my goal is eventual interoperability, and the layer at which things interact should be script/miniscript, not policies
+20:05 <jeremyrubin> That's fair. May I make a suggestion in that case? It would be good to have two Policy languages. Policy deterministic IR and policy optimizing. The issue and reason I am abandoning the miniscript layer is that while my own stack can output deterministic miniscript things, it ends up being really brittle with all of the type modifiers
+20:06 <jeremyrubin> Ran into a lot of challenge getting miniscripts as *compiler outputs* to compile because of getting proper wrapping of types and stuff
+20:07 <jeremyrubin> you can't just blindly wrap clauses top down, you need to modify them to be passed correctly, and that's more complicated
+20:07 <sipa> abstract policies get you the best of both world
+20:07 <sipa> people can use whatever concrete policies they want when building scripts, but you can verify them against an abstract language
+20:07 <jeremyrubin> Yes, that sounds fine. I'm just looking for a minimal concrete policy
+20:08 <jeremyrubin> And I can either end up re-implementing my own version of this which is deterministic 
+20:08 <jeremyrubin> or using one which is already written
+20:11 <sanket1729> jeremyrubin, it does have native multi-sig. Threshold with multiple public keys would be compiled to Check multisig if that is the optimal compilation. 
+20:29 <sanket1729> andytoshi: I do think we can change compiler to have BTree instead of HashMap so that we can atleast assure that across multiple runs of rust-miniscript compiler output would be the same
+21:31 <sanket1729> sipa: It looks like the c:pk(K) aliases to cc:pk_k(K) typechecks correctly when it should not. 

@@ -1,0 +1,138 @@
+16:30 <sipa> achow101: regarding the taproot psbt BIP: i found it surprising that the script tree is a map from control block to scripts, rather than the other way around (as what a signer needs is kind of the opposite)... it has benefits though, like permitting duplicate scripts to be represented naturally
+16:30 <sipa> is that the reason for doing it that way?
+16:30 <achow101> sipa: yes. the parser can flip it back the other way. we do this trick for the global xpub field too.
+16:35 <sipa> you may want to add that PSBT_IN_TAP_LEAF_SCRIPT is only needed for the leaves that a signer is expected to be able to sign with (and isn't necessarily the entire tree, though that may interfere with the ability to introspect the semantics)
+16:37 <achow101> I think andytoshi and sanket1729 have some comments on the (in)ability to introspect the entire tree.
+16:38 <sipa> if the expectation is going to be that the entire tree needs to be included in the PSBT, then we should use a different encoding - this one is super inefficient for large trees
+16:38 <andytoshi> sipa: i had that expectation ... but on further thought i don't think it's reasonable
+16:38 <andytoshi> you might sanely have a tree that has millions of branches
+16:38 <andytoshi> and then no matter what encoding you use
+16:38 <sipa> i don't think it's reasonable, and i don't think it's useful either, actually
+16:38 <sipa> PSBT is for signing, not for analyzing scripts
+16:39 <sipa> you should analyze the script before deciding to participate in it, not at signing time
+16:39 <andytoshi> true, but a year or so ago we were talking about PSBT as being a sort of descriptor encoding
+16:39 <andytoshi> and descriptors should have the whole tree
+16:39 <sipa> oh, i realized that doesn't work, because it lacks key derivation information
+16:39 <andytoshi> ah yeah good point
+16:39 <sipa> PSBT key derivation is for individual keys, not generic
+16:40 <andytoshi> right
+16:40 <andytoshi> ok, so i think i'm ok with this then..
+16:40 <achow101> sipa: with the PSBT_GLOBAL_XPUB, it can be generic
+16:40 <andytoshi> though sanket1729 also raised the point on a blockstream call that even if you don't expect to have the whole tree, you probably do want the ability to merge merkle paths somehow
+16:40 <andytoshi> for efficiency
+16:41 <andytoshi> achow101: i'm not sure i understand. can you encode a ranged descriptor with PSBT_GLOBAL_XPUB ?
+16:41 <andytoshi> do you need to put every key in the range, into the map?
+16:42 <achow101> andytoshi: with PSBT_GLOBAL_XPUB, it becomes possible to infer the ranged descriptor. The xpub provided is a parent xpub with its key origin info. so given a child key and its key origin, you can infer which xpub is its parent by prefix matching the key origin
+16:42 <sipa> you can't actually
+16:43 <sipa> because you don't know the key in the descriptor was ranged or not
+16:43 <sipa> +whether
+16:43 <sipa> but it's pretty close indeed
+16:44 <achow101> oh right
+16:44 <sipa> andytoshi: so even if we want to go in the direction of PSBT-as-binary-descriptor encoding, i do expect it'll have some peculiarities (at the very least... it can't contain signatures etc), so in that case, it could also add a "taproot tree must be complete" requirement in that context
+16:45 <andytoshi> sipa: yeah that makes sense to me
+16:45 <sipa> (i'm also not entirely convinced there is no need for not having the ability to specify hidden subtrees in descriptors actually - they obviously lose analyzability, but there may be reasonable use cases where that isn't an issue, and either privacy or performance reasons benefit from having hidden subtrees)
+16:47 <andytoshi> heh roconnor has been making that argument (and i suspcet he plans to write a ML post or something abuot it soon.>)
+16:48 <andytoshi> i think it might break APIs in rust-miniscript, or at least add a bunch more error paths where there currently aren't any
+16:48 <andytoshi> but i may be wrong about that, there is much left in rust-miniscript that is infallible
+16:48 <andytoshi> isn't much left*
+16:49 <roconnor> andytoshi: wants me to write a mailing post, but I don't plan to.  I thought it was always part of the tr descriptor plans, though rereviewing the github suggests that I may have been imagining those explicit plans.
+16:49 <sipa> yeah, i can see that; so far the descriptors in Bitcoin Core have had the distinction between fully analyzable ("IsSolvable"), and completely opaque (raw() and addr() descriptors, which are kind of second-class citizens)
+16:49 <sipa> and iirc rust-miniscript never supported the latter, which isn't unreasonable
+16:49 <andytoshi> rust-miniscript (so far) has entirely avoided supporting  the opaque ones
+16:49 <andytoshi> yeah
+16:49 <sipa> but with tr it does become perhaps reasonable to support partially-analyzable ones
+16:50 <andytoshi> yeah i think so
+16:50 <andytoshi> certainly it would be good to have some sort of descriptor-like structure that you could pull out of the blockchain
+16:50 <sipa> roconnor: i think i always thought of that as a possibility that never was decided one
+16:50 <sipa> *on
+16:50 <andytoshi> which currently is "a complete descriptor except all the keys are concretized"
+16:51 <roconnor> hidden branches is conceptually no different from hidden inner key.
+16:51 <andytoshi> hmmm that's an interesting observation
+16:51 <roconnor> hidden inner key is simply the taproot-optimized version of a hidden branch.
+16:53 <roconnor> for example, being a musig part owner of a taproot key doesn't imply control of the funds if the hidden inner key isn't known (to be a NUMS point or whatever).
+16:53 <andytoshi> true -- though we view that as an explicit security footgun and bip341 advises that you always make the hidden script be OP_RETURN if you aren't using it
+16:54 <andytoshi> (you can't make the inner key be NUMS without the outer key also being unspendable)
+16:54 <andytoshi> heh oh, and if miniscript doesn't support "0" as a script then this is as good a reason as any
+16:54 <andytoshi> to null out taproot paths
+16:56 <sipa> andytoshi: that's not actually what BIP341 says
+16:56 <sipa> (but it's morally equivalent)
+16:56 <sipa> it says tweaking as: Q = P + H_TapTweak(P)*G if the script tree is empty
+16:56 <sipa> as opposed to Q = P + H_TapTweak(P || merkle_root)*G
+16:58 <andytoshi> oh. i'm surprised i didn't know that, i had thought that i'd read through all of bip341 by now
+16:59 * andytoshi shame
+17:17 <sanket1729> So, taproot psbt the participants need to communicate previously on what scriptPath they are taking to sign the transaction. 
+17:17 <sanket1729> I was thinking it would be useful to collect as many signatures as possible, and see if you can do the key path and try all script paths to find the most efficient one
+17:18 <sipa> i think for nearly all PSBT uses, the number of scripts is going to be small enough that doing so isn't really a problem
+17:21 <sanket1729> Let's in a malicious counterparty psbt setting, attacker could reduce the feerate of transaction by broadcasting other branch. In the current psbt segwit specification, we can do the wosrt case fee estimate, but with taproot psbt we are losing that
+17:23 <sanket1729> Maybe we can request the entire complete descriptor as external data
+17:25 <sipa> or just refuse to sign when the data isn't present?
+17:25 <sipa> signers aren't obligated to sign when they don't have enough information to ascertain their criteria are met
+17:28 <sanket1729> Yes, makes sense. So, are we updating the BIP 1) to include a tree like structure in per input? Or 2) using the current proposal to provide multiple paths or 3) Recommend users that want the tree to provide the descriptor data as additional data that is not covered in psbt
+17:29 <sipa> my vote is for (2)
+17:29 <sipa> it's the simplest for unsophisticated signers
+17:30 <sipa> go over the scripts, see what you can sign, and construct an output by concatenating witness + control block + script, the latter two coming directly from the PSBT fields
+17:30 <achow101> are we anticipating that few updaters will provide all leaf scripts?
+17:30 <sipa> (and, due to the commitment structure, I believe this is even perfectly safe, even without verifying that the PSBT data matches the output)
+17:32 <sipa> achow101: maybe turn it around - i think anything working with descriptors (at least without wildly different additions to it than what exists) just isn't going to be able to work with giant trees in the first place
+17:33 <sipa> and if we're talking about things with maybe up to 10 branches, i don't think it all matters very much
+17:35 <sanket1729> If we go for 2) the current mapping is control-path -> leaf_version. I guess the expectation that witness_script field would contain the relevant script
+17:36 <achow101> sipa: but if we are expecting full trees, I would rather that we have a tree field
+17:36 <sipa> it's control_block -> {script, leaf_version}
+17:36 <achow101> sanket1729: it's leaf_version + script
+17:36 <sanket1729> sorry
+17:36 <sipa> sanket1729: the witness_script field is for P2WSH
+17:36 <sanket1729> Sorry, I misread
+17:37 <sipa> achow101: i think that'll make it a lot more complex for signers
+17:37 <sanket1729> It's optional right?
+17:37 <sipa> certainly encoding both the full tree and individual leafs is even worse than just either of them!
+17:37 <sipa> (in terms of encoding size...)
+17:39 <sipa> you can make everything optional, but it may create incompatibilities; e.g. signer X only looks at the full-tree field, updater Y only creates individual-leafs fields
+17:39 <sipa> so now if you want to create compatible software on either side, it really has to store/support both
+17:40 <sipa> so i'm strongly in favor of just having one of the two
+17:41 <achow101> agreed
+17:41 <sipa> and have a mild preference for individual leafs, because optimizing for the simple case makes sense here i think
+17:42 <roconnor> isn't that a reason to go with solution (1) , a tree-like structure with a single leaf revealed is the same as a merkle branch, and as you add more leaves you get a somewhat optimized structure, and if you add all the leaves you get the full tree structure?
+17:43 <sipa> it's still more complicated to use, as signers need to decode the tree encoding
+17:44 <roconnor> that is true.
+17:44 <sanket1729> I am leaning to 2) now, for simplicity reasons. Also agreed, that having two places to look for is not good idea
+17:45 <sanket1729> In the worst case for large n, that is log(n) times the space required? 
+17:45 <achow101> if signers are going to require full trees, I think it is reasonable to put the complexity burden on them as they are the ones asking for it
+17:45 <sipa> achow101: i think very few signers are going to require full trees
+17:46 <sipa> and those that do, will be more sophisticated ones
+17:48 <achow101> ok..
+17:48 <achow101> will rust-miniscript be requiring full trees?
+17:49 <sipa> if we'd want a tree structure, i have found that using a list of (depth, script) tuples in DFS order isn't too hard to work with
+17:49 <sipa> so i'm also not opposed to that
+17:49 <achow101> indeed, we do that (optionally) for outputs
+17:53 <sanket1729> It can work without full trees, for some features like worst case fee estimation will fail now because of hidden nodes. I think we will end up providing additional API that allows taking in a complete descriptor
+17:53 <sipa> sanket1729: actually, i don't think this is a problem
+17:53 <sipa> because the signatures commit to the leaf hash
+17:54 <sipa> so they aren't malleable across 
+17:56 <sanket1729> This is about the case where the counter party has signing power. or(path1, path2) I sign path1, but path2 with low fee rate is broadcasted first. Ideally while signing with path1, I want to sign such that `path2` could also be confirmed
+17:56 <achow101> At worst they could still use a duplicate leaf script that has a larger control block
+17:59 <sanket1729> where path1 and path2 are two different leafs. In settings like atomic swaps(non-trusted counter party), delaying a conformation can also be security issue. 
+17:59 <sipa> sanket1729: so what? the leaves are independent, so you signing or not has no impact on the ability for other parties to broadcast a spend with leaves you don't know about
+17:59 <roconnor> sipa: since leaf hashes are repeatable (TIL) I can create a taproot with the same leaf repeated at a much deeper depth, and malliate your signature onto the deeper version?
+18:00 <sipa> roconnor: ugh, yes
+18:00 <roconnor> I'd like to propose an ammendment to taproot ...
+18:00 <sipa> though you shouldn't have agreed to participate in such a scheme in the first place
+18:01 <roconnor> I don't know.  Normally speaking if I script says I can get access to funds after a specific time-lock, do I really care about the other branches?
+18:02 <roconnor> I don't know.  I don't really have a well thought out idea here.  I'll have to look at my notes to see if I have a concrete scenario.
+18:02 <sipa> yeah, i regret not committing to the depth of a leaf now
+18:04 <roconnor> I falsely beleive that the canonical order of branches somehow made leaves non-repeatable (or at worst identical).
+18:05 <sipa> we could propose an annex that says "spend only valid if leaf depth is X"
+18:05 <roconnor> not a terrible idea.  I think we had some general ideas regarding a max-weight annex item.
+18:06 <roconnor> that would maybe be more robust.
+18:06 <sipa> right, that's even better, and subsumes this
+18:06 <roconnor> probably something we want anyways.
+18:16 <roconnor> I guess we are stuck with general witness malleability for repeated scripts at the same depth?
+18:19 <sipa> could have an annex that commits to the entire branch, but at annoyingly high cost
+18:20 <roconnor> probably better to use a different pubkey version at that point.
+18:21 <sipa> in general i think concerns about malleability are something that matters at analysis time
+18:21 <sipa> at signing time, you really don't care about malleability anymore - you just want your money
+18:23 <sipa> but it is a downside that this now another complexity pushed onto such a malleability-analyzer
+20:43 <roconnor> what were the malleability preconditions for miniscript?  That pubkeys are not reused in the expression?
+20:48 <sipa> yeah; the analysis can't deal with that
+20:51 <achow101> why doesn't the sighash commit to the depth?
+20:52 <sipa> i think the answer is just nobody thought of that
+21:01 <andytoshi> yeah, i think we talked about committing to weight (or max weight), decided that this would put too much complexity on the signer, then didn't really revisit that design space

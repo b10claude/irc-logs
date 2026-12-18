@@ -1,0 +1,372 @@
+00:23 <bramc> Hey everybody
+00:23 <bramc> maaku, are you online?
+00:23 <maaku> yes?
+00:25 <bramc> Hey maaku, I've spent some more time thinking about patricia trees, and have some implementation questions/suggestions
+00:26 <phantomcircuit> bramc, please brain dump :P
+00:27 <bramc> The first is, how about leaving some extra space allocated in the leaves of the tree? That way when new stuff is added you don't have to do much reallocation, and you can in principle make the whole thing one flat sorted chunk of memory, which should be quite efficient compared to doing lots of memory allocation
+00:28 <maaku> bramc: sure but there's no need to hash that data, or transmit empty bytes over the network, so it's an implementation issue
+00:28 <maaku> (although I wonder why a leaf would grow, most applications e.g. UTXO shrink over time)
+00:29 <bramc> The second one is more vague. Your implementation seems to be base-256. Why not do binary, and cluster depth 8, thus making it an implementation issue rather than changing the format? There's also some interactions between that and the implementation suggestion I just made which I need to spend more time thinking about.
+00:29 <bramc> the utxo set grows and shrinks over time, if it remains about stable you never need to sweep through doing a realloc, so all the better.
+00:30 <bramc> clumping together layers of the tree seems like a good idea because it reduces memory lookups, which are likely to dominate performance
+00:31 <bramc> That gets into the question of what the size of near cache is on modern CPUs, which I don't actually know. It may be that base 256 is smaller than ideal.
+00:32 <bramc> All of these things are implementation questions. For the moment I'm assuming that the canonical data structure is a patricia root of the utxo set at the last block plus a patricia root of the delta made by just the current block.
+00:33 <bramc> The further batching of updates I brought up the other day I'm feeling lukewarm on, mostly because it's possible that most of the benefits to be had from it can be achieved via implementation tricks.
+00:36 <bramc> maaku, hopefully that isn't too much dump at once. I can discuss things one at a time
+00:37 <maaku> bramc: my implementation is binary
+00:37 <maaku> there are other base-256 implementations out there, are you looking at the righ tone?
+00:38 <bramc> maaku, I probably just misunderstood something you said about radix 256. Are you clumping things together to lower the number of memory lookups to walk the tree?
+00:38 <maaku> bramc: no, leveldb is handling that (although the current implementation is memory only)
+00:38 <maaku> but the insertion keys are ordered on disk (property of leveldb)
+00:39 <bramc> maaku, Oh it's my strong suspicion that a custom data structure could thrash leveldb's performance
+00:39 <bramc> Is leveldb's setup documented somewhere? I wouldn't want to reinvent its internal data structures if it's already doing it 'right'
+00:40 <maaku> In what way? The suggested implementation right now (again, the only existing one is memory-only) would be to have a separate leveldb entry for each node (leaf or inner), and the 'key' is the path to the node
+00:41 <maaku> so each node update is is one key/value update, plus O(log N) key/value updates as you propogate upwards
+00:41 <maaku> key/value update == database operation
+00:41 <bramc> I'm assuming that leveldb doesn't have maintenance of a patricia root integrated into its functionality. There could be a significant constant factor improvement by doing that right
+00:42 <maaku> I'm open to suggestions on how that can be done better.
+00:44 <bramc> Frequently time is dominated by memory lookups. Obviously the number of hashes to maintain the patricia root can't be changed, but if things are laid out properly then the number of memory lookups will be log(n)/8 instead of log(n)
+00:45 <bramc> Does leveldb provide key/value functionality, and you hack a tree on top of that?
+00:46 <bramc> leveldb also isn't using the fact that hashes are fixed length
+00:47 <bramc> And it doesn't have support for batch inserts and reads either
+00:53 <bramc> Maybe the thing for me to do is finish my thoughts and hack together a protoype. If I do it will be in Python and slow but easy to port to C.
+00:55 <CodeShark> why do people like to use python so much for prototyping? I mean, I understand it's a fairly regular language with pretty clear syntax...but anything you build will have to be eventually ported if you want to build anything decent :p
+00:56 <CodeShark> I guess it's ok for apps that don't require much performance nor tight systems integration
+00:56 <bramc> maaku, Does your implementation store intermediate nodes of the patricia tree as truncated bitfields?
+00:57 <belcher> CodeShark eventually the prototype becomes the main program
+00:57 <belcher> before you know it you're stuck with python
+00:57 <bramc> CodeShark It's great when you're trying to get something up and running and are still experimenting. If you write in a simple style it's easy to port later, and you'll get to that point much quicker for not having had to deal with C in the interim.
+00:58 <gmaxwell> see also p2pool. :(
+01:00 <CodeShark> bramc: regarding leveldb, it is probably a good idea to not depend on any particular storage engine
+01:00 <bramc> At my day job we've ported a decent size codebase from python to C. It isn't any different than the sorts of software engineering discipline you need to keep a legacy codebase from looking like bloated spaghetti
+01:02 <CodeShark> wasn't part of the reason C++ was created to avoid having to do this kind of thing? :)
+01:04 <bramc> CodeShark True about the code dependency. Thankfully patricia trees are a very well defined format with hardly any weird edge cases unless there are bugs.
+01:06 <bramc> Anything I write will be structured as a somewhat general purpose key/value store with the added features of maintained patricia root, batch updates and reads, defense against an attacker shoving everything into one section of the tree, and background maintenance
+01:06 <bramc> That's actually a fairly long list of features. Yes I have ideas for all of them.
+01:07 <bramc> Hey rusty, I was just babbling about the stuff we were discussing via email
+01:07 <rusty> bramc: I better grab more coffee then :)
+01:08 <bramc> Actually it won't be a key/value store, it will be a secure hash store
+01:08 <bramc> aka a set :-)
+01:08 <CodeShark> bramc: are you looking to write a storage engine optimized for this?
+01:09 <bramc> CodeShark Yes that's the idea
+01:13 <CodeShark> it sounds like it could be a pretty useful thing to have generally :)
+01:13 <CodeShark> UTXO stuff just being one application
+01:15 <bramc> Yeah I'll need to keep the feature set under control to avoid going down the rabbit hole with it though. It's a more-that-a-weekend project to begin with.
+01:19 <bramc> Basic API should include batch insert, batch read, and get patricia root. Later there should be batch get paths to patricia root.
+01:19 <bramc> And, uh, whatever else is involved in fixed storage size nodes
+01:20 <bramc> I'll probably break semantic boundaries a bit and make it not support items above a megabyte or so, because those can't be in the blockchain.
+01:21 <bramc> Maybe that restriction will be my contribution to the implicit semantics of bitcoin :-)
+01:21 <CodeShark> hah
+01:22 <CodeShark> what about support for pruning?
+01:22 <bramc> Oh, right, there's batch delete as well
+01:23 <CodeShark> I'm thinking also partial trees
+01:23 <bramc> And calls for 'do background maintenance stuff now'
+01:23 <bramc> Not sure what you mean by that
+01:24 <CodeShark> nodes that don't necessarily store the entire utxo
+01:24 <CodeShark> updates would require specifying the complete branch
+01:24 <bramc> That falls under the general category of 'Not part of MVP'
+01:24 <CodeShark> heh, ok :)
+01:26 <bramc> I'm coming up with lots of implementation details, some of which I alluded to earlier, all of which it's probably a lot easier for me to explain by way of implementation.
+01:29 <bramc> But the basics of the API are: 'do batch insert/delete', 'batch read', 'get root', and 'do background maintenance stuff'
+01:29 <CodeShark> merging trees could be treated as a batch insert, I suppose
+01:30 <bramc> Yes I'm assuming that merging trees is just merging in a small tree and is a regular batch insert
+01:31 <bramc> Or a bunch of smaller batch inserts. Should work fine as long as the items being inserted are all grouped into sorted order
+01:31 <CodeShark> right
+01:32 <bramc> I'll be a little lazy about defense against an attacker intentionally clustering inserts in the first version. That can be done well, but I'll just do it okay, the amount which comes with letting maintenance operations be done in the background.
+01:33 <CodeShark> you mean stuff like using HMAC(key, nonce) instead of just key?
+01:33 <gmaxwell> Other concerns are that you must be able to efficiently undo state ... and also efficiently support fetching against an old version if you are to support hotstarting off a copy of this data fetched over the network.
+01:34 <gmaxwell> bramc: if the data is keyed on transaction hashes, then clustering is protected by the difficulty of partial preimage attacks on the hash.
+01:35 <CodeShark> partial preimage attacks can be made even more difficult :)
+01:35 <CodeShark> but perhaps it's not necessary
+01:36 <bramc> gmaxwell, That offers some degree of protection, but annoying attacks are still possible
+01:37 <bramc> gmaxwell, Interesting point about rolling back. The obvious approach is to allow indefinite rollbacks, and make it so that roll forwards of pre-stored things don't waste. That doesn't prune though
+01:37 <gmaxwell> bramc: not sure about that. at least when we anaylized this before we found the amount of unbalancing you could cause was basically negligible.
+01:38 <bramc> gmaxwell, I'm happy to pretend the attacks don't work for now :-)
+01:38 <CodeShark> as long as all attackers unbalance in uniformly distributed random directions we're totally fine ;)
+01:39 <bramc> gmaxwell, My inclination for rolling back is to assume that it will be handled as forward operations - to switch what branch you're on you remove the blocks you're rolling back and insert the new ones, all as forwards operations
+01:40 <gmaxwell> yea, the reorg cases isn't that big a deal as it can be handled basically as bitcoin core currently does, and thats okay.
+01:40 <gmaxwell> Though the download case seems much harder to handle efficiently.
+01:41 <CodeShark> not sure I follow, gmaxwell - are you talking about receiving the stuff out of order?
+01:42 <bramc> gmaxwell, The hope is that the data structure is so efficient that verifying the patricia tree root for every block on download is no big deal
+01:43 <CodeShark> oh, you mean being able to validate the deltas
+01:44 <gmaxwell> I mean, you've not got this verified root thing, and you'd like to startup some kind of client using only 'SPV history security'. So that would involve you downloading the current state, checking it against the root, and continuing forward. (probably not quite current, actually, but say 300 blocks back)
+01:44 <gmaxwell> Great. now ... you're downloading this multiple gigabyte dataset, you'd probably like to fetch it concurrently from multiple peers.. and it's likely going to take you more than 10 minutes to download.
+01:45 <gmaxwell> So the network is going to keep moving.
+01:45 <CodeShark> how big is the UTXO right now?
+01:45 <gmaxwell> so what, you expect your peers to do an enormously expensive reorg back to where you want to fetch from... and then stay stuck there until you're done?  Or ... well what? there are lots of ways to address this, but all seem to be awful expensive for the servers.
+01:46 <gmaxwell> CodeShark: roughly a gigabyte on disk. About 4 when 'uncompressed' into the in memory data structures.
+01:46 <rusty> CodeShark 33.5M txs.  statoshi.info/dashboard/db/unspaent-transaction-output-set
+01:46 <gmaxwell> (encoding on disk is way over optimized. :) )
+01:46 <CodeShark> hmm, yeah...it's quite likely a new block is mined before you're done downloading that :)
+01:47 <rusty> s/txs/txouts/
+01:47 <CodeShark> could we perhaps have separate subbranches for each of block mod some number?
+01:48 <gmaxwell> CodeShark: perhaps, but to just copy is awful resource costly.
+01:50 <CodeShark> if you go back just a few blocks on initial download you can make it highly unlikely that it gets reorged out...and then it's just a matter of applying the remaining deltas. And after sync you can always go backwards into the history to validate it to increase your security
+01:53 <gmaxwell> CodeShark: in terms of security model, it's much better to take a pretty good leap back there. The reason is that doing a day or two of sync is no big deal. (if you're so slow that this is a problem you have no hope of keeping up).. and it really changes the security assumptions.
+01:54 <gmaxwell> Since at 100 block reorgs or so is where all bitcoin's incentive/security properties start falling apart. (basically the gap between SPV and full security closes for 'sufficiently large' reorgs)
+01:54 <CodeShark> 100 because of maturity?
+01:54 <CodeShark> or some other reason?
+01:55 <bramc> gmaxwell, I'm not sure what your complaint is. The utxo commitment is just a new field in blocks. It adds nothing to the load of nodes serving data to a new node.
+01:56 <gmaxwell> bramc: I'm talking about a specific way of using the commitment.
+01:56 <CodeShark> bramc: I think we're talking about a different sync model
+01:56 <gmaxwell> CodeShark: yea, because of maturity.
+01:56 <CodeShark> where we sync to utxo directly
+01:57 <bramc> gmaxwell, I understand your point about massive reorgs. For now I'm gonna punt.
+01:57 <CodeShark> in this sync model, you just download block headers and utxo
+01:58 <bramc> Oh right. hmm
+01:58 <bramc> If you wish to start a new download which is pruned to a particular point, then you do need to download the utxo tree of a particular node in the past
+02:00 <bramc> There's an inherent tradeoff of whether you want to actually keep around all the old utxo roots or not.
+02:00 <CodeShark> you go k blocks in the past, download the utxo from that point and ignore more recent stuff until you've got it, then you apply a delta for each block since, then you can optionally go backwards from that block to increase security
+02:01 <CodeShark> gmaxwell suggests k should be >= 100
+02:01 <bramc> It helps to have standardized points people work off of, like every 1000 blocks or so there's one which you're willing to serve utxo tree info for directly, and it's the same intervals for all peers.
+02:08 <CodeShark> yes, that could even be efficiently sharded
+02:12 <gmaxwell> sure, Agreed, but ... gonna keep a full copy of the last one of those? high overhead!
+02:14 <maaku> <bramc> maaku, Does your implementation store intermediate nodes of the patricia tree as truncated bitfields?
+02:14 <maaku> yes.
+02:15 <bramc> maaku, Ah in that case memory lookups can be dramatically improved using a custom data structure
+02:15 <bramc> It's a little silly having a tree on top of a key/value store on top of a tree
+02:18 <gmaxwell> ideally avoiding the (n log(n)) log (n log(n)) overheads.
+02:20 <maaku> bramc: I'm not sure what you mean by "tree on top of a key/value store on top of a tree"
+02:20 <maaku> it's the same tree
+02:21 <bramc> maaku, Sort of. If you're optimizing for memory lookups you lay things out a bit differently.
+02:21 <maaku> I don't want to rain on anyone's parade, but it's not obvious to me that anything more than a small constaint is gained by a custom db / custom data structure
+02:21 <CodeShark> he's talking about what happens if you use something like leveldb as your storage engine
+02:22 <gmaxwell> maaku: small constants like ... 2?
+02:22 <maaku> gmaxwell: or smaller
+02:22 <gmaxwell> IMO halving costs in a normative datastructure is not insignificant.  In particular you don't want to flub the normative part so that an efficient representation isn't possible.
+02:22 <maaku> indexed key/value stores like leveldb are balanced trees internally
+02:23 <maaku> and leveldb does have the batch update & snapshotting modes required
+02:23 <CodeShark> I'd also rather let someone else handle the low-level storage optimization stuff...but if bramc wants to do it, I'm all for it ;)
+02:24 <maaku> gmaxwell: the patricia trie spec I coded up is independent of data store. it's just the specificaiton for hashing nodes, and the ultraprune-like efficient network/disk format
+02:24 <maaku> but how the tree is actually stored and indexed is not constrained
+02:25 <CodeShark> maaku: I'm also a fan of using abstract models for this...but I think bramc actually enjoys this kind of work ;)
+02:26 <gmaxwell> maaku: and leveldb's performance is already seemingly problematic for bitcoin core. (and drove ripple to go create its own thing)
+02:27 <maaku> CodeShark: sure, but at the end of the day a significant performance boost would be required to justify maintaining a new db + the review work that would be required (this is consensus code!)
+02:27 <maaku> vs. using leveldb (alredy part of consensus, and externally maintained)
+02:27 <gmaxwell> maaku: yes sure and maybe it's not initially deployed that way. But see my comment above about normative data structures.
+02:28 <gmaxwell> maaku: and already problematic without additional overheads.
+02:28 <maaku> gmaxwell: I'm not sure I understand your above statement
+02:29 <maaku> I think we are talking about the name normative data structure, just different storage methodologies
+02:30 <maaku> this was, for example, the primary reason why I went from radix-256 (Alan's proposal) to radix-2 -- you can store a radix-2 as radix-256 by serializing 8 levels together on disk, but not vice versa
+02:33 <maaku> anyway bramc I hope we can work together on defining a patricia trie spec for root calculation / hash structure and network relay format irregardless of storage methodology
+02:33 <maaku> there's no reason the canonical representation for hashing purposes, or the compact encoding for p2p purposes need to be complicated by storage concerns
+02:33 <bramc> maaku, My intention right now is to make a set data structure which can spit out patricia tree roots. I can easily make the output conform to whatever your spec uses
+02:34 <maaku> ok cool.
+02:34 <bramc> maaku, Yes that radix-2 vs. radix-256 thing is one of the things I was babbling about before.
+02:35 <maaku> my primary concern is seeing if there are further optimizations of the patricia trie structure (reducing hash compressions rounds, reducing proof sizes, etc.)
+02:35 <bramc> You can batch up operations. That saves you some calculation.
+02:36 <bramc> I don't think there's much of anything you can do to the patricia format though. It's pretty basic. We both like the idea of making the big root be a block behind, but that doesn't change it's format any
+02:36 <bramc> For a delta you need a way to represent deletion, of course.
+02:36 <gmaxwell> maaku: "there's no reason" -- ... if the hashing structure is one that inhibits an efficient storage implimentation that would be a very good reason.  Perhaps in reality no such concern exists, but I don't think we know that without at least trying to design efficient storage... even if we don't use it.
+02:40 <maaku> sure ok. well the first place to start is requirements. my own assumptions are that the two metrics to minimize are: (1) network serialization size of proofs, (2) number of compression rounds for validation of a proof
+02:41 <maaku> and in a somewhat more distant third (doesn't take precidence over the other two), (3) fewest constraints on implementation
+02:42 <bramc> maaku, That's totally dominated by it being radix-2. There isn't much to be added short of making things be deltas off periodic checkpoints, which I'll want to revisit later but first things first.
+02:42 <gmaxwell> Hm. I don't understand the rational for (2).  One off proof checking would be pretty rare, and the cost of the proof will be dominated by network bandwidth.
+02:45 <bramc> When you're sending paths to root in bulk a nontrivial amount of bandwidth can be saved by trimming duplicates.
+02:45 <CodeShark> just send a partial tree
+02:47 <gmaxwell> bramc: sure, the filtered block stuff in bitcoin core does this.
+02:47 <gmaxwell> (for block membership proofs)
+02:48 <maaku> gmaxwell: SPV mode
+02:48 <maaku> hardware wallets
+02:48 <maaku> etc.
+02:49 <gmaxwell> maaku: right, but consider! you're talking about multiple kilobytes of proof per txin. 2x the hashing will be negligible to dealing with all that extra data in almost all applications.
+02:49 <rusty> bramc: the only interesting case is where you have to provide two neighbor nodes for purposes of non-existence proof.
+02:49 <maaku> gmaxwell: yeah sure, for an actual computer. I don't want to overconstraint hardware or power requirements though
+02:50 <maaku> oh, also I've only considered solutions that have the possibility for stateless updates (not the best term... being able to calculate the new root using only the delta)
+02:52 <gmaxwell> rusty: depending on the commitment structure a prefix tree may not need to adjcent branches to show non-existance.
+02:52 <gmaxwell> e.g. if the immediate node above shows the span internally.
+02:53 <CodeShark> that would almost always be the case
+02:53 <gmaxwell> CodeShark: not sure? I vaguely recall that property was not very compatible with stateless updates.
+02:54 <gmaxwell> but I could be wrong.
+02:54 <maaku> CodeShark: it's not the case for the structure I developed
+02:54 <CodeShark> ok
+02:54 <gmaxwell> but if you really did expect to be mostly doing non-existance proofs, there are commitment structures that are more efficient on average, at least.
+02:54 <maaku> so yeah, that's an area of research I would appreciate work on -- what's the minimal tradeoffs for adding that capability?
+02:55 <rusty> gmaxwell: true, I was thinking simple bit-based patricia trie.  But yes, proving a different leaf with same prefix as node N proves that N isn't there.
+02:56 <rusty> gmaxwell: with a delta scheme, you may end up frequently proving "it was in base, but not in any delta", right?
+02:56 <maaku> gmaxwell: what you're suggesting could be summarized as min-max commitments in the inerior nodes, correct?
+02:56 <gmaxwell> maaku: Yes.
+02:57 <gmaxwell> It might be useful to make a directory of query types, tie them to applications.. and then we can speak about how efficient different structures are for different offered query loads.
+02:57 <maaku> i think that could be stateless so long as the min-max hashes aren't themselves pruned, but you're trading off compression rounds
+02:57 <CodeShark> good idea, gmaxwell
+02:57 <maaku> yeah it really depends on applications. e.g. for UTXO committments I would expect mostly existence proofs. non-existence proofs are chiefly for fraud proofs (I think?), which you need to support but are presumably rare
+02:57 <maaku> but there are other applications...
+02:58 <maaku> for an address [sic] index you'd expect more frequent non-existence proofs
+02:59 <maaku> Also on the topic of commitments, if anyone wants to contribute something Really Usefull, we definately are in need of an infinite-regress merkle mountain range C library
+02:59 <CodeShark> I started working on one in C++
+02:59 <CodeShark> what do you mean by infinite-regress?
+03:00 <maaku> In MMR as defined by petertodd, you use a regular merkle tree for bagging the peaks. In infinite-regress you use an MMR for the peaks
+03:01 <maaku> (and then MMR for the peaks of the peaks, MMR again for the peaks of the peaks of the peaks, ... until you have just one hash left)
+03:01 <CodeShark> ah, so a nested MMR
+03:01 <maaku> yeah
+03:01 <maaku> only really provides benefit when log N is large, but for things like STXO sets or block headers that grow forever, that minor optimization gives noticable benefit
+03:01 <CodeShark> why is that really useful?
+03:02 <maaku> rusty did some compact SPV proof analysis last year, and infinite/nested MMR was *much* better than the competition (something like 2x? I'd have to grep the logs)
+03:03 <CodeShark> so only a constant factor?
+03:04 <CodeShark> I guess it does make a difference when log N is large...but presumably log N still grows more slowly than moore's law and nielsen's law (hopefully) :)
+03:04 <maaku> no that was sloppy of me; with the data sets we were using (meant to be representative of the bitcoin block chain circa 12mo ago) it was of that order
+03:05 <CodeShark> I'm also concerned about complexity of implementations
+03:06 <maaku> CodeShark: as am I; rusty had some other designs that were (imho) hacky e.g. fixed size batching with parameters determined by experiment
+03:07 <maaku> nested MMR has the benefit of beating them *and* being a relatively straight forward algorithm
+03:07 <maaku> hence the need for a write-once, use-everywhere C library
+03:07 <CodeShark> if I understand correctly, the main benefit to MMR is shorter proofs for more recent txos...or is there something else to it?
+03:09 <maaku> shorter proofs to the right-side of the tree
+03:09 <CodeShark> yes...but don't you lose key indexing?
+03:09 <maaku> it's a purposefully unbalanced data structure, for use cases where access patterns are typically unbalanced
+03:10 <CodeShark> or do you need to re "unbalance" it on insertions?
+03:12 <CodeShark> i.e. if you have to perform a lot of insertions in the middle of the structure it doesn't seem particularly efficient
+03:12 <CodeShark> it's efficient when inserting always on the right
+03:12 <maaku> CodeShark: it is only easy to add to the right
+03:12 <CodeShark> right - but then the leaves are always sorted by order of insertion
+03:12 <gmaxwell> very efficient. but updating elsewhere isn't worse than updating in a search tree.
+03:12 <CodeShark> and you need a separate index
+03:13 <gmaxwell> but indeed you do, though that can be a non-normative datastructure for many purposes.
+03:14 <maaku> gmaxwell: hrm. I think you might need access to the full dataset to insert elsewhere than the right-side
+03:14 <gmaxwell> insert requires rebalacing but _update_ is as cheap as lookup.
+03:14 <CodeShark> only if you have the full structure
+03:14 <CodeShark> or?
+03:14 <gmaxwell> No.
+03:14 <maaku> gmaxwell: right, correct
+03:15 <gmaxwell> so e.g. when PT is talking about STXO he assumes you show membership and use the same proof also to update to mark the output spent.
+03:15 <CodeShark> ok, right
+03:15 <maaku> insert/delete requires N/2, update is log N (avg)
+03:16 <gmaxwell> I suspect there is a way to without much cost support a 'lumpy' mmr that can be cheaply insert/remove but with an unbalancing cost.
+03:17 <CodeShark> perhaps I'm missing something but I'm not entirely convinced of the benefits...and it seems to be substantially more complex than patricia trees
+03:17 <gmaxwell> it's just you cannot use incrementally optimal self-balancing structures without having to have random access to all the data. :(
+03:17 <gmaxwell> CodeShark: its substantially less complex in fact.
+03:17 <CodeShark> howso?
+03:17 <CodeShark> you mean for the verifier? or the prover?
+03:18 <gmaxwell> it's just an insertion ordered tree. whoppie. .. with a little bit of special handling on insertion to deal with the unbalanced leading edge.  For everyone.
+03:18 <gmaxwell> but it makes for different cost tradeoffs.
+03:19 <CodeShark> insertions on the right are less complex - I'll give you that :p
+03:20 <CodeShark> just about all other operations are more complex
+03:21 <gmaxwell> someone shows membership to you.. thats simpler. certantly not more complex.. it's exactly like checking membership of a transaction in a block.
+03:22 <gmaxwell> fradulent spends, you have blocks commit to the indexes their inputs are at, and then you just show whats actually at that index.
+03:22 <CodeShark> for very specific use cases I can see it having some benefits...but it seems extremely limiting in that once you go outside those narrow use cases it seems ugly. patricia trees seem to be decent for all cases
+03:23 <gmaxwell> CodeShark: I am skeptical. I initially thought that and then found when I went through it I was wrong on every count.
+03:24 <gmaxwell> All the cases I came up with the proofs ended up smaller, almost half the size. The software not more complex to describe. And the one thing I really thought it would do poorly is handle pruning and then sipa simulated it on the bitcoin history and found it pruned about as well.
+03:24 <maaku> CodeShark: MMR to me seems strictly more useful on average that patricia tries ... but there are some cases (e.g. utxo) where patricia tries work better
+03:25 <CodeShark> so you maintain a separate index of the leaves?
+03:26 <maaku> CodeShark: can you expand on the use case you are imagining, for which you would require the index?
+03:26 <CodeShark> query for a specific txo
+03:27 <gmaxwell> [OT] is there some metapackage in debian for "no really, I actually want to write software on this host"? having to install automake / libtool etc one at a time is obnoxious, I'm surprised they're not in build-essential
+03:31 <maaku> CodeShark: the assumption with the MMR based proposals is that is pushed off onto the wallet
+03:32 <CodeShark> gmaxwell: echo 'alias iwanttowritesoftware="apt-get build-essential automake libtool"' >> ~/.bash_profile; source ~/.bash_profile; iwanttowritesoftware :p
+03:33 <CodeShark> maaku: yes, understood...but that assumption (while not necessarily a bad idea) seems limiting
+03:34 <CodeShark> i.e. you might want to outsource proving
+03:34 <gmaxwell> it doesn't need to be pushed off to the wallet, but it can be. Or to a third party index provider.
+03:36 <CodeShark> it also seems like it would complicate sharding or other such things
+03:36 <CodeShark> dunno - a factor of 2 doesn't fully convince me
+03:37 <CodeShark> longer individual proofs - but seems more complex for full synching
+03:37 <CodeShark> err, less complex
+03:37 <CodeShark> using patricia trees
+03:39 <CodeShark> gives us far more flexibility architecturally
+03:39 <gmaxwell> I think thats mistaken.
+03:39 <bramc> Don't proofs of not there in patricia just boil down to showing two neighboring leaves?
+03:39 <CodeShark> yes, bramc
+03:40 <gmaxwell> CodeShark: in working through this before, I started in your position and then came to the conclusion that for each of the query classes I could enumerate the STXO style approach was more flexable. And it allowed some very powerful offloading that I couldn't see how to do otherwise.
+03:40 <gmaxwell> e.g. designs where no host in the world had the full state and it worked fine.
+03:41 <gmaxwell> I'm not asking you to take my word for it, just have an open mind.
+03:41 <CodeShark> I need to see it to believe it
+03:42 <gmaxwell> Uncertanty around pruning was the main concern I had with it after working it all through.
+03:42 <bramc> gmaxwell, What use case are you thinking of for mmr?
+03:42 <CodeShark> can you elaborate on that, gmaxwell?
+03:43 <gmaxwell> Also, careful that you don't confuse goals with mechenisms. Like... _why_ do you want a non-existance proof?  To show a block is fradulent? But that doesn't actually need a non-existance proof, the block can just instead specify which indexes its spending.
+03:44 <gmaxwell> CodeShark: STXO design doesn't ever 'remove' entries, it just updates them to mark them as spent (e.g. replaces them with a constant value spent token.) So you can prune the tree.  This sounds inherently less efficient, but it turns out that "log X" is essential no worse than some constant, in the physical universe... so the fact that the tree is a bit bigger hardly matters.
+03:45 <CodeShark> STXO vs UTXO seems like a separate issue of patricia tree vs. MMR tree
+03:46 <gmaxwell> MMR doesn't make sense with utxo because the common operations there are random insertions and removals which are not efficient for MMR.
+03:47 <CodeShark> yes, I get that - in fact, I've even implemented it
+03:47 <CodeShark> but you could still have STXO with a patricia tree
+03:47 <gmaxwell> STXO the common operations are appending (ultra efficient, works proofless) and a lookup+update.
+03:47 <gmaxwell> you could. but the operations STXO does are exactly those which are ultraefficient for MMR.
+03:49 <CodeShark> and you need a separate index for arbitrary structure queries
+03:49 <gmaxwell> But who is you?
+03:49 <gmaxwell> A full node needs no such index.
+03:49 <gmaxwell> A miner needs no such index.
+03:49 <CodeShark> a prover needs the index
+03:49 <CodeShark> unless it's the sender
+03:49 <gmaxwell> A wallet does, but only for the coins that it can spend.
+03:49 <CodeShark> the only use case where the prover doesn't need the index is when the prover is the sender - but that seems rather restrictive
+03:50 <gmaxwell> and then you can relay the offsets along with the transactions.
+03:50 <CodeShark> I'm thinking about, i.e., synching two instances of the same wallet
+03:50 <gmaxwell> and you can even ask a third party to provide them. So you have many options: have a index yourself. Okay. Then you can relay along the offsets on any tx you see so indexless nodes can find them.
+03:51 <gmaxwell> Or you can have a partial index, with an arbritary sharding of your choice.. including "coins I can spend"
+03:51 <bramc> I still don't understand what stxo/mmr is being considered for
+03:51 <CodeShark> also, what happens when the recipient is not online at the time the transaction is sent? does the sender outsource delivery?
+03:52 <gmaxwell> CodeShark: no different than bitcoin?
+03:52 <CodeShark> so all these proofs would be relayed continuously all the time?
+03:52 <gmaxwell> (I mean if there is no one storing recent blocks at all then you have an issue there-- but the point is that you can choose any degree in between what bitcoin has not and everyone is stateless)
+03:52 <CodeShark> I suppose with something like lightning we can really begin to talk about outsourcing delivery
+03:53 <CodeShark> but with the current flood model it doesn't seem to make much sense
+03:54 <gmaxwell> CodeShark: I don't agree? I mean you can keep recent blocks (like with pruning we won't go below 288 in bitcoin core) and then after that if you've been offline a wallet has to go find an archive node to tell them about transactions of theirs.
+03:57 <gmaxwell> and by archive I don't mean complete,... I mean perhaps it just needs one with 2016 blocks back.. or it knows it gave out keys hashing to X,Y,Z lately so needs archives specializing in those keyspaces.
+03:57 <gmaxwell> Or it's a foobar-script wallet and talks to an archive that indexes only scriptpubkeys of that particular kind, and so on.
+03:57 <gmaxwell> the indexing is non-normative with STXO+MMR so you're not fixed on a single commited way of making indexes.
+03:58 <gmaxwell> maybe you have shared nodes that index every Nth block and you go gather from them when you sync back up. ::shrugs::
+04:00 <CodeShark> dunno - introducing substantial asymmetry for the sake of at most a halving of proof sizes that can be delivered directly to recipients (i.e. via lightning) doesn't sound very appealing...but I'll continue to keep an open mind :)
+04:00 <gmaxwell> well it's not just halving the proof size, it also renders it independant of the indexing structure.
+04:02 <CodeShark> where would that be beneficial?
+04:02 <bramc> oh, stxo = spent transaction outputs
+04:02 <CodeShark> yes
+04:03 <gmaxwell> well I just described. you can have every system in the world be almost completely stateless. (just a small near constant amount of state, plus recent history for reorgs) ... plus then whatever information that is 'interesting' to them via whatever scheme you'd like to dream up, now or in the future.
+04:03 <bramc> what's the benefit of mmr over patricia for stxo?
+04:04 <CodeShark> that's what we're discussing, bramc
+04:04 <bramc> Yeah I'm not following. Is it that the mmr has less update costs?
+04:04 <gmaxwell> 20:47 < gmaxwell> STXO the common operations are appending (ultra efficient, works proofless) and a lookup+update.
+04:04 <gmaxwell> 20:47 < gmaxwell> you could. but the operations STXO does are exactly those which are ultraefficient for MMR.
+04:05 <CodeShark> the main benefit seems to be that as long as we're only performing append operations we only need to store the root hash
+04:05 <CodeShark> and each object appended requires only a short proof
+04:05 <gmaxwell> if you have the leading edge of the mmr already then each append is proofless.
+04:05 <bramc> Is there any way to prove something isn't there in mmr?
+04:06 <gmaxwell> bramc:  At least in the context of block fraud you can eliminate the need for non-membership proofs by requiring any claim of membership at least provide the offset (which is free).
+04:07 <bramc> gmaxwell, I'm not sure what you just said
+04:07 <bramc> I understand that patricia is taking on significant costs for the sake of keeping everything sorted
+04:07 <gmaxwell> Sorting is overkill. Consider: you're sorting on meaningless hashes. "How doees this make sense" :P
+04:08 <CodeShark> but then you need to sort anyhow for indexing
+04:08 <bramc> Well there's a reason to keep the utxo set sorted
+04:08 <gmaxwell> We'd like to show non-membership to prove a block or transaction is fradulent... right? so just have the block or transaction give the 32bit or 64bit or whatever index for the position of the thing they claim is a member in the insertion ordered comitted list.
+04:09 <gmaxwell> Proof of non-membership is simply showing whats actually at that offset.
+04:09 <bramc> define 'fraudulent'. Double-spent? meaningless?
+04:09 <gmaxwell> Doublespent, meaningless, never have existed in the first place.
+04:10 <gmaxwell> You make every input claim what offset it consumes. The thing its consuming is either there .. or it's not (because it was spent, or because it was never there in the first place)
+04:10 <bramc> Ah, now I understand what the requirement is
+04:11 <MRL-Relay> [tacotime] well... but you do need the data structure to be stable on insertion/deletion
+04:11 <bramc> Yes for stxo mmr makes a lot more sense because of the lack of sorting requirement because you don't need to prove stuff isn't there.
+04:11 <gmaxwell> You never delete. And you only append not insert.
+04:11 <gmaxwell> To spend a coin you update it and replace it with a fixed constant spent flag.
+04:12 <MRL-Relay> [tacotime] What about reorganizations?
+04:12 <gmaxwell> [tacotime]: for any of these schemes reorgs are handled by external magic (rollback logs)
+04:12 <MRL-Relay> [tacotime] oh, i see.
+04:12 <gmaxwell> e.g. what bitcoin does for the UTXO set.
+04:14 <MRL-Relay> [tacotime] yeah, that's how btcd always handled reorgs too. but i figured that for something like that you'd have to the reverse of all changes, so you'd have to keep a log of all altered paths in the tree for each block i guess.
+04:15 <gmaxwell> really it's just a log of any destroyed data, plus the updates themselves is sufficient.
+04:17 <CodeShark> how would you do initial sync of a full validator node using mmr+stxo?
+04:17 <CodeShark> (without having to download the entire blockchain)
+04:18 <gmaxwell> with full security? well the only option for that is downloading all the blocks so you mean with SPV security?
+04:18 <CodeShark> let's not call it SPV security :p
+04:18 <CodeShark> let's say recent history security - i.e. the last 1000 blocks
+04:18 <CodeShark> + PoW
+04:19 <gmaxwell> Sure. you get the root for t-1000 and then start fetching blocks along with their update proofs from nodes that have those full blocks.
+04:21 <CodeShark> ok, so then the key insight is that we're actually committing to the position of each output in each block
+04:21 <CodeShark> explicitly
+04:21 <gmaxwell> yes.
+04:21 <CodeShark> why didn't you start off with that? :)
+04:22 <gmaxwell> Assumed background knoweldge. Sorry.
+04:23 <gmaxwell> now to be fair, I'm somewhat selling you a sweet song here. There are complications. Stateless nodes like I described are dependant on needing membership proofs for all inputs. Thats less bandwidth efficient than sending a whole utxo set at some point.
+04:24 <gmaxwell> you could instead just fetch the whole pruned state too, however.
+04:24 <gmaxwell> though since the number of entries is all history instead of utxo it will be somewhat larger. (not as much as you think, because of pruning)
+04:24 <gmaxwell> but in the worst case it's much larger.
+04:25 <gmaxwell> e.g. if the network manages to spend every other output though all the history just to screw with you.
+04:28 <gmaxwell> I CAN FINALLY GO HOME!
+04:28 * gmaxwell vanishes
+04:28 <CodeShark> lol
+04:32 <bramc> I think for my MVP I'm going to make it a set of hashes and not store the things they're hashes of
+04:42 <gmaxwell> anyways, once you work through the overheads enough to see how what I was just describing is not all roses, the next set of ideas is the dual structure where you have a fixed size utxo of recent history and then evict things from it into an STXO history.. and indeed, at that point you end up with something that is more complex than a plain huge patrticia tree.
+04:43 <CodeShark> we could also commit to backreferences using a patricia tree to allow for stateless validation...but specifying paths requires a bit more than just an offset
+04:43 <gmaxwell> but you get savings in two ways-- you keep short lifetime outputs out of the STXO logN ... and you get really small proofs for them too.
+04:47 <bramc> gmaxwell, That's similar to my proposal to having big patricia trees which only get updated at set times and working off a delta from it
+04:48 <gmaxwell> bramc: I hadn't made that connection before you'd mentioned your thing just because the motivations were different.
+04:48 <gmaxwell> (e.g. I just never considered the IO cost implications of the split scheme)
+04:49 <gmaxwell> since stxo is insertion ordered it doesn't have any huge mandatory IO cost implications by itself. One of the selling points of that class of schemes.
+04:56 <gmaxwell> [OT] latest pictures of pluto are awesome: http://www.nasa.gov/sites/default/files/thumbnails/image/crop_p_color2_enhanced_release.png ... the things you can do with 2000 bits per second. :P
+04:59 <CodeShark> thinking about these commitment schemes hurt my brain too much...let's talk about...BIGGER BLOCKS! (ducks)

@@ -1,0 +1,489 @@
+01:13:02 <super3> asked this in wizards too, but does anyone have stats on the average bitcoin transaction size?
+01:13:31 <gmaxwell> super3: why don't you go measure it yourself? then you could control for or exclude things according to your interests.
+01:14:53 <super3> hmm that would be a fun project
+01:15:06 <super3> gmaxwell: do you recommend and tools or existing libs to make that easy?
+01:15:13 <super3> any*
+01:16:19 <gmaxwell> super3: I mean, it's a shell script oneliner... or use pybitcoinlib.
+01:16:43 <super3> wait. i could just take the blockchain size divided by the # of transactions right?
+01:16:49 <sipa>  BLOCK=300000; ./bitcoin-cli getblock $(./bitcoin-cli getblockhash $BLOCK) >/tmp/a; echo $(fgrep size </tmp/a | cut -d ':' -f 2 | cut -d ',' -f 1) / $(fgrep '      ' </tmp/a | wc -l) | bc -ql
+01:17:37 <sipa> seems around 500-600 bytes
+01:18:30 <super3> ok, that give some validity to the wiki page
+02:06:49 <cfields> sipa: around?
+02:22:40 <cfields> sipa: just fyi: I'm very happy for reviews, but it's not cleaned up yet.. just stuff piled on as I solve problems. So i imagine it's probably pretty rough to read.
+02:23:01 <cfields> I think i've pretty much crossed everything off wrt deps now though, so the cleanup is up next
+05:05:46 <jgarzik> It is disappointing there appears to be no high speed way to get a "linearized" (per linearize.py) list of block hashes.
+05:05:50 <jgarzik> via RPC
+05:05:58 <jgarzik> need a getblockheaders RPC
+05:06:44 <Belxjander> Heya jgarzik
+05:06:56 <Belxjander> jgarzik: I'm looking again at the bitcoin-qt core code...
+05:08:59 <gmaxwell> jgarzik: iirc getblockhash at least got caching so it's only slow due to jsonrpc overhead.
+05:09:35 <Belxjander> gmaxwell: is there any particular location with an array or list of the RPC function call set?
+05:10:05 <jcorgan> rpcserver.cpp
+05:53:11 <jgarzik> gmaxwell, good point
+06:29:43 <wumpus> at least use  batching to request a whole slew at once
+06:31:15 <wumpus> seems the current linearize.py doesn't do that
+07:25:24 <Questionin> Is there a discussion anywhere that explains the decision to make transaction values go from an input to an output as a discrete quantity (completely spending the entire input and returning it as change). Rather than simply summing or subtracting the total value and storing the aggregate in the address?
+07:26:32 <dsnrk> it's easier to scale with outputs.
+07:27:10 <Questionin> dsnrk: Not sure I follow.
+07:28:09 <dsnrk> well with an output you can use a pruned merkle tree to prove an output is in a particular block with no trust.
+07:28:19 <gmaxwell> Questionin: the notion of an address as an "account" is pretty inconsistent with how the system works. There are no addresses, per se, in the backend— a scriptPubKey sets up conditions which much be satisfied to spend a coin. In the original vision of the system every single coin would have a distinct scriptPubkey.  Beyond preserving privacy, this design permits compact (log() scaling) proofs for payments being processed so light ...
+07:28:26 <gmaxwell> ... clients can reliably track what they can spend. It also permits validating systems to efficiently track working data in a way that is robust with respect to reorginization.
+07:28:52 <gmaxwell> Questionin: consider what happens if you have a very simple balanced based system.   Say you pay me.  You have coins remaining.  Now I rebroadcast your payment.  Oops, you've now paid me twice.
+07:29:33 <dsnrk> not all transactions involve addresses at all either, some have scripts which don't fit into the "balance" model at all.
+07:29:39 <gmaxwell> Preventing this requires anti-replay tokens, but the straightforward way of implementing them requires a reciever of coins to be shown a non-existance proof for a replay token in a set of already existing tokens that grows forever and cannot be forgotten.
+07:30:34 <gmaxwell> Then also consider cases like,  I pay alice, and I pay bob. Both are unconfirmed. Alice becomes mad that the payment hasn't gone through and asks me to reissue with more fees.  I do, but alice-reissue and the payment to alice goes through, and bob's cant because there isn't adequate balance left.
+07:32:03 <gmaxwell> Resolving these issues, controlled conflicts and anti-replay, results in a system which is isomorphic to one which just tracks coins instead of balances in the first place... I suppose we could instead imagine a whole new language to explain what it already does in those terms... but we're still left with the design that really expects every scriptPubKey to be unique.
+07:33:51 <gmaxwell> dsnrk: yes, thats true— though you could just 'widen' your concept of an address and say that an 'address' is the complete scriptPubkey.  E.g. A coin that can be spent by (A&&B)||C||D   is part of the "(A&&B)||C||D" balance not the A, B, C, or D ones.
+07:34:39 <dsnrk> gmaxwell: I'm not even sure most people realise this is even a feature of bitcoin at all. the blockchain.info teaching is that every output has an address.
+07:35:22 <Belxjander> gmaxwell: any particular place to start for wallet specific data and functions?
+07:36:14 <gmaxwell> dsnrk: along with the broken notion that transactions have 'from's too.. alas.. I've had good luck picking transactions like https://blockchain.info/tx/54fabd73f1d20c980a0686bf0035078e07f69c58437e4d586fb29aa0bee9814f and challenging those folks to tell me where it came 'from'.
+07:36:39 <gmaxwell> Belxjander: wallet.h / wallet.cpp?
+07:37:11 <Belxjander> I was more thinking "which object?" instead of file...
+07:37:25 <Belxjander> but I'll do what I can in trying to decipher what is actually going on
+07:38:14 <Questionin> gmaxwell: I can see how a replay attack is a problem, but if the whole balance is spent amongst two outputs (one for the original sender and the recipient). So long as all parties have the whole blockchain. I don't see totaling the values to be of an issue (each individual transaction can always be deduced by subtracting the current from the last).
+07:39:09 <dsnrk> Questionin: you can't really make the assumption that all parties have the block chain. bitcoin is designed to not need that at all for SPV clients.
+07:39:21 <gmaxwell> "So long as all parties have the whole blockchain" — You don't see a problem there?  You don't need the whole blockchain to run a wallet today, in fact you don't even need the whole blockchain to fully validate new blocks.
+07:39:39 <Questionin> gmaxwell: And that's a beautiful thing.
+07:40:14 <gmaxwell> Questionin: and yes, if you always the whole balance then you close off some of the problems— but you've just accomplished something that looks very much like the current design. :)
+07:40:31 <gmaxwell> (except because the current design guarentees it, we can do validation with very small amounts of state)
+07:41:23 <Questionin> Say a person has a lightweight client. Is there ever a chance a person can't send from an input that they might otherwise have, but if they had the full balance tracked they could?
+07:41:51 <gmaxwell> I don't follow your question.
+07:43:06 <Belxjander> Questionin: actually that won't happen as inputs can be used various ways for any given transaction to be "correct" without enforcing the use of the tracked balance instead of a comparison of the whole input vs an output and outputs allowing partials to sum for completion afaik
+07:43:12 <gmaxwell> Questionin: okay, I've read it a few times and I think you're asking— can a lightweight client be mistaken about what it can spend?
+07:43:29 <Questionin> I'm saying since bitcoin tracks each coin as a "thing." If I have a lightweight client and my client doesn't see my full history because it doesn't have the full blockchain. In a model where the full the balance is tracked. Then I would be able to spend that unit.
+07:43:31 <gmaxwell> Or more specifically, can it think it can spend less than it really can.
+07:44:12 <gmaxwell> Questionin: depends on the nature of your lightweight client. A lightweight client can observe the whole history, but only remeber things relevent to it— all the original lightweight clients worked this way.
+07:44:35 <gmaxwell> (not having to store everything else is still an pretty big improvement)
+07:45:21 <gmaxwell> Some modern existing lightweight wallets, like electrum query some publically accessible systems and could have some of their coins concealed from them, however. So they just wouldn't know they could spend those.
+07:46:48 <Luke-Jr> Questionin: addresses should only ever be used once ever, so this problem is imaginary ;)
+07:46:50 <gmaxwell> Some people have wanted to include special scriptPubKey indexed utxo commitments in blocks to make those kinds of lookups provable too... personally I think the added cost for verifying nodes isn't worth it, especially since wallets could query multiple peers and if all peers they could find wanted to DOS attack them, they could no matter what techniques were in use.
+07:47:03 <Questionin> Luke-Jr: =) I like the way you think.
+07:47:12 <gmaxwell> Luke-Jr: well not quite imaginary! I could just conceal a complete payment from, say, an electrum wallet.
+07:47:29 <gmaxwell> (though you're pretty likely to notice that!)
+07:47:34 <Questionin> gmaxwell: It's an interesting thing to think about.
+07:47:48 <Questionin> gmaxwell: At first my reaction was negative towards an aggregate.
+07:47:56 <Questionin> But I can see some uses.
+07:48:03 <gmaxwell> Questionin: an aggregate doesn't solve this.
+07:48:03 <dsnrk> wonder if Electrum makes a local cache of UTXO and diffs it with the remote server.
+07:48:14 <Luke-Jr> gmaxwell: I think we mean different problems :p
+07:48:45 <gmaxwell> dsnrk: hm? no it just tracks its own inputs.
+07:49:14 <dsnrk> gmaxwell: of it's wallets UTXO I mean. checking to see if any outputs don't get returned by a server that did before.
+07:49:33 <dsnrk> ie, basic censorship detection.
+07:49:47 <gmaxwell> dsnrk: really these queries should be made PIR, which would also make them censor proof... but AFAIK no one is working on that.
+07:49:59 <jcorgan> PIR?
+07:50:21 <dsnrk> good gives me Portland International Raceway, which can't be right.
+07:50:25 <dsnrk> *google
+07:50:39 <gmaxwell> http://en.wikipedia.org/wiki/Private_information_retrieval
+07:50:50 <dsnrk> oh, bloom filters?
+07:50:55 <gmaxwell> f-no.
+07:51:30 <gmaxwell> (or more practically, http://percy.sourceforge.net/ which is a realistic implementation of the underlying primitives)
+07:51:41 <dsnrk> doesn't a lossy bloom filter achieve that to some degree? if you set the filter too small you get junk back too.
+07:52:21 <dsnrk> looks like I've some reading to do.
+07:52:32 <gmaxwell> dsnrk: no, because you have no control at over the leakage amount, and it's almost always so leaky that if a single query doesn't deanonymize you, two or three over time do. :(
+07:52:38 * jcorgan adds yet another gmaxwell topic to his queue of "things to go off and research when you want to avoid real work" :)
+07:53:59 <gmaxwell> PIR is fun, information theoretic PIR is practical— but requires an assumption of n servers that won't conspire against you. (computational PIR requires so much cpu on the server its usually cheaper to just send the whole database).
+07:54:13 <dsnrk> gmaxwell: you could build your filter from say, the first 500 keys of a BIP32 wallet and then the filter would be for all intents totally static. still easy to work out what's mess and what's not though, all of the ones you're interested in would probably interact as change addresses, versus ones which never merge being the chaff.
+07:55:18 <dsnrk> issue is even with perfect PIR, you've still got to broadcast transactions- which shows off what your addresses are anyway.
+07:56:35 <gmaxwell> dsnrk: but thats not inherently linking in the way that incoming payment lookups are, because the sends are rare events, while you need to poll or constantly scan on the incoming side.
+07:57:14 <dsnrk> true.
+07:57:34 <dsnrk> wonder how many of the electrum nodes are "evil" ones logging every request. you'd expect at least one of them is.
+07:58:43 <dsnrk> short of being blockchain.info that's the cheapest way I can think of to expose large numbers of people's addresses.
+08:05:25 <Belxjander> Would it be legitimate for a node implimenation to use any DB backend of choice as long as the clients and network facing connectivity was unchanged?
+08:05:41 <Belxjander> and only node local storage was affected where an "export" tool was also available for the same?
+08:07:48 <gmaxwell> Belxjander: if you're asking these questions you're probably not ready to make a node implementation... but if its externally invisible it doesn't matter. But there isn't a guarentee that the blockchain database implementation isn't leaking through a bit, and a node that falls out of consensus is a very sad node indeed.
+08:09:40 <Belxjander> gmaxwell: I'm more trying to just work through concept for building a node then adding a wallet on top...and connecting to ASIC mining hardware later if I can see a practical way for each step
+08:10:15 <Belxjander> but right now I have no sense of what practical steps are needed to just get the blockchain locally stored and accessible for anything at this point
+08:16:55 <stonecoldpat> gmaxwell: im looking at your wizardary transaction, it still requires a signature from a specified public key right? (pubkey is in the scriptpubkey) - so argubly that is still from a bitcoin address (just need to hash it up), its the same (needing more than just a signature) as needing a sig + pre-image of hash approach used in your coinswap protocol
+08:18:15 <gmaxwell> stonecoldpat: nah, it's not really a public key  (I mean, I found that txout randomly on the blockchain, and solved it)
+08:18:25 <gmaxwell> stonecoldpat: obviously there are also txouts with no public keys at all.
+08:20:15 <gmaxwell> if thats causing a mental hangup for you: https://blockchain.info/tx/4f1433d6433d3ce8a877519ba9ddc310dbee96dba939aca0dbef0176a3563436
+08:21:14 <dsnrk> that's weird. Insight thinks that output is uncomfirmed (what).
+08:30:14 <stonecoldpat> thats very weird, initially i assumed OP_DROP would drop the rest of the script, but it would drop 04678afd04678afd from the stack, and then hash 04678afd04678a, but 04678afd04678a != sha256(894eeb82f9a851f5d1cb1be3249f58bc8d259963832c5e7474a76f7a859ee95c), the internet has beat me today
+08:31:50 <gmaxwell> stonecoldpat: stack machine, never used a RPN calculator?
+08:31:58 <gmaxwell> the operations are always operating on the stack.
+08:32:06 <gmaxwell> never on the tape
+08:34:17 <stonecoldpat> gmaxwell: i haven't (an area I need to practice for sure), I was using https://en.bitcoin.it/wiki/Script#Standard_Transaction_to_Bitcoin_address_.28pay-to-pubkey-hash.29 as reference
+08:35:15 <stonecoldpat> so you consider scriptsig the tape, and scriptpubkey the stack?
+08:36:42 <gmaxwell> no, both are tapes. the stack exists only during execution.
+08:37:15 <dsnrk> stonecoldpat: this shows it quite well. the stack is on the left, execution follows down the table through each operation. http://webbtc.com/script/5d445ddf7cad4bb79bb49e2c3695a1b73c7be3283ec87f2c454270b41418f41a:0
+08:37:22 <gmaxwell> the stack starts empty, step through the script sig tape and perform every action it specifies, updating the stack as you go, then the scriptpubkey.
+08:37:37 <gmaxwell> dsnrk: pft, cheater. :P
+08:46:11 <stonecoldpat> dsnrk: +1 for that link, being bookmarked, very nice.
+08:48:10 <stonecoldpat> gmaxwell: i understand how that transaction works now thanks guys :)
+09:54:44 <petertod1> sipa: yeah, separate eval was a hardfork due to the concatenation issue. i found thst issue a few months ago and posted it in -wizards (or was it -dev?)
+09:55:12 <petertod1> theymos: link to the stack overflow thing? i wonder if they beat me too it
+12:09:26 <zigz> hi
+12:09:30 <zigz> what does keystore.cpp do?
+12:11:23 <zigz> and alert.cpp
+12:11:35 <zigz> is there proper documentation somewhere for this?
+12:21:16 <sipa> zigz: keystore defines an interface (and some implementations) for something that stores key
+12:21:33 <sipa> zigz: so that script can depend on that interface, instead of needing to depend on the entire wallet code
+12:21:54 <sipa> alert.cpp deals with alerts
+14:10:27 <michagogo> ;;seen jgarzik
+14:10:28 <gribble> jgarzik was last seen in #bitcoin-dev 8 hours, 17 minutes, and 15 seconds ago: <jgarzik> gmaxwell, good point
+14:11:10 <michagogo> Was cbe39a38526a6c17619d02cc697b80ebfd57203b PR'd?
+14:11:43 <michagogo> Looks like it was merged in a715a643bcda579c324b2c1d2dac449a320951c9
+14:12:09 <michagogo> ;;seen home_jg
+14:12:09 <gribble> home_jg was last seen in #bitcoin-dev 2 days, 21 hours, 9 minutes, and 3 seconds ago: <home_jg> jcorgan, +1 re discovering zmq port.  please don't add it to "getinfo" kitchen sink though.  I think there is a "getnetworkinfo" or somesuch.
+14:13:48 <michagogo> home_jg: ping?
+14:15:30 <home_jg> michagogo, da?
+14:15:46 <michagogo> jgarzik: ^
+14:16:13 <michagogo> Was cbe39a38526a6c17619d02cc697b80ebfd57203b PR'd? I see you merging it with commit a715a643bcda579c324b2c1d2dac449a320951c9
+14:16:31 <michagogo> Also, it seems you forgot to make it optional at configure-time
+14:16:35 <jgarzik> michagogo, yes #4332
+14:16:43 <jgarzik> michagogo, no, not forgotten
+14:16:54 <michagogo> hm?
+14:17:17 <jgarzik> michagogo, intentional.  that's a wrong practice to add --enable-just-one-prog for every tiny util or prog.
+14:17:41 <michagogo> ...we have --with-cli
+14:17:45 <michagogo> Is that not comparable?
+14:17:53 <jgarzik> michagogo, that needs to go
+14:18:17 <michagogo> Why?
+14:18:18 <zigz> <sipa> alert.cpp deals with alerts
+14:18:21 <jgarzik> michagogo, further, the logic must not be "is there an existing feature like this?"  for that leads to blind additions.
+14:18:26 <zigz> i thought as much
+14:18:31 <jgarzik> michagogo, the logic must be, "are there users that need this?"
+14:18:35 <michagogo> What if someone wants one and not the other?
+14:18:37 <jgarzik> answer: not really.  maybe 1.
+14:18:52 <jgarzik> michagogo, who cares?   they can cp or rm as they need.
+14:19:03 <zigz> sipa: https://en.bitcoin.it/wiki/Bitcoin_Alert is about an android app
+14:19:16 <michagogo> jgarzik: is it always compiled, or is it compiled iff one of the other things is compiled?
+14:19:16 <jgarzik> michagogo, the vast majority of builders build everything, then pick what to package.
+14:19:20 <zigz> sipa: i assume alert.cpp is something else, but what?
+14:19:28 <jgarzik> michagogo, always compiled
+14:19:41 <michagogo> hm
+14:20:14 <kinlo> zigz: https://en.bitcoin.it/wiki/Alerts
+14:32:23 <jgarzik> About to update blockchain torrent.  Anybody know of a good HTTP tracker or two?  I only have UDP trackers listed.
+14:33:29 <michagogo> jgarzik: which blocks are you adding?
+14:33:37 <wumpus> michagogo: they could do make <executablename>
+14:33:51 <jgarzik> michagogo, up to 313,000
+14:34:07 <wumpus> michagogo: we do need to keep a way to enable/disable the large units, such as the qt gui
+14:34:15 <jgarzik> wumpus, +1
+14:35:02 <wumpus> something could be said for always building the tests
+14:35:07 <jgarzik> michagogo, I tend to update the torrent to almost-latest block, usually tip-288 or somesuch.
+14:35:48 <hearn> jgarzik: how do you think the torrent will compare to headers-first sync? it seems with headers first bandwidth is no longer the constraint on sync speed
+14:36:01 <jgarzik> michagogo, by the time the torrent has been created and beta-tested and uploaded, it is usually tip-(288*N) blocks
+14:36:16 <jgarzik> hearn, yes, headers-first should be faster than torrent in theory
+14:36:25 <jgarzik> hearn, we have far higher replication factor too
+14:36:31 <jgarzik> on bitcoin P2P
+14:36:53 <michagogo> https://www.irccloud.com/pastebin/rk6wWWSD
+14:38:53 <jgarzik> michagogo, beta @ http://gtf.org/garzik/bitcoin/bootstrap.dat.torrent
+14:39:01 <michagogo> Should just be able to run that, and then cat bootstrap.dat.295001-313000 >> bootstrap.dat, right?
+14:39:24 <jgarzik> michagogo, yes, though be careful of off-by-one
+14:39:40 <michagogo> jgarzik: hm?
+14:40:35 <michagogo> (by "run that" I mean run linearize.py with that config)
+14:40:45 <jgarzik> michagogo, yes
+14:41:05 <michagogo> What do you mean by "be careful of off-by-one"?
+14:41:57 <jgarzik> $ sha256sum bootstrap.dat
+14:41:57 <jgarzik> 08ec49237decea485b246ff7f29e8ec900ffcfef4388a53be92428e800317df6  bootstrap.dat
+14:42:29 <jgarzik> michagogo, I forget how the linearize.py loop is written.  It might want height-1 as start or something.  I ran into that a couple times when I had the first couple bootstrap.dat's.
+14:42:55 <michagogo> I actually tweaked linearize.py at some point
+14:43:14 <michagogo> (surprising that I managed to do it on the first try, considering I don't know Python)
+14:44:15 <michagogo> for height in xrange(settings['min_height'], settings['max_height']+1):
+14:44:29 <michagogo> ;;google python xrange
+14:44:29 <gribble> 2. Built-in Functions — Python v2.7.8 documentation: <https://docs.python.org/2/library/functions.html>; Difference between range and xrange ?? - Python.org mailing lists: <https://mail.python.org/pipermail/python-list/2012-November/634509.html>; python - What is the difference between range and xrange? - Stack ...: <http://stackoverflow.com/questions/94935/what-is-the-difference- (1 more message)
+14:45:21 <michagogo> >>> range(1, 11)
+14:45:22 <michagogo> [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+14:45:41 <michagogo> So 295001 should be right
+14:46:57 <michagogo> I wish μTorrent supported updating of a torrent
+14:47:16 <michagogo> Instead, I need to remove the torrent and add the new one, discarding the stats :(
+14:48:09 <michagogo> jgarzik: http://exodus.desync.com:6969/announce ?
+14:48:29 <michagogo> (re: 17:27:11 <jgarzik> About to update blockchain torrent.  Anybody know of a good HTTP tracker or two?  I only have UDP trackers listed. )
+14:50:46 <michagogo> jgarzik: what's the size of the new torrent, btw?
+14:52:03 <jgarzik> michagogo, 21575802677 bytes
+14:52:12 <sipa> :o
+14:52:18 <hearn> gavinandresen: hey, around? do you know what kind of hardware/network bitcoincore.org has?
+14:52:54 <michagogo> Oh, and is the torrent you linked the exact one that'll be posted if nothing comes up?
+14:53:40 <gavinandresen> hearn: one sec, let me look
+14:57:00 <jgarzik> michagogo, yes
+14:57:21 * jgarzik is currently fighting with $something in Ubuntu that keeps restarting transmission-daemon, even though I kill it.
+14:57:35 <jgarzik> Virus? Malware?  Most likely..... systemd.
+14:58:14 <pigeons> systemd might be the straw that chases people to netbsd
+14:59:34 <jgarzik> pigeons, major Linux folks hate systemd...  but it would take a lot more to chase folks to NetBSD I think ;p
+14:59:42 <michagogo> just 5k blocks to go...
+15:00:11 <michagogo> I wish that script could somehow just copy the blocks from disk
+15:00:49 <jgarzik> michagogo, yah, it needs a rewrite to (a) grab block hashes from RPC, then (b) scan blocks on disk
+15:00:52 <michagogo> (I wonder how much of this time is disk I/O and how much is assorted overhead)
+15:00:53 <jgarzik> michagogo, much much faster
+15:00:58 <jgarzik> michagogo, overhead
+15:01:14 <michagogo> jgarzik: I know, I'm sure there's a bunch of overhead
+15:01:18 <michagogo> I'm just wondering, how much
+15:01:48 <michagogo> Hm, I might see if I can hack it to add a timestamp to the messages it prints
+15:02:26 <michagogo> (again, I don't know Python...)
+15:02:41 <jgarzik> michagogo, >50% overhead.  a major amount.
+15:03:42 <jgarzik> michagogo, Also, I have been thinking for a while that the torrent should be blocks/blk*.dat and then -reindex, for zero copying
+15:03:49 <jgarzik> michagogo, current method results in 21G of duplication
+15:04:14 <michagogo> Or change the imported to eat the file :P
+15:04:17 <michagogo> importer*
+15:05:01 <michagogo> The thing is, different people can end up with different blocks/blk*.dat
+15:05:14 <sipa> jgarzik: just rename bootstrap.dat to blocks/blk00000.dat, and reindex
+15:05:25 <sipa> jgarzik: there's no constraints on the blk file sizes afaik
+15:05:25 <michagogo> If they get onto a short fork at some point, or if they upgraded from an older version
+15:05:28 <sipa> oh, maybe 4G
+15:07:21 <michagogo> Wrote block 313000
+15:07:23 <michagogo> \o/
+15:08:00 <michagogo> Now as soon as I get the result of $ cat /cygdrive/c/Users/Micha/.../bootstrap.dat /cygdrive/c/Users/Micha/.../bootstrap.dat.295001-313000 | sha256sum
+15:08:04 <michagogo> I can update to the new torrent
+15:09:03 <jgarzik> sipa, actually there is
+15:09:07 <jgarzik> sipa, I tried that, and it failed
+15:09:29 <jgarzik> sipa, with near-HEAD master
+15:10:23 <jgarzik> michagogo, I have my home laptop seeding + cloudatcost.com slow server @ 0.1%, so more is welcome.  :)
+15:10:35 <michagogo> hm
+15:10:46 <michagogo> I have an OpenVZ container with a lot of bandwidth
+15:10:53 <cdecker_> Will join the bittorrent seeds as soon as I am home
+15:10:54 * michagogo checks the `df -h`
+15:11:20 <michagogo> 9.9G avail :/
+15:11:38 <cdecker_> Magnet link for the Torrent?
+15:12:19 <jgarzik> cdecker_, magnet:?xt=urn:btih:682759b001fac5d3b0d8517d2a179af2e65ebed6&dn=bootstrap.dat&tr=udp%3A%2F%2Ftracker.openbittorrent.com%3A80&tr=udp%3A%2F%2Ftracker.publicbt.com%3A80&tr=udp%3A%2F%2Ftracker.ccc.de%3A80&tr=udp%3A%2F%2Ftracker.istole.it%3A80
+15:12:32 <cdecker_> Thanks
+15:20:59 <sipa> jgarzik: yes, offset in block file is an unsigned int
+15:21:28 <sipa> jgarzik: it's stored as a varint, so we could just change it to int64_t
+15:21:53 <sipa> but that's an extra >1MiB of RAM
+15:22:15 <sipa> jgarzik: also, for pruning we really want smaller files
+15:22:32 <Guest86401> Guys, what's the best way to get a previous transaction hash for a new bitcoin address?
+15:22:32 <jgarzik> sipa, I think it's fine.  It forces a split.  :)
+15:22:44 <sipa> Guest86401: run a wallet? :)
+15:23:05 <sipa> you need to somehow know about transactions that pay you
+15:23:35 <sipa> jgarzik: it forces a split?
+15:24:32 <jgarzik> sipa, the offset being unsigned int implies a solution of "mv bootstrap.dat blocks/blk00000.dat" is impossible on current systems, forcing an alternative to be sought.  Which is IMO good.
+15:25:00 <sipa> Guest86401: please stay in channel
+15:25:03 <jgarzik> sipa, or IOW, blkNNNNN.dat is therefore required to be <4G, which is fine
+15:25:17 <sipa> jgarzik: a torrent with blk*.dat files would be fine
+15:25:45 <jgarzik> sipa, yes, that is the probable plan for the next torrent.
+15:26:09 <sipa> i'd like to retry my effort of coming up with a compact block format sometime
+15:26:20 <sipa> using backreferences for txids, varint encodings for headers, ...
+15:26:25 <sipa> and piping it through zlib
+15:26:37 <jgarzik> Speaking of, people also call for a compressed torrent, which (a) shaves several GB, but (b) prevents re-use of old torrents.
+15:26:59 <jgarzik> and archive formats are not perfect across multiple OS's, vis a vis directories
+15:35:02 <michagogo> jgarzik: just don't use a directory and put "ZIP-BOMB" in the name :P
+15:37:58 <michagogo>  Anyway, the thing is, if you make the torrent blk*.dat files, you make it harder for people to generate their own, don't you?
+15:39:56 <sipa> linearize.py could produce blk*.dat files
+15:40:31 <michagogo> But then you lose the advantage of not needing duplicate data
+15:42:20 <sipa> how so?
+15:42:24 <sipa> it can be deterministic
+15:43:18 <michagogo> Well, I guess if you then proceed to replace your current node's blocks and reindex, it could work
+15:43:58 <cdecker_> I wanted to ask: how do I register my GPG key for the gitian build system?
+15:44:11 <michagogo> cdr"register"?
+15:44:18 <michagogo> cdecker_: "register"?
+15:45:10 <cdecker_> Or do I simply build with any of my keys and then PR the signatures?
+15:45:14 <michagogo> sipa: only thing is you'd need to make sure not to include any blk*.dat files that aren't at max size
+15:45:43 <sipa> oh i see
+15:45:47 <sipa> well, that won't work
+15:45:56 <sipa> it'd be only good for replacing your current files
+15:46:30 <michagogo> And there, duplication can be solved by just having the import eat the file
+16:07:16 <jgarzik> michagogo, In theory, the "bootstrap.dat -> blkNNNNN.dat" process is deterministic.  As sipa guessed, my plan by distributing blocks/blk*.dat would be to have linearize.py download block hashes via RPC, then produce a deterministic blocks/blk*.dat by scanning a local blocks/blk*.dat + block hash dataset.
+16:07:24 <jgarzik> It's still linearized, just split into multiple files.
+16:07:30 <jgarzik> ie. no forks stored
+16:08:10 <jgarzik> And blocks/blk*.dat still preserves the "append" property of torrent reuse.... presuming no compressing+archive is done
+16:08:21 <jgarzik> I think compression saves ~7G nowadays
+16:08:24 <jgarzik> via xz
+16:14:28 <michagogo> jgarzik: The question is, why do we want to distribute blk*.dat instead of bootstrap.dat
+16:14:58 <michagogo> The issue of it creating a duplicate when you use it to bootstrap can be solved by having the importer eat the file
+16:16:31 <jgarzik> michagogo, "import than delete" doesn't really work for lower resource machines (as I ran into with my own vps), as you still require $chainstorage*2.
+16:16:44 <jgarzik> michagogo, with -reindex, there is never any need for duplication, however temporary
+16:16:48 <michagogo> 19:09:46 <michagogo> The issue of it creating a duplicate when you use it to bootstrap can be solved by having the importer eat the file
+16:17:21 <michagogo> Btw, I got the storage upgraded on the container, so I can seed on there
+16:19:49 <jgarzik> michagogo, you cannot eat from the front to the back
+16:19:56 <jgarzik> michagogo, in a single 20G file
+16:20:03 <michagogo> You can't?
+16:20:23 <jgarzik> michagogo, no.  filesystems can truncate (eat from back to front), but not the reverse.
+16:20:23 <michagogo> :-/
+16:20:36 <jgarzik> [well, not easily, and with boatloads of caveats]
+16:20:48 <michagogo> ...reverse the file? :P
+16:21:00 <jgarzik> michagogo, breaks existing bitcoind's
+16:21:14 <michagogo> er, right.
+16:21:36 <michagogo> hm
+16:21:40 <michagogo> micha@bitcoinnode:~/bootstrap$ python linearize.py example-linearize.cfg
+16:21:40 <michagogo>   File "linearize.py", line 5
+16:21:40 <michagogo>     host=127.0.0.1
+16:21:41 <michagogo>                ^
+16:21:41 <michagogo> SyntaxError: invalid syntax
+16:22:00 <michagogo> Wait a minute
+16:22:02 <michagogo> WTF?
+16:22:17 <michagogo> How did I end up with linearize.py being the example conf?
+17:37:22 <denisx> with the switch from 0.8.x to 0.9 bitcoind generate 50% more disk io
+17:37:25 <denisx> is that ok?
+17:41:33 <sipa> increase your db cache :)
+17:41:38 <sipa> it's expected, yes
+17:41:43 <sipa> oh, 0.9?
+17:41:49 <sipa> no, it was expected from 0.7 to 0.8
+17:44:17 <hearn> sipa: yeah i was a bit mystified by that. i can't think of any changes that would have changed disk io a lot in 0.9
+17:44:24 <hearn> denisx: how are you measuring this?
+17:44:42 <denisx> hearn: my machine is a munin-node
+17:44:52 <denisx> I’m collecting all the data
+17:44:59 <denisx> and disk IO is one of them
+17:45:01 <hearn> munin node?
+17:45:52 <denisx> is some sort of monitoring software
+17:46:09 <denisx> http://munin-monitoring.org
+17:48:21 <hearn> so you know for sure it comes from bitcoin? then i don't have any explanation ...
+17:48:33 <denisx> no, not 100% sure
+17:49:24 <denisx> the time it happened was exactly the time the freebsd port of bitcoin 0.9 was released
+17:51:04 <michagogo> Grr
+17:51:27 <michagogo> jgarzik: looks like aria2 doesn't support using an existing file to seed a torrent
+17:52:45 <jgarzik> michagogo, c'est la vie.  That's why there is a pre-seed beta announce...
+17:53:01 <jgarzik> michagogo, My 2nd node is at ~25% for annoying reasons as well
+17:53:12 <michagogo> [#5b7a68 99MiB/20GiB(0%) CN:7 SD:1 DL:534KiB UL:563KiB(40MiB) ETA:10h54m14s]
+17:53:12 <michagogo> :-/
+17:55:49 <michagogo> maybe I should look for a different torrent client
+17:56:58 <denisx> try transmission
+18:34:25 <maaku> why is CFeeRate an int64, not a double?
+18:34:42 <maaku> the code it replaced at various points used both
+18:43:29 <michagogo> jgarzik: okay, seed is up
+18:48:23 <gdm85> did also other people here receive that mass mail (with recipients in clear Cc) about "louisdor project"
+19:25:07 <jcorgan> i did
+19:33:22 <wumpus> maaku: because we don't use doubles for monetary amounts
+19:39:31 <wumpus> or at least, shouldn't, there are still doubles used in the JSON parser and AmountFromValue/ValueFromAmount, hope we can get rid of those at some point too
+19:43:32 <michagogo> jgarzik: so I have it being seeded on a box with a bunch of bandwidth
+19:43:48 <michagogo> And then also on my laptop, when it's on
+19:56:03 <jgarzik> michagogo, yep, suddenly the torrent is healthy ;p
+19:56:22 <michagogo> Define "healthy"?
+19:56:49 <jgarzik> michagogo, several connected peers suddenly went to 100% in the past couple hours (since I left for late lunch)
+19:57:05 <jgarzik> versus a single seeder
+19:57:26 <michagogo> Are you 162.219.x.xx?
+19:59:22 <michagogo> I'm seeing 3 seeds
+19:59:31 <michagogo> I guess you have one?
+19:59:57 <michagogo> (or, you have two and the seed count doesn't include localhost)
+20:00:53 <jgarzik> michagogo, 24.98. and 162.219.
+20:01:04 <jgarzik> michagogo, transmission-daemon, both
+20:01:13 <michagogo> Guessing the former is a seed already?
+20:01:13 <maaku> wumpus: in consensus code sure, in the fee code doubles were used for good reason
+20:01:18 <jgarzik> michagogo, yes
+20:01:29 <michagogo> Both of my seeds are uploading to the latter
+20:01:50 <jgarzik> one quite rapidly ;p
+20:01:51 <michagogo> (albeit very, very slowly on my laptop :P )
+20:02:16 <michagogo> Yeah, 1.5-2 MB/s
+20:02:58 <michagogo> Wow, spiking up now
+20:04:23 <jgarzik> cloudatcost.com server is very bursty.  sometimes it receives and sends at many mb/s, sometimes there are multi-second stalls.
+20:04:41 <michagogo> what's that?
+20:04:44 * michagogo cliks
+20:04:46 <michagogo> clicks*
+20:06:08 <michagogo> Heh, cool
+20:06:28 <michagogo> If they took bitcoins, I might get one of the base ones
+20:06:38 <michagogo> Apparently they have half-off everything today
+20:06:54 * jgarzik just started his eval.  So far, looks overloaded but usable, so if you set expectations properly [low]...
+20:07:16 <michagogo> Right, I would assume as much
+20:39:06 <denisx> do you need help with seeding something?
+21:17:41 <sipa> ;;nethash
+21:17:42 <gribble> 149472406.697
+21:18:30 <sipa> 27 hours left until we hit 2^80 hashes of chainwork!
+21:20:45 <dsnrk> Total chain work: 2**79.98 hashes
+21:21:06 <dsnrk> like watching the odometer tick over, you just know you're going to miss it.
+21:22:06 <Emcy> little do we know
+21:22:22 <Emcy> sipa has a secret killswitch to stop hashing right on 2^80
+21:32:29 <michagogo> denisx: yes, the new bootstrap.dat
+21:32:48 <michagogo> magnet:?xt=urn:btih:682759b001fac5d3b0d8517d2a179af2e65ebed6&dn=bootstrap.dat&tr=udp%3A%2F%2Ftracker.openbittorrent.com%3A80&tr=udp%3A%2F%2Ftracker.publicbt.com%3A80&tr=udp%3A%2F%2Ftracker.ccc.de%3A80&tr=udp%3A%2F%2Ftracker.istole.it%3A80
+21:33:09 <denisx> ok, its running
+21:33:19 <denisx> even with ipv6
+21:34:13 <michagogo> I guess you're 195.160.xxx.x?
+21:34:59 <denisx> yep
+21:37:22 <denisx> michagogo: all peers have 100%
+21:37:49 <michagogo> denisx: yeah
+21:37:58 <michagogo> It's not announced (on the forum thread, etc) yet
+21:38:36 <denisx> I see, you are preparing?
+21:38:49 <michagogo> yep
+21:45:52 <sipa> jgarzik: the advantage of blk*.dat in torrents is that you could sym/hardlink the datadir files and the torrent serving together
+21:46:18 <jgarzik> sipa, yep. several advantages.
+21:48:34 <jgarzik> sipa, That requires programming and time, and people are getting impatient, so that will be in the next torrent release.
+21:48:56 <sipa> let's merge headersfirst instead :p
+21:50:36 <denisx> jgarzik: I see you use tracker.ccc.de, can you remove that. we don’t operate that tracker anymore
+21:51:00 <jgarzik> sipa, sure :)
+21:52:05 <jgarzik> denisx, Any chance you can post on https://bitcointalk.org/index.php?topic=145386.msg8124601#msg8124601 saying same, for the record?
+21:52:54 <jcorgan> sipa: any progress on -reindex with headersfirst?
+21:53:05 <sipa> jcorgan: haven't bothered, no
+21:53:06 <denisx> jgarzik: no, never managed to get an account there
+21:53:18 <sipa> jcorgan: it won't get merged without pulltester support anyway
+21:53:26 <sipa> which will take a while
+21:53:32 <jcorgan> ah
+21:56:11 * jgarzik tries to crowdsource the tracker question, http://www.reddit.com/r/Bitcoin/comments/2ca2uw/bitcoin_blockchain_torrent_call_for_trackers/
+21:56:52 <denisx> every open tracker will be used by fileshares after some time
+22:00:27 <michagogo> 00:40:40 <sipa> jgarzik: the advantage of blk*.dat in torrents is that you could sym/hardlink the datadir files and the torrent serving together
+22:00:56 <dsnrk> denisx: so don't make it open?
+22:00:59 <michagogo> Right, only thing is that you need to make sure that the torrent only contains max-size blk*.dat files
+22:01:21 <denisx> dsnrk: that would help, also it wouls not need much resources then
+22:01:21 <michagogo> Also, you need to reindex each time you want to update the torrent
+22:03:17 <sipa> we could have type of -reindex that only recreates the block index, and doesn't touch the chainstate
+22:03:26 <sipa> so it wouldn't require full validation again
+22:04:13 <michagogo> That would be nice
+22:05:05 <michagogo> Do chainstate entries include what block created an utxo?
+22:05:57 <Emcy> jgarzik
+22:06:02 <Emcy> udp://tracker.prq.to:80
+22:06:02 <Emcy> udp://tracker.publicbt.com:80
+22:06:02 <Emcy> udp://tracker.openbittorrent.com:80
+22:06:02 <Emcy> udp://tracker.istole.it:80
+22:06:02 <Emcy> udp://open.demonii.com:1337
+22:06:03 <Emcy> udp://inferno.demonoid.com:3396
+22:06:09 <Emcy> these are the ones i normally add
+22:06:19 <Emcy> more isnt necessarily better with trackers though
+22:07:05 <michagogo> (it'd need to make sure that the chain is intact)
+22:07:13 <Emcy> only incrementally more resilient really. Consider demonoid died for 2 and half years and the torrent didnt notice due to dht
+22:08:09 <sipa> michagogo: no
+22:08:24 <sipa> michagogo: chainstate = utxo data + block hash up to where synced
+22:08:34 <sipa> so as long as the block index does have that block hash, it's fine
+22:08:40 <sipa> otherwise they are completely separate
+22:08:43 <michagogo> Ah
+22:08:49 <denisx> is the start of bootstrap.dat the same like blk00000.dat?
+22:09:02 <jgarzik> denisx, yes
+22:09:23 <jgarzik> denisx, if it weren't for an internal software limitation, you could simply "mv bootstrap.dat blocks/blk00000.dat", as they are the same format
+22:09:35 <Emcy> hm what happened to exodus.desync.com
+22:09:47 <michagogo> Hm, I guess the ideal would be to have linearize look at your blocks/blk*.dat
+22:10:05 <michagogo> Detect which files are already in the "canonical" format
+22:10:11 <jgarzik> michagogo, ...after getting the list of hashes
+22:10:18 <jgarzik> michagogo, blk*.dat includes weak chains
+22:10:32 <michagogo> And then create the ones that need to be replaced
+22:10:44 <michagogo> jgarzik: I know
+22:10:59 <michagogo> Maybe '"canonical" format' was a bad way of putting it
+22:11:18 <michagogo> I mean, have linearize get the hashchain
+22:11:49 <michagogo> Look at your blocks/blk*.dat to see which files, if any, are in the right format (right size, right content)
+22:13:21 <michagogo> and then create the files that need to be changed, and then just tell you to shut down the node, `mv <linearize output dir>/* ~/.bitcoin/blocks`, and `bitcoind -litereindex`
+22:13:40 <michagogo> or whatever
+22:14:56 <Emcy> jgarzik i dont understand your comment about "associated with illegal activities"
+22:15:04 <jgarzik> michagogo, no need to shut down the node
+22:15:08 <Emcy> tpb hasnt run  its tracker for like 4 years now
+22:15:21 <jgarzik> Emcy, tpb-associated
+22:15:27 <michagogo> jgarzik: hm?
+22:15:36 <Emcy> i dont think there are such a think any more
+22:15:42 <michagogo> If you don't, won't it crash if it's asked for a block and it's not where it's expected?
+22:15:59 <Emcy> the openbt and publicbt ones are completely open, they will track anything without prior arrangement
+22:16:09 <jgarzik> michagogo, oh, I wouldn't bother with trying to sync.  a pointless exercise.
+22:16:30 <jgarzik> people will start with a "pretty" blk*.dat, then immediately diverge within 24 hours.
+22:16:43 <michagogo> https://www.irccloud.com/pastebin/lt5yw202
+22:16:49 <michagogo> Er
+22:16:59 <michagogo> that was in response to 00:58:05 <sipa> we could have type of -reindex that only recreates the block index, and doesn't touch the chainstate 00:58:13 <sipa> so it wouldn't require full validation again
+22:17:06 <jgarzik> you can torrent-host the existing files, as torrent will not write to the hosted files, and bitcoind only appends.
+22:17:09 <Emcy> "politicised trackers" is kind of a strange term anyway
+22:17:20 <michagogo> jgarzik: right
+22:17:24 <michagogo> well
+22:17:25 <jgarzik> You have to trick bitcoind into not appending to the last file, though
+22:17:28 <jgarzik> by creating a tiny one
+22:17:53 <michagogo> Right.
+22:18:00 <michagogo> Oh, interesting
+22:18:22 <michagogo> Right, of course
+22:18:50 <michagogo> You don't need to make them all max-size the way I was thinking, you just touch the next file
+22:19:19 <michagogo> jgarzik: also, I wasn't talking about syncing constantly
+22:19:30 <michagogo> Just periodically when you update the torrent
+22:20:29 <jgarzik> 2GB is the safety margin max-size.  Sizes can be random.  Torrent remains append-only.  I was thinking about putting all TX from 2009 into blocks/blk00000.dat, 2010 in blk00001.dat, 2011 in blk00002.dat, ...
+22:20:37 <jgarzik> until it gets too large to do that anymore
+22:23:24 <helo> blk02009.dat etc
+22:23:39 <helo> oh, wrong channel... </bikeshedding>
+22:23:48 <jgarzik> heh, alas no
+22:25:18 <gmaxwell> They're in the current geometry to be pruning compatible, because rewriting a N gigabyte file to remove some of its blocks would be kinda lame.
+22:36:09 <jgarzik> so
+22:36:22 <jgarzik> let us see how long 313,000 RPC calls takes
+22:44:53 <jgarzik> 7 minutes. tolerable.
+22:45:05 <jgarzik> sad for in-RAM calls, though.
+22:45:14 <cfields> gavinandresen: ping
+22:45:33 <cfields> or anyone familiar with DEBUG_LOCKORDER
+22:47:10 <sipa> cfields: moderately
+22:47:25 <sipa> though i haven't actually tried building with it recently
+22:47:39 <cfields> sipa: i'm just looking over it, go ahead and pretend I have no idea how it works...
+22:48:06 <cfields> is it helpful when building/running tests? or only realistic during real usage?
+22:48:26 <sipa> well it shouldn't ever find problems
+22:48:39 <sipa> but yes, it's more useful during actual usage
+22:49:09 <cfields> sipa: ok, that's my #2 question. is it relatively free of false-positives?
+22:49:11 <sipa> as our unit tests unfortunately hardly exercise all functionality
+22:49:20 <sipa> cfields: no idea these days
+22:49:35 <cfields> obviously what i'm driving at is: would it be helpful to add it to the c-i test matrix?
+22:49:53 <sipa> not at this stage, imho
+22:50:17 <cfields> ok
+23:11:03 <jcorgan> wumpus: ping
+23:26:09 <Chromiumm> Hey
+23:26:43 <Chromiumm> I'm looking for someone with experience in the Bitcoin codebase. $250 for some modifications. PM me if interested.

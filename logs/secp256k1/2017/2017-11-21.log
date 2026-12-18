@@ -1,0 +1,58 @@
+08:49 <gmaxwell> this was linked on HN today, on a glance it seems to be mostly things I know about, but looks like some that would be interesting to read https://members.loria.fr/PZimmermann/mca/mca-cup-0.5.9.pdf
+23:11 <andytoshi> 1512us to verify a 32-bit bulletproof, vs 150us = 4800us. so 3.17x speedup at 32 bits .... for 64-bits it's 2997us, so 3.2x. (and amusingly a 60% speedup even when comparing a 64-bit bulletproof to a 32-bit rangeproof)
+23:12 <andytoshi> this is on the same computer that had better numbers yesterday, presumably because youtube is playing, so as always take these with a grain of salt
+23:12 <sipa> \o/     
+23:12 <andytoshi> and i still have a few speedups i think i can get
+23:13 <sipa> still, a dozen seconds of CPU time to verify a full block of outputs...
+23:13 <andytoshi> for example i'm doing two separate scalar inversions, that can be made into one at the expense of some layer violation .. and there are a couple {1, x, x^2, ..., x^63} ladders that i compute backward which i think i can reverse by some rearranging of code
+23:15 <andytoshi> https://github.com/apoelstra/secp256k1-mw/tree/bulletproofs if you want to try ... i still haven't written a public wrappen so the benchmark file is reaching into internals, i'll fix that now (might result in a slowdown but i don't think so)
+23:15 <sipa> unlikely, at that scale
+23:18 <andytoshi> i apologize for how messed up the scalar-computation algorithm is right now, i'll also clean that up to be less insane
+23:20 <andytoshi> i wish pedersen commitments were in the generator module rather than the rangeproof module, right now you need both to compile the bulletproofs module
+23:20 <gmaxwell> How many commitments does it need to generate?
+23:20 <gmaxwell> er generators rather.
+23:21 <andytoshi> gmaxwell: right now i'm using 128 fixed generators
+23:21 <andytoshi> but in general you need 2N for a N-bit proof
+23:22 <gmaxwell> yea, 128 isn't many-- 8192 bytes, so perhaps we could make a bulletproofs generator generator module, and just have 128 of them staticly defined, with an optional fallback to call the generator module to make more or something.
+23:23 <andytoshi> yeah, that'd be easy to do. will revisit it when i write the aggregation code
+23:23 <gmaxwell> I'm happy it's faster!  though as I sepected it's basically in the same order or magnitude, I was kind of expecting up to 2x slower...
+23:23 <gmaxwell> oh right we'll need a lot more for aggregation.
+23:24 <andytoshi> yeah, we probably want the ability to maintain a giant cache of generators
+23:24 <sipa> soon we'll be talking about kilogenerators and megagenerators
+23:24 <andytoshi> lol     
+23:25 <sipa> "unfortunately, time travel isn't possible, as we'll need 1.21 gigagen"
+23:25 <andytoshi> if we ever had a use for this in a trusted-verifier model we could make all the generators be known (to the verifier) multiples of each other
+23:25 <andytoshi> which would make verification screaming fast, the multexp would become a scalar equation
+23:25 <andytoshi> essentially
+23:27 <gmaxwell> interesting observation. ... thats relevant for the ZKCP sort of usecase...
+23:27 <sipa> but the verifier would need to transmit 2*N points to the prover
+23:27 <andytoshi> true
+23:28 <sipa> and there's no more compact way to do so
+23:28 <sipa> so probably only useful when there are many proofs between the prover and verifier
+23:28 <andytoshi> yeah
+23:28 <gmaxwell> andytoshi: did you end up dropping the optimizations which had potential incompatibilities with arbritary arithmetic circuits?
+23:29 <andytoshi> gmaxwell: yes, those did not work out. the things that i did are designed to be compatible with arbitrary circuits
+23:30 <andytoshi> though benedikt and i are unsure how much gain they'll get us as ultimately you still have to process the whole circuit so maybe my multiexp-minimization will be overwhelmed by that time
+23:32 <gmaxwell> generally time spend manipulating points will dwarf any amount of scalar arithmetic... the only time I've ever seen that fall down is the heap and scalar operations in your boscoster code with really large inputs.
+23:32 <andytoshi> oh dammit, i forgot part of the verification equation, that's going to cost us another 5-10% in perf
+23:32 <gmaxwell> hah     
+23:33 <andytoshi> i should say, i forgot the fixed part of the verification equation, it will add another 5 points to our multiexp regardless of aggregate size
+23:33 <andytoshi> and actually, 141 -> 146 points is probably less than a 5% hit
+23:33 <sipa> more like 3.5%
+23:34 <andytoshi> heh, yeah, even ignoring the advantage that pippenger gets us
+23:34 <andytoshi> oh lol, i'm not even using pippenger actually, i'm still working on the strauss code
+23:34 <sipa> 146/l(146) / (141/l(141))
+23:34 <sipa> 1.02822076835525465753
+23:34 <gmaxwell> So interesting question of how much speed can you get by puncturing the thing, e.g. 48 bit rangeproof but keeping the same dimensions in the inner product proof, to avoid having to come up with some weird 3,2 breakdown. 64 bits is excessive for bitcoin, 32 bits is too little to avoid a privacy tradeoff.
+23:35 <sipa> 32-bit = up to $350000
+23:35 <andytoshi> i haven't explored it yet, but i was hoping that i could do a 48-bit rangeproof as a 64-bit proof where 16 of the 'generators' are actually the identity, so their terms just drop off
+23:36 <gmaxwell> 32-bits = doesn't cover A LOT of transaction activity with full precision though; even though it is a lot of money, while 48 bits would cover every txn ever made.
+23:36 <sipa> could you get an advantage by instead of using x*(x-1) = 0, use x*x = 0
+23:36 <sipa> ?     
+23:36 <andytoshi> naively doing that would let somebody put crap in the high bits
+23:36 <andytoshi> sipa: ooh, good question
+23:37 <andytoshi> pretty sure not, the issue is how much stuff you put into the inner product argument
+23:37 <gmaxwell> I wonder what the largest TX out ever created was.  I know there was a ~425k one.
+23:38 <andytoshi> so i think we need to ignore the rangeproof and just think about how to extend the inner-product argument to non powers of 2
+23:38 <gmaxwell> so that alone would be 46 bits.
+23:55 <andytoshi> i think we want to switch x and x^-1 in the inner-product proof, it would make the code a bit simpler

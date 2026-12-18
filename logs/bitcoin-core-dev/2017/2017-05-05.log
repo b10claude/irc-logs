@@ -1,0 +1,183 @@
+00:12:57 <luke-jr> it seems that my system univalue returns a temporary, and for some reason Core is including that instead of the embedded univalue :|
+00:13:34 <praxeology> Not sure how "garbage collection" works with std::string.  Does that line make a string array on the stack or is it allocated in heap?
+00:14:23 <sipa> praxeology: c++ has no garbage collection
+00:14:41 <sipa> when the variable goes out of scope, it is destroyed
+00:14:46 <luke-jr> what is supposed to add src/univalue/include/ to the include path? it's not there..
+00:15:25 <sipa> praxeology: and strings are always allocated on the heap (in practice), but that's not relevant
+00:15:40 <sipa> praxeology: there is no refcounting for references
+00:16:30 <sipa> some c++ standard libraries implement refcounting for strings internally, but that still only works with different _string_ objects with the same content, not multiple references to the same one
+00:16:43 <luke-jr> oh, system univalue is used by default, as expected, ok
+00:17:04 <luke-jr> so I guess options are: 1) require newer univalue to use system, or 2) rewrite this code to work either way
+00:18:12 <luke-jr> it's probably slightly optimised to do num 2
+00:18:49 <luke-jr> is it valid to assign the return std::string temporary to a reference? or is G++ just extra tolerant?
+00:18:57 <gmaxwell> 'system univalue' dear lord, why would that exist? 
+00:18:58 <luke-jr> const std::string& account_param = request.params[0].get_str();
+00:19:15 <luke-jr> gmaxwell: because that's the right way to do libraries
+00:19:16 <sipa> luke-jr: it is valid
+00:19:24 <sipa> (i commented on the PR)
+00:20:34 <praxeology> sipa: yea thought so... "it's taking a pointer to a temporary", not sure why you used the word "temporary" there because if allocated on the heap, its not temporary in any way.
+00:20:35 <luke-jr> which PR?
+00:20:51 <luke-jr> praxeology: it's not. if there's no "new", it's not on the heap
+00:20:57 <gmaxwell> luke-jr: if it were actually a library and not some unmaintained code dump that only we use... 
+00:21:24 <praxeology> luke-jr: are you sure there is no "new" deeper in the library?
+00:21:25 <sipa> praxeology: 'heap' and 'stack' don't exist in the C++ spec, they're implementation details
+00:21:34 <sipa> praxeology: 'temporary' however exists in the spec
+00:22:05 <sipa> praxeology: a temporary is the result of an expression that returns something by-value, and isn't assigned to a variable
+00:22:30 <bitcoin-git> [bitcoin] luke-jr opened pull request #10341: rpc/wallet: Workaround older UniValue which returns a std::string temporary for get_str (master...rpcwallet_uv_workaround) https://github.com/bitcoin/bitcoin/pull/10341
+00:23:14 <sipa> praxeology: in practice, the std::string is allocated on the stack, but the string object itself allocates the string/length data on the heap
+00:24:43 <sipa> but again, that doesn't matter
+00:24:56 <sipa> the compiler may even optimize part out and not have such objects hit memory at all
+00:25:15 <sipa> what matters is that it's returning an object and not storing it in a variable
+00:26:16 <praxeology> Hm, yea I guess somehow with the automatic out-of scope clearing/freeing/deleting of the actual data... you need to assign the std::string to a stack variable for the duration you want it to exist
+00:26:53 <sipa> no, you don't
+00:26:57 <sipa> that's what i just pointed out
+00:27:25 <sipa> you can take a reference to a temporary, and in that case, the lifetime of the temporary is automatically extended as long as the reference exists
+00:27:46 <sipa> but that's done by static analysis by the compiler, not by reference counting
+00:28:16 <praxeology> its returning an object that becomes part of stack, but in order for that to happen you need to assign the object to a variable that exists in the stack
+00:28:34 <sipa> stop talking about stacks, that doesn't matter
+00:30:00 <praxeology> ok, scope somehow.  but that is less clear to me how such works...  I guess we don't have to discuss it here, I can look into it  myself
+00:36:56 <praxeology> const std::string* account = nullptr;
+00:37:38 <praxeology> woops sorry I'll leave you guys alone now
+00:37:42 * luke-jr puts praxeology on the stack
+01:34:39 <dcousens> sipa: "its modifying rng_state, protected by the lock" --- I suppose, for an RNG, racing memcpy of random data isn't as much an issue? :D haha
+01:36:37 <gmaxwell> it's very much an issue, as it could cause arbritary corruption.
+01:36:54 <dcousens> gmaxwell: would it could corruption outside of rng_state though?
+01:36:58 <gmaxwell> Yes.
+01:37:04 <dcousens> OK, then yes, issue
+01:37:20 <gmaxwell> yea, I was just being stupid and thought that was the copy into the output too.
+01:39:00 <dcousens> gmaxwell: ooi, what could I lookup to understand the implications of that, I wasn't aware it could cause arbitrary corruption
+01:39:02 <gmaxwell> dcousens: in C/C++ the compiler is allowed to assume that it has exclusive access to any variable it writes to in a scope for the duration of it (the technical guarentee is more complicated and I don't fully understand it, but this approximation is enough).  So the compiler could do optimizations like temporarily store the stack pointer into memory that it knows it's going to later overwrite.  t
+01:39:08 <gmaxwell> hen copy it back out again before overwriting it. 
+01:39:09 <dcousens> gmaxwell: answered as I asked
+01:40:03 <dcousens> cheers
+01:40:11 <gmaxwell> Its very rare for it to _in practice_ cause arbritary corruption, but it's not unheared of.. intel's compiler is a little more prone to crazy stunts that expose things like that than GCC is, but presumably future versions of GCC will keep getting smarter until nothing runs. :)
+01:40:27 <dcousens> ha     
+06:00:43 <jonasschnelli> <*highlight>	[22:47:52] <BlueMatt:#bitcoin-core-dev> jonasschnelli: you might kill me for #10340, sorry :/
+06:00:44 <gribble> https://github.com/bitcoin/bitcoin/issues/10340 | Add harmless missing cs_wallet lock in qt CoinControlDialog by TheBlueMatt · Pull Request #10340 · bitcoin/bitcoin · GitHub
+06:00:57 * jonasschnelli looking at 10340
+06:02:02 <jonasschnelli> BlueMatt: seems reasonable to me (10340)
+07:49:04 <jonasschnelli> BlueMatt: Ah.. know I now why you mentioned " you might kill me". Massive layer violation.
+13:11:57 <bitcoin-git> [bitcoin] jtimon closed pull request #10119: Util: Remove ArgsManager wrappers: (master...0.14-args-wrappers) https://github.com/bitcoin/bitcoin/pull/10119
+13:26:28 <jonasschnelli> Collecting stats over CScheduler with a interval of 2000ms (TBD), would it still make sense to collect a timestamp per sample of is CScheduler in general precise enough so we can calculate (index-of-sample * 2000ms) == timeoffset?
+13:31:54 <rafalcpp> dcousens: with any UB in c++, anything can happen. In theory a race condition in some debug code, could make your node start mining dogecoin instead
+13:32:49 <dcousens> rafalcpp: haha, I suppose I was simply affirming it was U/B,  not just a product of something else I'd missed
+13:35:38 <bitcoin-git> [bitcoin] jnewbery opened pull request #10342: [tests] Improve mempool_persist test (master...improve_wait_until_test) https://github.com/bitcoin/bitcoin/pull/10342
+13:36:14 <Chris_Stewart_5> Is there a way to have two local regtest node share the same chain, while having different wallets? 
+13:40:00 <instagibbs> Chris_Stewart_5, this is #bitcoin question, but yes
+14:25:26 <BlueMatt> jonasschnelli: ehh, I didnt feel like making needless copies of everything 3 times
+14:25:36 <BlueMatt> but i can do that if you prefer
+14:26:39 <jonasschnelli> BlueMatt: I don't like accessing the wallet's insides from outside of walletmodel. We can make an exception,... but I guess ryanofsky has to do more work in case we want process sep.
+14:27:06 <BlueMatt> well we can merge ryanofsky's pr first and then maybe extend it even further and never expose COutput outside of wallet
+14:27:12 <BlueMatt> ultimately we should move towards ^
+14:27:32 <jonasschnelli> Yes. Thats a good point. For intermediate steps, I think it's fine.
+14:28:48 <BlueMatt> I mean I'm more than happy to not take 10340 yet and do the real fix, as long as we get it in for 0.15
+14:28:52 <BlueMatt> it shouldnt be /too/ hard
+14:29:02 <ryanofsky> my pr that stops using coutput/cwallettx (#10244) is ready, just needs review
+14:29:04 <gribble> https://github.com/bitcoin/bitcoin/issues/10244 | [qt] Add abstraction layer for accessing node and wallet functionality from gui by ryanofsky · Pull Request #10244 · bitcoin/bitcoin · GitHub
+14:45:04 <BlueMatt> oh, heh, missed that
+14:45:06 <BlueMatt> k, will review
+14:46:46 <bitcoin-git> [bitcoin] TheBlueMatt closed pull request #10340: Add harmless missing cs_wallet lock in qt CoinControlDialog (master...2017-05-fix-mapwallet-zap-runtime) https://github.com/bitcoin/bitcoin/pull/10340
+15:59:00 <bitcoin-git> [bitcoin] practicalswift opened pull request #10343: Remove redundant on-the-same-line-repetition of type names (DRY): RepeatedTypeName foo = static_cast<RepeatedTypeName>(bar) (master...auto) https://github.com/bitcoin/bitcoin/pull/10343
+17:06:42 <bitcoin-git> [bitcoin] jnewbery opened pull request #10344: [tests] Fix abandonconflict.py intermittency (master...fix_abandon_conflict) https://github.com/bitcoin/bitcoin/pull/10344
+17:32:22 <BlueMatt> sipa: really? per-txout ends with a smaller dbcache? that's (marginally) surprising to me
+17:33:21 <sipa> BlueMatt: likewise
+17:34:00 <sipa> BlueMatt: in my memory the master dbcache usage for a full reindex was around 4GB or so, but apparently i haven't done one in a very long time...
+17:34:17 <BlueMatt> heh     
+17:34:52 * BlueMatt would be curious to see the results of default-dbcache-on-tmpfs
+17:39:22 <BlueMatt> jtimon: do you feel so inclined to redo #9494 with scripted-diff?
+17:39:24 <gribble> https://github.com/bitcoin/bitcoin/issues/9494 | Introduce an ArgsManager class encapsulating cs_args, mapArgs and mapMultiArgs by jtimon · Pull Request #9494 · bitcoin/bitcoin · GitHub
+17:39:33 <BlueMatt> it would be kinda nice, though I'd understand if you dont want to redo it at this point
+17:51:04 <jtimon> BlueMatt: yeah, for some parts of it it would make a lot of sense. I think I may have broke something in the last edit from what travis said. I will fix that and will s/argsGlobal/gArgs/ and see if I can move some parts to scripte-diff without much effort
+17:52:14 <BlueMatt> sounds good
+17:52:16 <BlueMatt> cool
+17:53:40 <jtimon> BlueMatt: in the meantime #8855 remains very easy to review :p
+17:53:42 <gribble> https://github.com/bitcoin/bitcoin/issues/8855 | Use a proper factory for creating chainparams by jtimon · Pull Request #8855 · bitcoin/bitcoin · GitHub
+18:37:44 <BlueMatt> heh, sipa, I was about to PR https://github.com/bitcoin/bitcoin/commit/64d45d0fc3b6f7669d0f2c24bca3beaa37cec0b3
+18:37:54 <BlueMatt> (and https://github.com/bitcoin/bitcoin/commit/5e03232a5dcc4674c620187f67163dc462fbafd1)
+18:39:17 <sipa> BlueMatt: ha
+18:39:25 <sipa> RandAddSeedSleepSanity has no return statement
+18:39:42 <luke-jr> sounds very random.
+18:39:44 <BlueMatt> oh, well, i never said i had gotten a chance to test it yet
+18:40:55 <BlueMatt> sipa: it seems a waste to call GetPerformanceCounter and *not* go ahead and add it to our random state
+18:41:51 <sipa> BlueMatt: how about we add that after #10338 ?
+18:41:52 <gribble> https://github.com/bitcoin/bitcoin/issues/10338 | Maintain state across GetStrongRandBytes calls by sipa · Pull Request #10338 · bitcoin/bitcoin · GitHub
+18:42:13 <BlueMatt> sipa: initially it was built on both, but right now everything is pushed into openssl's prng state, so...meh?
+18:46:04 <sipa> BlueMatt: like this? https://github.com/bitcoin/bitcoin/pull/10322/commits/999021ea0c6fce6dcef1ff05514c983e60ddc7eb
+18:47:02 <BlueMatt> sipa: sure! RandAddSeed() also memory_cleanse()s, but I dont think thats actually useful
+19:15:40 <jonasschnelli> hmm... CScheduler seems to be innacurate. I've set up scheduler.scheduleEvery(fn,2000) (every 2000ms)... I often get a callback with a delta of 10 seconds between each other...  
+19:15:50 <BlueMatt> huh?
+19:15:52 <BlueMatt> thats...not good
+19:16:43 <jonasschnelli> I need to look into it
+19:17:04 <BlueMatt> jonasschnelli: which version? cfields fixed something with sub-second precision not too long ago
+19:17:10 <BlueMatt> but i believe the symptom was high cpu usage
+19:17:41 <jonasschnelli> Hmm.. my Laptop runs pretty quite... i'll investigate
+19:18:08 <jonasschnelli> running in LLDB shoudln't cause such high offsets (i'm not halting the process)¨
+19:20:05 <jonasschnelli> BlueMatt: What if another Scheduler task requires a couple of seconds to complete? (not familiar with the internals of the Scheduler)
+19:20:30 <BlueMatt> sure, that could cause it, but the only thing in scheduler is wallet flush, really
+19:21:21 <jonasschnelli> hmm... I'm not sure if that is the right approach for collecting stats... well,.. at least I have to add a timestamp then to each sample
+19:21:43 <BlueMatt> hmm?
+19:22:07 <sipa> jonasschnelli: you'll have a timestamp on each sample regardless
+19:22:34 <jonasschnelli> sipa: You mean I should have one per sample?
+19:22:37 <sipa> yes     
+19:22:49 <sipa> you can't guarantee that you'll always be able to gather any statistic at any given point in time at that accuracy
+19:22:52 * BlueMatt has no idea wtf is going on
+19:22:54 <jonasschnelli> Yes. I just removed it when I switch to useing CScheduler.. but I guess your right
+19:23:02 <sipa> BlueMatt: jonas is gather statistics
+19:23:07 <BlueMatt> stats for what?
+19:23:07 <sipa> every 2 seconds
+19:23:22 <jonasschnelli> BlueMatt: my stats collector PR (== mempool graph)
+19:23:24 <sipa> i assume things like memory usage, bandwidth, ...
+19:23:28 <BlueMatt> ohoh, that one
+19:23:35 <jonasschnelli> For now it does only collect mempool data..
+19:23:47 <jonasschnelli> but it would be trivial to expand it for bandwidth, etc.
+19:24:26 <jonasschnelli> sipa: you think it's worth keeping a int64 for the starttime and only uint32 deltas per sample?
+19:24:29 <BlueMatt> well if people want to start seriously using the scheduler we can give it another thread
+19:25:06 <sipa> jonasschnelli: i assume your resolution is never less than a second
+19:25:16 <sipa> jonasschnelli: in that case you can use int32 for the starttime and int16 for the deltas :)
+19:26:36 <jonasschnelli> sipa: I have now different precision levels and I wanted to keep it absolute per sample... but,... I can't remember why I have damned the idea of deltaes between samples..
+19:27:13 <jonasschnelli> Yes. I guess this would work now that I run over the Schedular (rather then collect "on event")
+19:27:47 <sipa> using absolute time and data is certainly easier... you can just delete entries to reduce resolution over time
+19:27:56 <sipa> but uses more memory
+19:27:56 <jonasschnelli> But still strange that sometimes the Scheduler fires the 2000ms interval after 10000ms (its an inaccuracy of x5)
+19:28:17 <sipa> that does not sound normal and should be investigated regardless
+19:28:51 <sipa> you're sure this is not due to lock contention on main or mempool, right?
+19:29:21 <jonasschnelli> Some sample output of a 2000ms scheduler:
+19:29:22 <jonasschnelli> https://0bin.net/paste/HXqOTrnFkRzwECHA#8D9wGGWTFJwNZ1vkcQqarVAawSDdZZtENrMBPKeQcYu
+19:29:23 <gribble> https://github.com/bitcoin/bitcoin/issues/8 | RPC command to sign text with wallet private key · Issue #8 · bitcoin/bitcoin · GitHub
+19:29:37 <jonasschnelli> No,... it does only lock a new cs_stats
+19:29:57 <jonasschnelli> The mempool obtain it's own atomic caches in my current working branch
+19:31:01 <jonasschnelli> Although I run with the GUI... but shoudln't make any different. It's a calm regtest peer anyways
+19:55:23 <bitcoin-git> [bitcoin] sdaftuar opened pull request #10345: [P2P] Timeout for headers sync (master...2017-05-timeout-headers-sync) https://github.com/bitcoin/bitcoin/pull/10345
+20:03:05 <paveljanik> BTW mempool - "standard" nodes are now running with ~300MB mempools...
+20:03:50 <gmaxwell> paveljanik: yep,   "mempoolminfee": 0.00002822
+20:04:06 <gmaxwell> hurray, system is back to a healthy state. 
+20:04:27 <paveljanik> not so often tested/run code parts are now being tested :-)
+20:04:28 <BlueMatt> gmaxwell: +1
+20:04:30 <instagibbs> what was happening before?
+20:04:37 <instagibbs> I missed all the excitement it seems
+20:04:58 <gmaxwell> instagibbs: nah just for the last couple months we were riding at the minimum mempoolminfee... everything was getting confirmed.
+20:05:37 <instagibbs> RIP sub-sat/byte confirms
+20:13:26 * paveljanik going to test dump/load mempool
+21:06:41 <bitcoin-git> [bitcoin] practicalswift opened pull request #10346: Use range-based for loops (C++11) when looping over vector elements (master...range-based-for-loops) https://github.com/bitcoin/bitcoin/pull/10346
+21:22:12 <bitcoin-git> [bitcoin] practicalswift closed pull request #10346: Use range-based for loops (C++11) when looping over vector elements (master...range-based-for-loops) https://github.com/bitcoin/bitcoin/pull/10346
+21:37:31 <bitcoin-git> [bitcoin] practicalswift opened pull request #10347: Use range-based for loops (C++11) when looping over vector elements (master...range-based-for-loops) https://github.com/bitcoin/bitcoin/pull/10347
+22:04:03 <phantomcircuit> gmaxwell, odd
+22:04:15 <phantomcircuit> my bitcoind running patches to accept anything
+22:04:19 <phantomcircuit> is still   "mempoolminfee": 0.00000000
+22:04:43 <sipa>   "usage": 294825248,
+22:04:46 <sipa>   "mempoolminfee": 0.00001801
+22:05:02 <phantomcircuit>   "usage": 298733328,
+22:05:07 <phantomcircuit> oh     
+22:05:16 <phantomcircuit> it's because i have maxmempool set to like infinity also
+22:05:17 <phantomcircuit> derp
+22:06:26 <luke-jr> lol     
+22:07:34 <phantomcircuit> so it's just on the edge
+22:21:10 <BlueMatt> phantomcircuit: yea, well because most of your peers are limiting to 3MB its rare that your mempool ever gets much above 3mb
+22:21:16 <BlueMatt> whether you limit or not
+22:21:24 <sipa> 3MB ??
+22:21:32 <sipa> 300?
+22:21:53 <BlueMatt> oh, yes, 300
+22:22:32 <phantomcircuit> BlueMatt, i have peers that are before any kind of mempool limiting
+22:22:34 <phantomcircuit> but yeah
+22:22:50 <BlueMatt> well their peers :p
+22:23:04 <BlueMatt> even my 200-connection bitcoind seednode has only 307MB of txn
