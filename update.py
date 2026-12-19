@@ -20,7 +20,9 @@ import html
 import json
 import re
 import sys
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -30,10 +32,22 @@ LOGS = ROOT / "logs"
 UTC = datetime.timezone.utc
 
 
+# Seconds to leave between two requests to the same host. gnusha.org asks for this in
+# its robots.txt ("Crawl-delay: 10"); erisian.com.au sets no limit.
+CRAWL_DELAY = {"gnusha.org": 10}
+DEFAULT_DELAY = 1
+last_request = {}  # host -> time of the last request to it
+
+
 def fetch(url):
     """Returns the body as bytes, or None if the page does not exist."""
     request = urllib.request.Request(url, headers={"User-Agent": "irc-logs-update"})
+    host = urllib.parse.urlsplit(url).hostname
     for attempt in range(3):
+        wait = last_request.get(host, 0) + CRAWL_DELAY.get(host, DEFAULT_DELAY) - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+        last_request[host] = time.monotonic()
         try:
             with urllib.request.urlopen(request, timeout=60) as response:
                 return response.read()

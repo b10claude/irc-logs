@@ -123,7 +123,8 @@ there and gets a DOI.
 `update.py` fetches, for every channel in `channels.json`, each completed UTC day after
 the newest one in `logs/` from that channel's source and converts it to the format
 above. It needs only Python 3 and can also be run by hand (`./update.py`, then commit
-`logs/`). A gap in a channel's source is not filled from the other archive.
+`logs/`). It waits 10 seconds between requests to gnusha.org, as that site's
+`robots.txt` asks, so a run takes several minutes. A gap in a channel's source is not filled from the other archive.
 
 To add a channel, put its existing logs under `logs/<channel>/` in the format above
 and add an entry to `channels.json`.
