@@ -21,6 +21,7 @@ GitHub Pages; there is no server.
   runs SQLite in the browser and reads the search index over HTTP range requests.
 - `update.py` – adds new days and rewrites the `index.txt` files.
 - `.github/workflows/pages.yml` – builds and deploys the site on every push to `main`.
+- `.github/workflows/update.yml` – adds new days once a day and publishes a release.
 
 ## Channels
 
@@ -108,17 +109,21 @@ Push this directory to GitHub (branch `main`), then in the repository settings
 under **Pages** set **Source** to **GitHub Actions**. Every push rebuilds the
 search indexes and deploys the site.
 
-## Adding new days
+## Daily update and releases
 
-```sh
-./update.py
-git add logs && git commit -m "logs: update" && git push
-```
+`.github/workflows/update.yml` runs once a day, shortly after midnight UTC. It runs
+`update.py`, commits the new days, starts the deploy and, if any channel got a new day,
+publishes a GitHub release tagged with the date of the newest completed day
+(`YYYY-MM-DD`). The release notes list the days that were added.
+
+Releases exist so that the archive can be preserved on [Zenodo](https://zenodo.org/):
+with the repository enabled under Zenodo's GitHub settings, every release is archived
+there and gets a DOI.
 
 `update.py` fetches, for every channel in `channels.json`, each completed UTC day after
 the newest one in `logs/` from that channel's source and converts it to the format
-above. It needs only Python 3. A gap in a channel's source is not filled from the
-other archive.
+above. It needs only Python 3 and can also be run by hand (`./update.py`, then commit
+`logs/`). A gap in a channel's source is not filled from the other archive.
 
 To add a channel, put its existing logs under `logs/<channel>/` in the format above
 and add an entry to `channels.json`.
